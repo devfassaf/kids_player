@@ -1,0 +1,1005 @@
+// ui/remotepanel.js — the parent screen's "שליטה מרחוק" tab (v1.2.0).
+//
+// LAYER: ui. It imports remotehost (the engine's owner), remotelogic and medialogic (EVERY
+// sentence and every value check — this file is DOM that no node test runs, so it decides
+// nothing), db + search (READ-ONLY, for the "play a video" picker), modal and toast. What
+// only app.js knows or may do — this device's profiles, what a remote parent left switched
+// on here, opening a file picker, talking to the family's Drive — arrives through `deps`.
+//
+// HOW IT PAINTS: while a tablet plays, the engine reports a change several times a second
+// (the playhead, an ack, a status). So every control is BUILT ONCE per device and only text
+// is patched afterwards — a repaint that rebuilt a card would throw away the message a
+// parent is typing and close the section they had opened. Device cards are keyed by device
+// id and reconciled by hand; nothing here uses innerHTML (names and titles come from other
+// devices).
+//
+// WHAT IT IS NOT: there is no camera, microphone or location control here, and there is no
+// hidden mode of anything — remotelogic.COMMANDS has no such command to send. Everything a
+// button below does is shown on the child's screen in the open. The one recording this tab
+// handles is the PARENT's own: a video or a voice note made on THIS phone, by the person
+// holding it (in the phone's camera app — the app records nothing itself), and sent to the
+// child's screen, where it is only played.
+
+import {
+  remote, remoteNow, remoteWatch, enableRemote, rotateRemoteKey, disableRemote,
+  readRemoteDedup, writeRemoteDedup, readRemoteDbUrl, writeRemoteDbUrl
+} from '../remotehost.js';
+import {
+  COMMANDS, DEDUP_MAX_SEC, DIM_MIN_PCT, statusSummary, statusChips, agoText, sentText, wantText, linkText,
+  enableResultText, rotateResultText, disableResultText, urlResultText, localHeldText,
+  diagnoseLine, auditLine, sendErrorText, minutesToMs
+} from '../remotelogic.js';
+import { mediaSendRefusal, mediaErrorText, mediaChosenText, mediaKeptAfterSend } from '../medialogic.js';
+import * as db from '../db.js';
+import { rankItems } from '../search.js';
+import { confirmKid } from './modal.js';
+import { toast } from './toast.js';
+
+const PAINT_COALESCE_MS = 60;
+const CLOCK_TICK_MS = 1000;   // "לפני 12 שנ׳" and the lock countdowns move by themselves
+const HELD_EVERY_TICKS = 5;   // how often "what is held on THIS device" is re-read
+const SEARCH_DEBOUNCE_MS = 250;
+const RING_SEC = 10;          // how long "find the device" rings (the tablet bounds it to 3..60)
+const PICK_LIMIT = 12;
+const LOG_ROWS = 30;
+// A slider the parent just moved is not pulled back by the tablet's next status.
+const FOLLOW_HOLD_MS = 8000;
+
+const INTRO = 'שליטה מהמכשיר הזה במכשירים האחרים של המשפחה: השהיה, נעילה, עוצמת שמע, הודעה ועוד. '
+  + 'המכשירים מזהים זה את זה דרך הגיבוי ב-Google Drive של המשפחה — בלי קודים ובלי סיסמאות — '
+  + 'וכל מה שעובר ביניהם מוצפן מקצה לקצה. כל פעולה מוצגת לילד על המסך; אין כאן שום דבר נסתר.';
+const NO_DEVICES = 'עדיין לא נמצאו מכשירים אחרים. פתחו את האפליקציה במכשיר של הילד — באותו חשבון Google '
+  + 'ועם גיבוי פעיל — והוא יופיע כאן תוך כמה שניות.';
+const MEDIA_HINT = 'סרטון קצר או הודעה קולית מכם, שמוצגים על המסך של המכשיר. ההקלטה עולה ל-Google Drive של המשפחה, '
+  + 'והקלטות בנות יותר מיום נמחקות ממנו בשליחה הבאה. האפליקציה עצמה לא מצלמת ולא מקליטה: הצילום נעשה במצלמה של הטלפון הזה.';
+const OFFLINE_HINT = 'המכשיר לא מחובר עכשיו. פקודה רגעית (השהיה, הודעה, צלצול) לא תגיע אליו; '
+  + 'נעילה או הגבלת עוצמה יחולו כשהאפליקציה תיפתח בו — אם הן עדיין בתוקף.';
+
+let root = null;
+let deps = {};
+let visible = false;
+let paintTimer = null;
+let clock = null;
+let urlEngine = null;         // the engine the address form was last read under (see paint)
+let urlLoaded = '';           // what that form's field was last given (see loadUrl)
+let ticks = 0;
+let held = [];          // what a remote parent left on, on THIS device
+let els = null;         // the static skeleton
+let lastLogSig = '';
+const cards = new Map(); // deviceId → card
+const names = new Map(); // deviceId → name (for the activity log)
+let pickIndex = null;    // { pid, seq, videos } — the "play a video" picker's index
+
+/* ---------------- tiny DOM helpers ---------------- */
+
+function h(tag, props, kids) {
+  const n = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') n.className = v;
+      else if (k === 'text') n.textContent = v;
+      else if (k === 'data') { for (const [dk, dv] of Object.entries(v)) n.dataset[dk] = dv; }
+      else n.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  if (kids) { for (const kid of [].concat(kids)) { if (kid) n.append(kid); } }
+  return n;
+}
+
+function setText(n, t) {
+  const s = t === null || t === undefined ? '' : String(t);
+  if (n.textContent !== s) n.textContent = s;
+}
+
+/** A { text, kind } answer from remotelogic into a .form-msg line. */
+function setMsg(n, t) {
+  setText(n, t && t.text);
+  const cls = 'form-msg rc-line' + (t && t.kind ? ' ' + t.kind : '');
+  if (n.className !== cls) n.className = cls;
+}
+
+const msgLine = () => h('div', { class: 'form-msg rc-line', role: 'status' });
+const showIf = (n, on) => n.classList.toggle('hidden', !on);
+
+function schedulePaint() {
+  if (!visible || paintTimer !== null) return;
+  paintTimer = setTimeout(() => { paintTimer = null; paint(); }, PAINT_COALESCE_MS);
+}
+
+/** One press = one action: the button sleeps until its action settled. */
+async function run(btn, fn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try { await fn(); } catch { toast('הפעולה נכשלה — נסו שוב', 'err'); } finally {
+    btn.disabled = false;
+    schedulePaint();
+  }
+}
+
+function button(label, { cls = '', act = '' } = {}) {
+  return h('button', { class: 'btn btn-small' + (cls ? ' ' + cls : ''), type: 'button', data: act ? { act } : null, text: label });
+}
+
+function numField(label, { value = 0, max = 1440 } = {}) {
+  const input = h('input', { class: 'input rc-num', type: 'number', inputmode: 'numeric', min: 0, max, step: 1, value });
+  return { input, wrap: h('label', { class: 'rc-field' }, [h('span', { class: 'rc-field-label', text: label }), input]) };
+}
+
+function slider(label, { value = 50, step = 5, min = 0 } = {}) {
+  const input = h('input', { class: 'rc-range', type: 'range', min, max: 100, step, value });
+  const out = h('span', { class: 'rc-range-val', text: value + '%' });
+  const sync = () => setText(out, input.value + '%');
+  input.addEventListener('input', () => { input.dataset.touched = String(Date.now()); sync(); });
+  const set = (v) => { input.value = String(v); sync(); };
+  /** Show the tablet's own value — unless the parent is holding, or just moved, the slider. */
+  const follow = (v) => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return;
+    if (document.activeElement === input) return;
+    if (Date.now() - (Number(input.dataset.touched) || 0) < FOLLOW_HOLD_MS) return;
+    const snapped = String(Math.max(min, Math.min(100, Math.round(v / step) * step)));
+    if (input.value !== snapped) set(snapped);
+  };
+  return { input, set, follow, wrap: h('label', { class: 'rc-field rc-field-range' }, [h('span', { class: 'rc-field-label', text: label }), input, out]) };
+}
+
+function checkRow(label) {
+  const input = h('input', { type: 'checkbox' });
+  input.addEventListener('change', () => { input.dataset.touched = String(Date.now()); });
+  const follow = (v) => {
+    if (typeof v !== 'boolean' || document.activeElement === input) return;
+    if (Date.now() - (Number(input.dataset.touched) || 0) < FOLLOW_HOLD_MS) return;
+    if (input.checked !== v) input.checked = v;
+  };
+  return { input, follow, wrap: h('label', { class: 'switch-row rc-switch' }, [input, h('span', { text: label })]) };
+}
+
+function section(title, kids) {
+  return h('details', { class: 'rc-sec' }, [h('summary', { text: title }), h('div', { class: 'rc-sec-body' }, kids)]);
+}
+
+/* ---------------- sending ---------------- */
+
+/** A momentary command. The line under the card's buttons follows it: sent → done. */
+async function sendCmd(c, type, value) {
+  const label = COMMANDS[type].label;
+  c.lastCmd = null;
+  c.note = { text: label + ' — שולח…', kind: '' };
+  paint();
+  const e = await remote();
+  const r = e ? await e.send(c.id, type, value) : { ok: false, error: 'idle' };
+  c.lastCmd = r && r.cmdId ? r.cmdId : null;
+  // a request that never became an entry (the feature is off, a refused value) has no
+  // "sent" line to follow — its reason is said here instead
+  c.note = c.lastCmd ? null : { text: `${label} — לא נשלח: ${sendErrorText(r && r.error)}`, kind: 'err' };
+  return !!c.lastCmd;
+}
+
+/** A desired state (lock, containment, volume ceiling, dimming). */
+async function sendWant(c, name, value) {
+  c.wantErr[name] = null;
+  const e = await remote();
+  const r = e ? await e.setWant(c.id, name, value) : { ok: false, error: 'idle' };
+  if (!r || r.ok !== true) c.wantErr[name] = sendErrorText(r && r.error);
+}
+
+function wantLine(c, e, name) {
+  if (c.wantErr[name]) return { text: 'לא נשלח — ' + c.wantErr[name], kind: 'err' };
+  return wantText(e.wantInfo(c.id, name));
+}
+
+function cmdBtn(c, type, label, valueFn = null, { cls = '', confirm = null, onSent = null } = {}) {
+  const b = button(label, { cls, act: type });
+  b.addEventListener('click', () => run(b, async () => {
+    const value = valueFn ? valueFn() : undefined;
+    if (value === null) return; // the form itself said what is missing
+    if (confirm && !(await confirmKid(confirm(c)))) return;
+    // `onSent` only when the request really left: a refused one keeps the form as it was,
+    // so the parent can try again without retyping
+    if ((await sendCmd(c, type, value)) && onSent) onSent();
+  }));
+  return b;
+}
+
+function wantBtn(c, name, label, valueFn, { cls = '', act = '' } = {}) {
+  const b = button(label, { cls, act: act || 'want-' + name });
+  b.addEventListener('click', () => run(b, async () => {
+    const value = valueFn();
+    if (value === null) return;
+    await sendWant(c, name, value);
+  }));
+  return b;
+}
+
+/* ---------------- a device card ---------------- */
+
+function makeCard(id) {
+  const c = { id, role: null, online: false, lastCmd: null, note: null, wantErr: {}, profileId: null, folder: null, name: '', mediaFile: null, w: {} };
+  c.dot = h('span', { class: 'rc-dot', 'aria-hidden': 'true' });
+  c.nameEl = h('span', { class: 'rc-dev-name', dir: 'auto' });
+  c.model = h('span', { class: 'rc-dev-model', dir: 'auto' });
+  c.summary = h('div', { class: 'rc-dev-summary', dir: 'auto' });
+  c.chips = h('div', { class: 'rc-chips' });
+  c.controls = h('div', { class: 'rc-controls' });
+  c.root = h('section', { class: 'rc-dev', data: { dev: id } }, [
+    h('header', { class: 'rc-dev-head' }, [c.dot, c.nameEl, c.model]), c.summary, c.chips, c.controls
+  ]);
+  return c;
+}
+
+function forgetBtn(c) {
+  const b = button('🗑 הסרה מהרשימה', { cls: 'btn-danger', act: 'forget' });
+  b.addEventListener('click', () => run(b, async () => {
+    const ok = await confirmKid({
+      emoji: '🗑', title: 'להסיר את המכשיר מהרשימה?',
+      text: `"${c.name}" יוסר מהרשימה. אם האפליקציה עדיין מותקנת בו ומחוברת לחשבון של המשפחה, הוא יחזור בפעם הבאה שיפתחו אותה.`,
+      ok: 'הסרה', cancel: 'ביטול', danger: true
+    });
+    if (!ok) return;
+    const e = await remote();
+    const r = e ? await e.forget(c.id) : { ok: false };
+    toast(r && r.ok ? 'המכשיר הוסר מהרשימה' : 'ההסרה נכשלה — בדקו את החיבור ונסו שוב', r && r.ok ? 'ok' : 'err');
+  }));
+  return b;
+}
+
+/**
+ * "Play a video" searches THIS device's copy of the library of the profile that is open on
+ * the TABLET — profile ids are the family's, and the Drive backup carries every library.
+ * READ-ONLY ON PURPOSE: a profile this device never opened has no sources record, and the
+ * app's own way to get one MINTS a provisional scope (the v1.0.81 rule) — a search box must
+ * never write. Such a profile is searched in its personal scope alone.
+ * The index is kept per (profile, write generation): `loadMergeIndex` costs ~0.5s on a full
+ * library and this runs per keystroke. Only { key, title } leaves here — the tablet looks
+ * the key up in ITS OWN library and applies its own rules (a wrapped gift, a folder lock).
+ */
+async function searchLibrary(profileId, query, limit) {
+  if (typeof profileId !== 'string' || !profileId) return [];
+  const seq = db.dataVersion();
+  if (!pickIndex || pickIndex.pid !== profileId || pickIndex.seq !== seq) {
+    const scopes = [];
+    try {
+      const src = await db.getSources(profileId);
+      if (src && typeof src.libraryId === 'string' && src.libraryId) scopes.push(src.libraryId);
+    } catch { /* the personal scope alone */ }
+    scopes.push(db.profScope(profileId));
+    const videos = [];
+    for (const s of scopes) {
+      try {
+        for (const rec of (await db.loadMergeIndex(s)).values()) if (rec.state === 'live') videos.push(rec);
+      } catch { /* an unreadable scope is an empty one */ }
+    }
+    pickIndex = { pid: profileId, seq, videos };
+  }
+  return rankItems(query, pickIndex.videos, { minLength: 2, limit }).map(({ item }) => ({ key: item.key, title: item.title || '' }));
+}
+
+function pickRow(c, r) {
+  const b = h('button', { class: 'rc-pick', type: 'button', data: { key: r.key }, text: '▶ ' + (r.title || 'סרטון') });
+  b.addEventListener('click', () => run(b, () => sendCmd(c, 'play', { key: r.key })));
+  return b;
+}
+
+function playSection(c) {
+  const w = c.w;
+  w.pickInput = h('input', {
+    class: 'input', type: 'search', maxlength: 60, autocomplete: 'off', placeholder: 'שם של סרטון', 'aria-label': 'חיפוש סרטון לניגון'
+  });
+  w.pickMsg = h('p', { class: 'hint rc-pick-msg' });
+  w.pickList = h('div', { class: 'rc-pick-list' });
+  let timer = null;
+  let seq = 0;
+  const search = async () => {
+    const my = ++seq;
+    const q = w.pickInput.value.trim();
+    if (q.length < 2) { w.pickList.replaceChildren(); setText(w.pickMsg, ''); return; }
+    if (!c.profileId) {
+      w.pickList.replaceChildren();
+      setText(w.pickMsg, 'במכשיר פתוח עכשיו מסך בחירת הפרופיל — אין ספרייה לחפש בה');
+      return;
+    }
+    let rows = [];
+    try { rows = await searchLibrary(c.profileId, q, PICK_LIMIT); } catch { rows = []; }
+    if (my !== seq) return; // a newer keystroke owns the list
+    const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r.key === 'string') : [];
+    w.pickList.replaceChildren(...list.map((r) => pickRow(c, r)));
+    setText(w.pickMsg, list.length ? '' : 'לא נמצא סרטון בשם הזה בעותק של הספרייה שבמכשיר הזה');
+  };
+  w.pickInput.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, SEARCH_DEBOUNCE_MS); });
+  return section('🎬 ניגון סרטון', [
+    h('p', { class: 'hint', text: 'חיפוש בספרייה של הפרופיל שפתוח עכשיו במכשיר. סרטון שעדיין עטוף כמתנה, או שנמצא מחוץ לנעילה שהמכשיר נמצא בה, לא ינוגן.' }),
+    w.pickInput, w.pickMsg, w.pickList
+  ]);
+}
+
+function volumeSection(c) {
+  const w = c.w;
+  // step 1: the slider FOLLOWS the level the tablet reports (a 15-step stream reads 27%,
+  // 33%…), and a coarser step would snap that to another number — pressing "set" without
+  // touching the slider would then walk the volume down a notch
+  w.vol = slider('עוצמה', { step: 1 });
+  w.volMax = slider('תקרה', { value: 100 });
+  w.keys = checkRow('לנעול גם את כפתורי העוצמה שבמכשיר');
+  w.volmaxFb = msgLine();
+  return section('🔊 עוצמת שמע', [
+    w.vol.wrap,
+    h('div', { class: 'row-btns' }, [cmdBtn(c, 'volume', 'קביעת העוצמה', () => ({ pct: Number(w.vol.input.value) }))]),
+    h('p', { class: 'hint rc-sub', text: 'תקרה: המכשיר לא יעלה מעל העוצמה הזאת — גם לא מהכפתורים שלו. היא נשארת עד שמבטלים אותה, כאן או במסך ההורים של המכשיר.' }),
+    w.volMax.wrap, w.keys.wrap,
+    h('div', { class: 'row-btns' }, [
+      wantBtn(c, 'volmax', 'קביעת התקרה', () => ({ max: Number(w.volMax.input.value), lockKeys: w.keys.input.checked }), { act: 'volmax-set' }),
+      wantBtn(c, 'volmax', 'ביטול ההגבלה', () => {
+        w.volMax.set(100);
+        w.keys.input.checked = false;
+        return { max: 100, lockKeys: false };
+      }, { act: 'volmax-clear' })
+    ]),
+    w.volmaxFb
+  ]);
+}
+
+function lockSection(c) {
+  const w = c.w;
+  w.lockAfter = numField('בעוד כמה דקות לנעול (0 = עכשיו)', { value: 0, max: 720 });
+  w.lockFor = numField('לכמה דקות (0 = עד שמשחררים)', { value: 30, max: 1440 });
+  w.lockTablet = checkRow('לנעול את כל המכשיר — בלי לצאת לאפליקציות אחרות');
+  w.lockFb = msgLine();
+  return section('😴 נעילת מנוחה', [
+    h('p', { class: 'hint', text: 'מסך מנוחה שמכסה את האפליקציה. כשהנעילה מתוזמנת, הילד רואה ספירה לאחור עד שהיא מתחילה. תמיד אפשר לשחרר אותה גם במכשיר עצמו, עם קוד ההורים.' }),
+    w.lockAfter.wrap, w.lockFor.wrap, w.lockTablet.wrap,
+    h('p', { class: 'hint rc-sub', text: 'נעילת כל המכשיר נשענת על "הצמדת מסך" של אנדרואיד: הפעלה מחדש של המכשיר משחררת אותה.' }),
+    h('div', { class: 'row-btns' }, [
+      wantBtn(c, 'lock', '🔒 נעילה', () => ({
+        on: true,
+        afterMs: minutesToMs(w.lockAfter.input.value, { max: 720 }),
+        durationMs: minutesToMs(w.lockFor.input.value, { max: 1440 }),
+        tablet: w.lockTablet.input.checked
+      }), { cls: 'btn-primary', act: 'lock-on' }),
+      wantBtn(c, 'lock', '🔓 שחרור', () => ({ on: false }), { act: 'lock-off' })
+    ]),
+    w.lockFb
+  ]);
+}
+
+function containSection(c) {
+  const w = c.w;
+  w.containFor = numField('לכמה דקות (0 = עד שמשחררים)', { value: 0, max: 1440 });
+  w.containFb = msgLine();
+  w.containFolder = wantBtn(c, 'contain', '📁 נעילה לתיקייה', () => {
+    // said under the buttons, never a press that silently does nothing
+    if (!c.folder) { c.wantErr.contain = 'במכשיר לא פתוחה עכשיו תיקייה'; return null; }
+    return { mode: 'folder', folderId: c.folder.id, durationMs: minutesToMs(w.containFor.input.value) };
+  }, { act: 'contain-folder' });
+  return section('🔒 נעילה לאפליקציה או לתיקייה', [
+    h('p', { class: 'hint', text: 'הילד נשאר בתוך האפליקציה, או רק בתיקייה שפתוחה אצלו עכשיו, ולא יכול לצאת. השחרור — מכאן, או במכשיר עצמו עם קוד ההורים.' }),
+    w.containFor.wrap,
+    h('div', { class: 'row-btns' }, [
+      wantBtn(c, 'contain', '🔒 נעילה לאפליקציה', () => ({ mode: 'app', durationMs: minutesToMs(w.containFor.input.value) }), { act: 'contain-app' }),
+      w.containFolder,
+      wantBtn(c, 'contain', '🔓 שחרור', () => ({ mode: 'off' }), { act: 'contain-off' })
+    ]),
+    w.containFb
+  ]);
+}
+
+function messageSection(c) {
+  const w = c.w;
+  w.sayText = h('textarea', { class: 'input rc-say', rows: 3, maxlength: 300, placeholder: 'למשל: עוד חמש דקות אוכלים 🍽️', 'aria-label': 'הודעה לילד' });
+  w.saySpeak = checkRow('להקריא את ההודעה בקול');
+  w.sayErr = msgLine();
+  return section('💬 הודעה לילד', [
+    h('p', { class: 'hint', text: 'ההודעה קופצת על כל המסך של המכשיר, והסרטון מושהה עד שהילד מאשר שקרא.' }),
+    w.sayText, w.saySpeak.wrap,
+    h('div', { class: 'row-btns' }, [
+      cmdBtn(c, 'say', 'שליחת ההודעה', () => {
+        const text = w.sayText.value.trim();
+        setMsg(w.sayErr, text ? null : { text: 'כתבו קודם הודעה', kind: 'err' });
+        return text ? { text, speak: w.saySpeak.input.checked } : null;
+      }, { cls: 'btn-primary', onSent: () => { w.sayText.value = ''; } })
+    ]),
+    w.sayErr
+  ]);
+}
+
+/**
+ * A RECORDED message. The file comes from the phone's own camera app or its file picker
+ * (deps.media.pick — a view opens neither), goes to the family's Drive (deps.media.upload)
+ * and only its Drive id travels to the tablet, as a sealed `media` command.
+ */
+function mediaSection(c) {
+  const w = c.w;
+  w.mediaAuto = checkRow('לנגן מיד, בלי לחכות שהילד ילחץ');
+  w.mediaMsg = msgLine();
+  const pick = (label, source) => {
+    const b = button(label, { act: 'media-' + source });
+    // not run(): a picker that is cancelled never answers, and its button must not sleep for ever
+    b.addEventListener('click', async () => {
+      let file = null;
+      try { file = await deps.media.pick(source); } catch { file = null; }
+      if (!file) return;
+      c.mediaFile = file;
+      setMsg(w.mediaMsg, mediaChosenText(file));
+    });
+    return b;
+  };
+  const send = button('שליחת ההקלטה', { cls: 'btn-primary', act: 'media' });
+  send.addEventListener('click', () => run(send, async () => {
+    const file = c.mediaFile;
+    // BEFORE anything is uploaded: a recording does not travel to Drive for a tablet that
+    // is not there to show it
+    const no = mediaSendRefusal({ file, online: c.online });
+    if (no) { setMsg(w.mediaMsg, { text: mediaErrorText(no), kind: 'err' }); return; }
+    setMsg(w.mediaMsg, { text: 'מעלה ל-Drive… זה יכול לקחת דקה', kind: '' });
+    const up = await deps.media.upload(file);
+    if (!up || up.ok !== true) { setMsg(w.mediaMsg, { text: mediaErrorText(up && up.error), kind: 'err' }); return; }
+    // recordings older than a day leave the family's Drive now — measured from the moment
+    // Drive stamped on this upload, not waited for, and it never throws
+    deps.media.sweep(up.at);
+    const sent = await sendCmd(c, 'media', { file: up.id, auto: w.mediaAuto.input.checked });
+    // sent: it leaves. Not sent: the line under the buttons says why, and it stays chosen.
+    // A recording chosen WHILE this one was on its way is the chosen one either way.
+    c.mediaFile = mediaKeptAfterSend({ sent, sentFile: file, chosen: c.mediaFile });
+    setMsg(w.mediaMsg, c.mediaFile ? mediaChosenText(c.mediaFile) : null);
+  }));
+  return section('🎥 הודעה מוקלטת', [
+    h('p', { class: 'hint', text: MEDIA_HINT }),
+    h('div', { class: 'row-btns' }, [pick('🎥 צילום סרטון', 'camera'), pick('📂 בחירת קובץ', 'file')]),
+    w.mediaMsg, w.mediaAuto.wrap,
+    h('div', { class: 'row-btns' }, [send])
+  ]);
+}
+
+function moreSection(c) {
+  const w = c.w;
+  w.profile = h('select', { class: 'input rc-select', 'aria-label': 'פרופיל' });
+  // from the first choice on, the list stays where the parent put it (syncProfiles)
+  w.profile.addEventListener('change', () => { w.profile.dataset.picked = '1'; });
+  // the slider cannot even point below the floor the tablet applies
+  w.dim = slider('בהירות', { value: 100, min: DIM_MIN_PCT });
+  w.dimFb = msgLine();
+  w.rename = h('input', { class: 'input', type: 'text', maxlength: 40, placeholder: 'שם חדש למכשיר', 'aria-label': 'שם חדש למכשיר' });
+  w.moreErr = msgLine();
+  return section('⚙️ עוד פעולות', [
+    h('div', { class: 'row-btns' }, [
+      cmdBtn(c, 'ring', '🔔 איתור המכשיר', () => ({ sec: RING_SEC })),
+      cmdBtn(c, 'refresh', '🔄 רענון הספרייה'),
+      cmdBtn(c, 'ping', '📶 בדיקת חיבור')
+    ]),
+    h('p', { class: 'hint rc-sub', text: `איתור: המכשיר מצלצל בקול מלא כ-${RING_SEC} שניות ומציג הודעה גדולה. לחיצה על "מצאנו" במכשיר מפסיקה את הצלצול מיד.` }),
+    h('div', { class: 'rc-inline' }, [
+      w.profile,
+      cmdBtn(c, 'profile', 'החלפת פרופיל', () => {
+        // said under the buttons, never a press that silently does nothing
+        const id = w.profile.value;
+        setMsg(w.moreErr, id ? null : { text: 'אין פרופיל לבחור בו — רשימת הפרופילים במכשיר הזה ריקה', kind: 'err' });
+        return id ? { id } : null;
+      })
+    ]),
+    h('p', { class: 'hint rc-sub', text: 'עמעום: מנמיך את בהירות המסך בתוך האפליקציה. 100% = בלי עמעום.' }),
+    w.dim.wrap,
+    h('div', { class: 'row-btns' }, [
+      wantBtn(c, 'dim', 'קביעת הבהירות', () => {
+        const pct = Number(w.dim.input.value);
+        return { pct: pct >= 100 ? 0 : Math.max(DIM_MIN_PCT, pct) }; // 0 = follow the system; never a black screen
+      }, { act: 'dim-set' }),
+      wantBtn(c, 'dim', 'ביטול העמעום', () => { w.dim.set(100); return { pct: 0 }; }, { act: 'dim-clear' })
+    ]),
+    w.dimFb,
+    h('div', { class: 'rc-inline' }, [
+      w.rename,
+      cmdBtn(c, 'rename', 'שינוי השם', () => {
+        const name = w.rename.value.trim();
+        setMsg(w.moreErr, name ? null : { text: 'כתבו קודם שם', kind: 'err' });
+        return name ? { name } : null;
+      }, { onSent: () => { w.rename.value = ''; } })
+    ]),
+    w.moreErr,
+    h('div', { class: 'row-btns' }, [
+      cmdBtn(c, 'exit', '🚪 סגירת האפליקציה במכשיר', null, {
+        cls: 'btn-danger',
+        confirm: (card) => ({
+          emoji: '🚪', title: 'לסגור את האפליקציה במכשיר?',
+          text: `האפליקציה תיסגר ב"${card.name}". כדי לשלוט בו שוב יהיה צריך לפתוח אותה שם.`,
+          ok: 'סגירה', cancel: 'ביטול', danger: true
+        })
+      }),
+      forgetBtn(c)
+    ])
+  ]);
+}
+
+function buildControls(c, controlled) {
+  c.w = {};
+  c.note = null;
+  c.lastCmd = null;
+  c.wantErr = {};
+  c.mediaFile = null;
+  if (!controlled) { c.controls.replaceChildren(h('div', { class: 'row-btns' }, [forgetBtn(c)])); return; }
+  const w = c.w;
+  w.offline = h('p', { class: 'hint rc-offline hidden', text: OFFLINE_HINT });
+  w.fb = msgLine();
+  const quick = h('div', { class: 'row-btns rc-quick' }, [
+    cmdBtn(c, 'pause', '⏸ השהיה'), cmdBtn(c, 'resume', '▶ המשך'), cmdBtn(c, 'next', '⏭ הבא'),
+    cmdBtn(c, 'stop', '⏹ עצירה'), cmdBtn(c, 'home', '🏠 בית')
+  ]);
+  c.controls.replaceChildren(
+    w.offline, quick, w.fb,
+    playSection(c), volumeSection(c), lockSection(c), containSection(c), messageSection(c), mediaSection(c), moreSection(c)
+  );
+}
+
+function syncChips(box, list) {
+  while (box.children.length > list.length) box.lastChild.remove();
+  list.forEach((t, i) => {
+    let n = box.children[i];
+    if (!n) { n = h('span', { class: 'rc-chip', dir: 'auto' }); box.append(n); }
+    setText(n, t);
+  });
+}
+
+function syncProfiles(sel, current) {
+  let list = [];
+  try { list = typeof deps.profiles === 'function' ? deps.profiles() : []; } catch { list = []; }
+  list = (Array.isArray(list) ? list : []).filter((p) => p && typeof p.id === 'string');
+  const sig = list.map((p) => p.id + '\u0001' + (p.name || '')).join('\u0002');
+  if (sel.dataset.sig !== sig) {
+    const keep = sel.value;
+    sel.replaceChildren(...list.map((p) => h('option', { value: p.id, text: ((p.emoji || '') + ' ' + (p.name || 'פרופיל')).trim() })));
+    sel.dataset.sig = sig;
+    if (keep && list.some((p) => p.id === keep)) sel.value = keep;
+    else sel.dataset.picked = '';
+  }
+  // until the parent picks one, the list points at a profile OTHER than the open one
+  if (sel.dataset.picked !== '1' && document.activeElement !== sel) {
+    const other = list.find((p) => p.id !== current);
+    if (other && sel.value !== other.id) sel.value = other.id;
+  }
+}
+
+function updateCard(c, d, e, now) {
+  c.name = d.rec.name || 'מכשיר';
+  names.set(c.id, c.name);
+  const controlled = d.rec.role === 'controlled';
+  setText(c.nameEl, c.name);
+  setText(c.model, [d.rec.model, d.rec.app ? 'v' + d.rec.app : ''].filter(Boolean).join(' · '));
+  const dot = 'rc-dot ' + (controlled ? (d.online ? 'rc-dot-on' : 'rc-dot-off') : 'rc-dot-parent');
+  if (c.dot.className !== dot) c.dot.className = dot;
+  setText(c.summary, controlled ? statusSummary(d.stat, now) : 'מכשיר של הורה — לא נשלט מרחוק');
+  // a tablet that is not connected told us things that may no longer be true
+  syncChips(c.chips, controlled && d.online ? statusChips(d.stat, now) : []);
+  if (c.role !== d.rec.role) { c.role = d.rec.role; buildControls(c, controlled); }
+  if (!controlled) return;
+
+  const w = c.w;
+  const stat = d.online ? d.stat : null;
+  c.profileId = stat && stat.profile ? stat.profile.id : null;
+  c.folder = stat && stat.folder && stat.folder.id ? stat.folder : null;
+  c.online = d.online === true;
+  showIf(w.offline, !c.online);
+
+  let fb = c.note;
+  if (!fb && c.lastCmd) {
+    const entry = e.sent().find((x) => x.cmdId === c.lastCmd);
+    if (entry) {
+      const t = sentText(entry);
+      fb = { text: `${COMMANDS[entry.type].label} — ${t.text}`, kind: t.kind };
+    }
+  }
+  setMsg(w.fb, fb);
+  setMsg(w.volmaxFb, wantLine(c, e, 'volmax'));
+  setMsg(w.lockFb, wantLine(c, e, 'lock'));
+  setMsg(w.containFb, wantLine(c, e, 'contain'));
+  setMsg(w.dimFb, wantLine(c, e, 'dim'));
+
+  if (stat) {
+    w.vol.follow(stat.vol);
+    w.volMax.follow(stat.volMax);
+    w.keys.follow(stat.keys);
+    w.dim.follow(stat.dim > 0 ? stat.dim : 100);
+  }
+  setText(w.containFolder, c.folder ? `📁 נעילה לתיקייה "${c.folder.title || 'הנוכחית'}"` : '📁 נעילה לתיקייה (אין תיקייה פתוחה)');
+  w.containFolder.classList.toggle('rc-dim', !c.folder);
+  syncProfiles(w.profile, c.profileId);
+}
+
+/* ---------------- the panel's own parts ---------------- */
+
+function paintSetup(s) {
+  const phase = s.phase;
+  showIf(els.setup, phase === 'unconfigured' || phase === 'nocrypto' || phase === 'off');
+  showIf(els.setupUrl, phase === 'unconfigured');
+  showIf(els.enable, phase === 'off');
+  if (phase === 'unconfigured') {
+    setText(els.setupText, 'כדי להפעיל שליטה מרחוק צריך מסד נתונים של Firebase — חינמי, בלי כרטיס אשראי. '
+      + 'ההוראות נמצאות בקובץ docs/REMOTE_SETUP.md. אחרי שיצרתם אותו, הדביקו כאן את הכתובת שלו:');
+  } else if (phase === 'nocrypto') {
+    setText(els.setupText, 'המכשיר הזה לא תומך בהצפנה ששליטה מרחוק דורשת. עדכנו את "Android System WebView" מחנות האפליקציות ונסו שוב.');
+  } else if (phase === 'off') {
+    setText(els.setupText, 'השליטה מרחוק כבויה. ההפעלה חלה על כל מכשירי המשפחה שמחוברים לאותו חשבון Google; '
+      + 'מכשיר שלא רוצים לשלוט בו (הטלפון של ההורים) מסמנים למטה כ"מכשיר של הורה".');
+  }
+}
+
+function paintSelf(s) {
+  const usable = s.phase === 'off' || s.phase === 'ready';
+  showIf(els.selfBody, usable);
+  const heldText = localHeldText(held);
+  showIf(els.selfHeld, !!heldText);
+  setText(els.selfHeldText, heldText);
+  showIf(els.self, usable || !!heldText);
+  if (!usable) return;
+  if (document.activeElement !== els.selfName && els.selfName.dataset.dirty !== '1') {
+    const v = s.customName || '';
+    if (els.selfName.value !== v) els.selfName.value = v;
+  }
+  const ph = s.name || '';
+  if (els.selfName.getAttribute('placeholder') !== ph) els.selfName.setAttribute('placeholder', ph);
+  const parent = s.role === 'parent';
+  if (document.activeElement !== els.selfParent && els.selfParent.checked !== parent) els.selfParent.checked = parent;
+}
+
+function paintDevices(e, s) {
+  const on = !!e && s.phase === 'ready';
+  showIf(els.devWrap, on);
+  if (!on) {
+    for (const c of cards.values()) c.root.remove();
+    cards.clear();
+    return;
+  }
+  const now = e.serverNow();
+  const list = e.listDevices().filter((d) => !d.self);
+  const seen = new Set();
+  let prev = null;
+  for (const d of list) {
+    seen.add(d.id);
+    let c = cards.get(d.id);
+    if (!c) { c = makeCard(d.id); cards.set(d.id, c); }
+    // put the card where the list has it, moving only a card that is NOT already there:
+    // re-appending a node drops the focus and the scroll of whatever is inside it
+    const at = prev ? prev.root.nextSibling : els.devList.firstChild;
+    if (at !== c.root) els.devList.insertBefore(c.root, at);
+    updateCard(c, d, e, now);
+    prev = c;
+  }
+  for (const [id, c] of [...cards]) {
+    if (!seen.has(id)) { c.root.remove(); cards.delete(id); }
+  }
+  setText(els.devCount, list.length ? String(list.length) : '');
+  showIf(els.devEmpty, list.length === 0);
+  setText(els.devEmpty, s.pubSynced ? NO_DEVICES : 'מחפש את מכשירי המשפחה…');
+}
+
+function paintLog(e, now) {
+  if (!els.log.open) return;
+  const list = e.audit().slice(0, LOG_ROWS);
+  const sig = list.length + ':' + (list[0] ? list[0].at + list[0].t + list[0].dir + list[0].code : '') + ':' + Math.floor(now / 30000);
+  if (sig === lastLogSig) return;
+  lastLogSig = sig;
+  const rows = [];
+  for (const entry of list) {
+    const text = auditLine(entry, (id) => names.get(id) || '');
+    if (text) rows.push(h('li', { dir: 'auto', text: `${text} · ${agoText(now - entry.at)}` }));
+  }
+  els.logList.replaceChildren(...rows);
+  showIf(els.logEmpty, rows.length === 0);
+}
+
+function paintAdvanced(e, s) {
+  const ready = !!e && s.phase === 'ready';
+  const shown = s.phase === 'off' || s.phase === 'ready';
+  showIf(els.adv, shown);
+  // An answer inside a section that is not on the screen was seen by nobody, and is not
+  // kept for the moment the section comes back (where the build ships no database,
+  // removing the address takes this whole section away — until an address arrives, from
+  // anywhere — and "the address was removed" would greet the one that replaced it).
+  if (!shown) { setMsg(els.urlMsg, null); setMsg(els.dedupMsg, null); }
+  showIf(els.advReady, ready);
+  if (ready) paintLog(e, e.serverNow());
+}
+
+function paint() {
+  if (!root || !visible || !els) return;
+  const e = remoteNow();
+  const s = e ? e.state() : { phase: 'idle' };
+  // The host builds a NEW engine for one reason only: the database address changed. When
+  // that was not this tab's own save (which says so itself, in saveUrl) it was another
+  // device's, landing with a backup pull under an open tab — a parent comes back to this
+  // screen from the phone. The address form must not go on showing, and offering to save,
+  // the address before it; nor the answer that was given about that one ("removed", beside
+  // the address that replaced it). Once per engine: never on a timer, which would take
+  // away what is being typed.
+  if (e !== urlEngine) { urlEngine = e; setMsg(els.urlMsg, null); loadUrl().catch(() => {}); }
+  setMsg(els.link, linkText(s));
+  paintSetup(s);
+  paintSelf(s);
+  paintDevices(e, s);
+  paintAdvanced(e, s);
+}
+
+async function readHeld() {
+  let list = [];
+  try { list = typeof deps.localRestrictions === 'function' ? await deps.localRestrictions() : []; } catch { list = []; }
+  held = Array.isArray(list) ? list : [];
+}
+
+/* ---------------- the advanced section (loaded when it is opened) ---------------- */
+
+async function loadDedup() {
+  const cfg = await readRemoteDedup();
+  for (const [type, input] of Object.entries(els.dedup)) {
+    if (document.activeElement !== input) input.value = String(cfg[type]);
+  }
+}
+
+/**
+ * The address field follows what is stored — unless it holds something that was TYPED into
+ * it and is not saved yet. Focus alone is not an edit: a field somebody once tapped, and
+ * that still shows the address it was given, must not go on showing an address the family
+ * has left (its Save would write that one back, for every device).
+ */
+async function loadUrl() {
+  const u = await readRemoteDbUrl();
+  const own = u.own || '';
+  if (document.activeElement !== els.urlInput || els.urlInput.value === urlLoaded) { els.urlInput.value = own; urlLoaded = own; }
+  setText(els.urlHint, u.own
+    ? 'המשפחה משתמשת במסד נתונים משלה. מחיקת הכתובת מחזירה למסד הנתונים שמגיע עם האפליקציה.'
+    : u.builtin
+      ? 'ריק = מסד הנתונים שמגיע עם האפליקציה (משותף לכל המשתמשים, ולכן מוגבל במספר החיבורים). אפשר להדביק כאן כתובת של מסד נתונים משלכם — ההוראות ב-docs/REMOTE_SETUP.md.'
+      : 'לא הוגדר מסד נתונים. ההוראות ליצירה חינמית ב-docs/REMOTE_SETUP.md.');
+}
+
+/**
+ * The family has ONE database address and this tab two fields for it: the setup box while
+ * nothing is configured, and "our own database" under the advanced settings. What either
+ * button was answered is therefore THE answer about the address. The other field's older
+ * answer leaves the screen — found by hand: "the address was removed" stayed beside
+ * "saved" — and the advanced field and its hint show what is stored NOW, whichever field
+ * stored it (after an address saved in the setup box they still said "none defined").
+ */
+async function saveUrl(input, line) {
+  const answer = urlResultText(await writeRemoteDbUrl(input.value));
+  urlEngine = remoteNow(); // the engine THIS save built is not news to paint, which would take the answer below for an old one
+  setMsg(els.notice, null);
+  setMsg(els.urlMsg, null);
+  setMsg(line, answer);
+  await loadUrl();
+}
+
+/**
+ * The advanced forms are read again with every visit. The page keeps this tab's DOM
+ * between visits, and what the two forms show can change under them: a backup pull brings
+ * another device's address or windows. A form that still shows the old values writes the
+ * old values back the moment it is saved — for the address, that is the whole family
+ * pointed back at a database it had left.
+ */
+function reloadForms() {
+  loadDedup().catch(() => {});
+  loadUrl().catch(() => {});
+}
+
+function buildAdvanced() {
+  els.dedup = {};
+  const dedupRows = [];
+  for (const [type, def] of Object.entries(COMMANDS)) {
+    const f = numField(def.label, { value: def.dedup, max: DEDUP_MAX_SEC });
+    f.input.dataset.type = type;
+    els.dedup[type] = f.input;
+    dedupRows.push(f.wrap);
+  }
+  els.dedupMsg = msgLine();
+  const dedupSave = button('שמירת החלונות', { act: 'dedup-save' });
+  dedupSave.addEventListener('click', () => run(dedupSave, async () => {
+    const cfg = {};
+    for (const [type, input] of Object.entries(els.dedup)) cfg[type] = Number(input.value);
+    await writeRemoteDedup(cfg);
+    await loadDedup();
+    setMsg(els.dedupMsg, { text: 'נשמר ✓', kind: 'ok' });
+  }));
+  const dedup = h('details', { class: 'rc-sec' }, [
+    h('summary', { text: '⏱ אותה לחיצה פעמיים' }),
+    h('div', { class: 'rc-sec-body' }, [
+      h('p', { class: 'hint', text: 'כמה שניות אותה פקודה, עם אותו ערך, נחשבת "אותה לחיצה" ומבוצעת פעם אחת בלבד. 0 = כל שליחה מבוצעת. השינוי חל מיד על מה שנשלח מהמכשיר הזה, ומגיע לשאר מכשירי ההורים עם הגיבוי.' }),
+      h('div', { class: 'rc-grid' }, dedupRows),
+      h('div', { class: 'row-btns' }, [dedupSave]), els.dedupMsg
+    ])
+  ]);
+  dedup.addEventListener('toggle', () => { if (dedup.open) loadDedup().catch(() => {}); });
+
+  els.urlInput = h('input', {
+    class: 'input rc-url', type: 'url', dir: 'ltr', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
+    placeholder: 'https://my-project-default-rtdb.firebaseio.com', 'aria-label': 'כתובת מסד הנתונים של המשפחה'
+  });
+  els.urlHint = h('p', { class: 'hint' });
+  els.urlMsg = msgLine();
+  const urlSave = button('שמירת הכתובת', { act: 'url-save' });
+  urlSave.addEventListener('click', () => run(urlSave, () => saveUrl(els.urlInput, els.urlMsg)));
+  const url = h('details', { class: 'rc-sec' }, [
+    h('summary', { text: '🗄 מסד נתונים משלנו' }),
+    h('div', { class: 'rc-sec-body' }, [els.urlHint, els.urlInput, h('div', { class: 'row-btns' }, [urlSave]), els.urlMsg])
+  ]);
+  url.addEventListener('toggle', () => { if (url.open) loadUrl().catch(() => {}); });
+
+  els.diagList = h('ul', { class: 'rc-log' });
+  const diagBtn = button('🔍 הרצת הבדיקה', { act: 'diagnose' });
+  diagBtn.addEventListener('click', () => run(diagBtn, async () => {
+    els.diagList.replaceChildren(h('li', { text: 'בודק…' }));
+    const e = await remote();
+    const rows = e ? await e.diagnose() : [];
+    const items = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const t = diagnoseLine(row);
+      if (t.text) items.push(h('li', { class: 'rc-diag' + (t.kind ? ' ' + t.kind : ''), dir: 'auto', text: t.text }));
+    }
+    els.diagList.replaceChildren(...(items.length ? items : [h('li', { text: 'הבדיקה לא החזירה תוצאות' })]));
+  }));
+  const diag = h('details', { class: 'rc-sec' }, [
+    h('summary', { text: '🔍 בדיקה עצמית' }),
+    h('div', { class: 'rc-sec-body' }, [
+      h('p', { class: 'hint', text: 'בודקת מול מסד הנתונים האמיתי שההצפנה עובדת, שהשעון מסונכרן, ושחוקי האבטחה באמת חוסמים גישה של זרים. הבדיקה לא משאירה אחריה שום דבר.' }),
+      h('div', { class: 'row-btns' }, [diagBtn]), els.diagList
+    ])
+  ]);
+
+  els.logList = h('ul', { class: 'rc-log' });
+  els.logEmpty = h('p', { class: 'hint', text: 'עדיין אין פעילות.' });
+  els.log = h('details', { class: 'rc-sec' }, [
+    h('summary', { text: '📋 יומן פעילות' }),
+    h('div', { class: 'rc-sec-body' }, [
+      h('p', { class: 'hint', text: 'מה נשלח מהמכשיר הזה ומה התקבל בו. היומן נשמר במכשיר הזה בלבד.' }),
+      els.logEmpty, els.logList
+    ])
+  ]);
+  els.log.addEventListener('toggle', () => { lastLogSig = ''; schedulePaint(); });
+
+  const rotate = button('🔁 איפוס הצימוד', { act: 'rotate' });
+  rotate.addEventListener('click', () => run(rotate, async () => {
+    const ok = await confirmKid({
+      emoji: '🔁', title: 'לאפס את הצימוד?',
+      text: 'נוצר מפתח חדש למשפחה. כל מכשיר שעדיין מחובר לחשבון Google של המשפחה יתחבר מחדש לבד, כשיפתחו בו את האפליקציה. מכשיר שנמכר, אבד או הוצא מהחשבון — נשאר בחוץ.',
+      ok: 'איפוס', cancel: 'ביטול', danger: true
+    });
+    if (!ok) return;
+    setMsg(els.notice, { text: 'מאפס… קורא את הגיבוי מ-Google Drive', kind: '' });
+    setMsg(els.notice, rotateResultText(await rotateRemoteKey()));
+  }));
+  const disable = button('⏻ כיבוי השליטה מרחוק', { cls: 'btn-danger', act: 'disable' });
+  disable.addEventListener('click', () => run(disable, async () => {
+    const ok = await confirmKid({
+      emoji: '⏻', title: 'לכבות את השליטה מרחוק?',
+      text: 'הכיבוי חל על כל מכשירי המשפחה. נעילות והגבלות שכבר הופעלו במכשירים נשארות עד שמשחררים אותן שם, עם קוד ההורים.',
+      ok: 'כיבוי', cancel: 'ביטול', danger: true
+    });
+    if (!ok) return;
+    setMsg(els.notice, disableResultText(await disableRemote()));
+  }));
+  els.advReady = h('div', { class: 'rc-adv-ready' }, [
+    dedup, diag, els.log,
+    h('p', { class: 'hint rc-sub', text: 'איפוס הצימוד מוציא מהמשפחה מכשיר שכבר לא שלכם. כיבוי מפסיק את השליטה מרחוק בכל המכשירים.' }),
+    h('div', { class: 'row-btns' }, [rotate, disable])
+  ]);
+  els.adv = h('details', { class: 'opt-details rc-adv hidden' }, [h('summary', { text: 'הגדרות מתקדמות' }), url, els.advReady]);
+}
+
+function buildSkeleton() {
+  els = {};
+  els.link = msgLine();
+  els.notice = msgLine();
+
+  els.setupText = h('p', { class: 'hint' });
+  els.setupUrlInput = h('input', {
+    class: 'input rc-url', type: 'url', dir: 'ltr', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
+    placeholder: 'https://my-project-default-rtdb.firebaseio.com', 'aria-label': 'כתובת מסד הנתונים'
+  });
+  const setupUrlSave = button('שמירת הכתובת', { cls: 'btn-primary', act: 'setup-url-save' });
+  setupUrlSave.addEventListener('click', () => run(setupUrlSave, () => saveUrl(els.setupUrlInput, els.notice)));
+  els.setupUrl = h('div', { class: 'rc-inline' }, [els.setupUrlInput, setupUrlSave]);
+  els.enable = h('button', { class: 'btn btn-primary', type: 'button', data: { act: 'enable' }, text: 'הפעלת שליטה מרחוק' });
+  els.enable.addEventListener('click', () => run(els.enable, async () => {
+    setMsg(els.notice, { text: 'מפעיל… קורא את הגיבוי מ-Google Drive', kind: '' });
+    const r = await enableRemote();
+    setMsg(els.notice, enableResultText(r));
+    if (r && r.ok && visible) await remoteWatch(true);
+  }));
+  els.setup = h('div', { class: 'rc-box hidden' }, [els.setupText, els.setupUrl, els.enable]);
+
+  els.selfName = h('input', { class: 'input', type: 'text', maxlength: 40, 'aria-label': 'שם המכשיר הזה' });
+  els.selfName.addEventListener('input', () => { els.selfName.dataset.dirty = '1'; });
+  const nameSave = button('שמירה', { act: 'self-name-save' });
+  nameSave.addEventListener('click', () => run(nameSave, async () => {
+    const e = await remote();
+    if (!e) return;
+    await e.setName(els.selfName.value.trim());
+    els.selfName.dataset.dirty = '';
+    toast('שם המכשיר נשמר');
+  }));
+  els.selfParent = h('input', { type: 'checkbox', data: { act: 'self-parent' } });
+  els.selfParent.addEventListener('change', async () => {
+    const want = els.selfParent.checked ? 'parent' : 'controlled';
+    try { const e = await remote(); if (e) await e.setRole(want); } catch { /* the next paint shows the real role */ }
+    schedulePaint();
+  });
+  els.selfBody = h('div', null, [
+    h('div', { class: 'rc-field' }, [h('span', { class: 'rc-field-label', text: 'השם שהמכשירים האחרים רואים' }), h('div', { class: 'rc-inline' }, [els.selfName, nameSave])]),
+    h('label', { class: 'switch-row rc-switch' }, [els.selfParent, h('span', { text: 'זה מכשיר של הורה — לא לשלוט בו מרחוק' })]),
+    h('p', { class: 'hint rc-sub', text: 'מכשיר של הורה לא מקבל פקודות ולא מדווח מה מתנגן בו, אבל אפשר לשלוט ממנו בשאר המכשירים.' })
+  ]);
+  els.selfHeldText = h('p', { class: 'form-msg rc-line warn' });
+  const release = button('שחרור כל ההגבלות במכשיר הזה', { cls: 'btn-danger', act: 'self-release' });
+  release.addEventListener('click', () => run(release, async () => {
+    if (typeof deps.localRelease === 'function') await deps.localRelease();
+    await readHeld();
+    toast('ההגבלות במכשיר הזה שוחררו');
+  }));
+  els.selfHeld = h('div', { class: 'rc-held hidden' }, [els.selfHeldText, h('div', { class: 'row-btns' }, [release])]);
+  els.self = h('div', { class: 'rc-box hidden' }, [h('h3', { class: 'rc-h', text: 'המכשיר הזה' }), els.selfBody, els.selfHeld]);
+
+  els.devCount = h('span', { class: 'list-count' });
+  els.devEmpty = h('p', { class: 'list-empty hidden' });
+  els.devList = h('div', { class: 'rc-devices' });
+  els.devWrap = h('div', { class: 'hidden' }, [
+    h('div', { class: 'list-head' }, [h('h3', { class: 'rc-h', text: 'מכשירי המשפחה' }), els.devCount]),
+    els.devEmpty, els.devList
+  ]);
+
+  buildAdvanced();
+  root.replaceChildren(h('p', { class: 'hint', text: INTRO }), els.link, els.notice, els.setup, els.devWrap, els.self, els.adv);
+}
+
+/* ---------------- public ---------------- */
+
+/**
+ * Build the tab into `rootEl`. `d`:
+ *   profiles() → [{ id, name, emoji }]        this device's profiles (ids are the family's)
+ *   localRestrictions() → ['lock'|'volume'|'dim']   what a phone left on, on this device
+ *   localRelease()                             — release all of them (we are behind the code)
+ *   media: { pick(source) → File | null        the file picker ('file') or the camera app ('camera')
+ *            upload(file) → { ok, id, at } | { ok: false, error }   into the family's Drive
+ *            sweep(at) }                       old recordings leave that Drive (never throws)
+ * → { show, hide, refresh }
+ */
+export function mountRemotePanel(rootEl, d) {
+  root = rootEl;
+  deps = d && typeof d === 'object' ? d : {};
+  buildSkeleton();
+  return { show: showPanel, hide: hidePanel, refresh: schedulePaint };
+}
+
+/** The tab came on screen: hold the family view open and keep the clock texts moving. */
+async function showPanel() {
+  if (!root) return;
+  if (!visible) {
+    visible = true;
+    ticks = 0;
+    clock = setInterval(() => {
+      ticks += 1;
+      if (ticks % HELD_EVERY_TICKS === 0) readHeld().then(schedulePaint, schedulePaint);
+      else schedulePaint();
+    }, CLOCK_TICK_MS);
+    reloadForms();
+  }
+  paint();
+  await readHeld();
+  // the tab can be left during that read: watching must not be switched back ON after
+  // hidePanel switched it off (a tablet would keep publishing for a screen nobody sees)
+  if (!visible) return;
+  schedulePaint();
+  try { await remoteWatch(true); } catch { /* never throws by contract */ }
+  schedulePaint();
+}
+
+/** The tab (or the whole parent screen) was left: stop watching — a tablet nobody looks at
+ *  goes back to publishing nothing. */
+function hidePanel() {
+  if (!visible) return;
+  visible = false;
+  if (clock !== null) { clearInterval(clock); clock = null; }
+  if (paintTimer !== null) { clearTimeout(paintTimer); paintTimer = null; }
+  // The answer to a PRESS belongs to the visit it was pressed in: found again an hour
+  // later, "pause — done ✓✓" reads as news. (What a standing request is doing — a lock, a
+  // ceiling — is state, not news: those lines are rebuilt from the engine on every paint.)
+  for (const c of cards.values()) { c.note = null; c.lastCmd = null; }
+  setMsg(els.notice, null);
+  setMsg(els.urlMsg, null);
+  setMsg(els.dedupMsg, null);
+  remoteWatch(false).catch(() => {});
+}

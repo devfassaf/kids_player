@@ -30,7 +30,7 @@ import {
   getDeletedCustomFolders, putDeletedCustomFolders,
   loadDenyRecords, denyActive, tx, profScope, putVideoStates, getVideoState, purgeProfile
 } from './db.js';
-import { getAllSettings, putAllSettings, mergeSettings } from './settings.js';
+import { getAllSettingsStrict, putAllSettings, mergeSettings } from './settings.js';
 import { getDeletedProfiles, putDeletedProfiles, mergeDeletedProfiles } from './store.js';
 
 const DRIVE = 'https://www.googleapis.com/drive/v3';
@@ -839,8 +839,10 @@ async function buildLocalDoc(profiles) {
     });
     profileState[p.id] = states;
   }
+  // (the STRICT read, v1.2.0: a document built from settings that could not be READ would
+  // upload "no parent code, no family key" over the family's backup — the build rejects)
   return { profiles, libraries, profileState, profileSources,
-    settings: await getAllSettings(), deletedProfiles: await getDeletedProfiles() };
+    settings: await getAllSettingsStrict(), deletedProfiles: await getDeletedProfiles() };
 }
 
 async function applyRemoteDoc(doc) {
@@ -1003,8 +1005,11 @@ async function applyRemoteDoc(doc) {
   // overwritten: a change made HERE since the last push must not be undone by a doc that
   // predates it. The merged entries keep their ORIGINAL `at` — restamping an applied
   // record would make it instantly newer than the peer's and the two would ping-pong
-  // forever (the same reason mergeChannelForApply exists).
-  if (doc.settings) await putAllSettings(mergeSettings(await getAllSettings(), doc.settings));
+  // forever (the same reason mergeChannelForApply exists). The local side is the STRICT
+  // read (v1.2.0): merged into settings that could not be READ, the peer's older answers
+  // would simply replace this device's newer ones — the apply rejects instead, and the
+  // next pull does it properly.
+  if (doc.settings) await putAllSettings(mergeSettings(await getAllSettingsStrict(), doc.settings));
 
   // v1.0.25 — a peer's deleted-profile tombstones become OURS. Without this only the
   // device that pressed delete remembers, so every other device keeps pushing the profile

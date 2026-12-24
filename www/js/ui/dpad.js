@@ -15,6 +15,9 @@ import { handleTvKey } from '../player.js';
 
 const KEY_DIR = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
 
+/** A card from the parent's phone is on screen (v1.2.0): it owns the remote while it is up. */
+const cardUp = () => !!document.querySelector('.rc-overlay:not(.hidden)');
+
 /** Focusable, actually-visible controls of the current context (modal wins). */
 function candidates() {
   // v1.0.29: the preview bubble is an OVERLAY, not a view (that is its whole design —
@@ -22,11 +25,18 @@ function candidates() {
   // its buttons: on TV the bubble opened and the remote was trapped behind it. Priority
   // matches stacking: modal (a confirm can stack over the bubble) → open bubble → view.
   const pv = document.getElementById('preview-bubble');
-  const scope = isModalOpen()
+  // v1.2.0 — a remote-control overlay (a parent's message, "find the tablet") is the top
+  // of the stack while it is up, above the modal too: without this a TV remote could
+  // never reach its one button, and the arrows would walk the screen underneath it.
+  // Several can be up at once, and their order in the document IS their stacking order
+  // (recorded message, written message, siren): the LAST one up is the one on top.
+  const cards = document.querySelectorAll('.rc-overlay:not(.hidden)');
+  const rc = cards.length ? cards[cards.length - 1] : null;
+  const scope = rc || (isModalOpen()
     ? document.getElementById('modal')
     : (pv && !pv.classList.contains('hidden'))
       ? pv
-      : document.querySelector('.view.active');
+      : document.querySelector('.view.active'));
   if (!scope) return [];
   // v1.0.28: `summary` is focusable and toggles its <details> natively on Enter — but it
   // was missing here, so every folded section (the rejected archive since v1.0.23, the
@@ -63,7 +73,10 @@ function onKeyDown(e) {
 
   const els = candidates();
   const focusedIdx = els.indexOf(active);
-  const watchMode = nav.isActive('watch') && !isModalOpen();
+  // v1.2.0 — never PLAYER mode under a parent's card. A video opened under one (a parent's
+  // "play") blurred the card's button, and from then on OK paused and played the video
+  // under the card while no arrow could reach the card's own button (review finding).
+  const watchMode = nav.isActive('watch') && !isModalOpen() && !cardUp();
 
   // Watch-view focus model: top buttons (🏠/🗑️) ↕ PLAYER (nothing focused) ↕ grid.
   if (watchMode && focusedIdx < 0) {
@@ -115,6 +128,7 @@ function onKeyDown(e) {
 
 /** Entering the watch view starts in player mode (nothing focused). */
 function onViewChange() {
+  if (cardUp()) return; // the focus is the card's (v1.2.0): entering the watch view under it takes nothing
   if (nav.isActive('watch') && document.activeElement && document.activeElement !== document.body) {
     try { document.activeElement.blur(); } catch {}
   }

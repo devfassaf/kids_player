@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — module map, data model, and flows
 
-> Testing: [docs/TESTING.md](docs/TESTING.md). Release records: [docs/V1032.md](docs/V1032.md), [docs/V1026.md](docs/V1026.md), [docs/V1025.md](docs/V1025.md).
+> Testing: [docs/TESTING.md](docs/TESTING.md). Remote control: [docs/REMOTE_CONTROL.md](docs/REMOTE_CONTROL.md) (design, as built) + [docs/REMOTE_SETUP.md](docs/REMOTE_SETUP.md). Release records: [docs/V1032.md](docs/V1032.md), [docs/V1026.md](docs/V1026.md), [docs/V1025.md](docs/V1025.md).
 
 Companion to [CLAUDE.md](CLAUDE.md) (invariants) and [DEVELOPMENT.md](DEVELOPMENT.md)
 (original architecture + overhaul addendum §14-§18). This file answers "where does X
@@ -52,9 +52,69 @@ live and how does data flow".
 | `app.js` | boot + all views (connect/profiles/folders home/folder/watch/pin/parent) + launch update prompt + attention dots + wiring — the candidate for a future views/ split | everything above |
 | `pin.js` | SHA-256 parent PIN. v1.0.25: the hash lives in the SYNCED settings channel, so one family code opens the parent screen on every device; an existing Preferences hash is lifted across on first read (the other settings deliberately do NOT migrate) | platform, settings |
 
+### Remote control (v1.2.0) — its own lane
+
+Full design, threat model and command catalog: [docs/REMOTE_CONTROL.md](docs/REMOTE_CONTROL.md).
+The lane is deliberately separate from the Drive/sync lane above: Drive carries the library
+(and the family key, as one more synced account setting); Firebase carries signals only.
+
+| Module | Role | Depends on |
+|---|---|---|
+| `remotelogic.js` | **every pure decision of the feature**: ids and `remotePaths`, the payload makers/readers (`makeCommand`/`readCommand`, `makeWant`/`readWant`, lease, ack, registry, status — a reader re-normalizes everything, a sender's word is never taken), `commandVerdict`/`noteCommand` (TTL, future tolerance, the handled-ids list and the replay floor), `wantVerdict`, `lockPlan`/`containPlan`/`evalRemoteLock`, `commandGate` (what the SCREEN allows), `enablePlan`, `statusPublishPlan`, `transportMode`/`backoffMs`, `createSseParser`/`applyDbEvent`, the small decisions the tablet's handlers are built on (`transportPlan` — a parent's pause under a card, `cardHoldPlan` — every card pauses a playing video, `overlayResume`/`siteReturnPlan` — what comes back when the last card goes, `remoteLockStarted`/`armedAfterRest` — "the tablet rested", `ringLeftover` — the level a siren that never ended still owes, put back only downward, `fixedVolumeRefuses`, `dimLevel`, `failureCode` — a handler's word is never an answer by itself), the catalogs (`COMMANDS`, `WANTS`, `ACK_CODES`) and every Hebrew sentence the tab shows (`linkText`, `wantText`, …). Node-tested end to end | — (imports nothing) |
+| `remotecrypto.js` | the family key (`newFamilyKey`/`isFamilyKey`), HKDF derivation of the mailbox address + a non-extractable AES-256-GCM key (`deriveFamily`), `seal`/`open` (AAD = the node's identity; `open` answers `undefined` for anything that is not the family's and never throws; a short plaintext is padded to a 256-byte bucket so a ciphertext's LENGTH does not name the button that was pressed). WebCrypto only — no fallback cipher | — (imports nothing) |
+| `rtdb.js` | Firebase Realtime Database over the WebView's own `fetch`: REST (`get`/`put`/`patch`/`remove`, real verbs with a sticky POST-override fallback — for a write the network refused and, rarely, for one that timed out; 6s timeout; a non-JSON 200 is an error; a body is read up to a ceiling and no further — `overflow`), `serverTime` (the `{".sv":"timestamp"}` clock probe), `stream` (one SSE connection with a connect timeout and a staleness watchdog; the reconnect/backoff/poll-fallback policy lives in the engine), `normalizeDbUrl`, and `typedDbUrl` — what a TYPED address asks for (a blank field, also one holding only spaces, is "back to the build's own"; anything else must be a usable address). No SDK | remotelogic (3 constants + the parser) |
+| `remote.js` | **the engine** — `createRemote(deps)`: one instance plays both parts (controlled device: inbox subscription → open → judge → run → receipt, status only while leased; parent: `pub` subscription, leases, `send`/`setWant`, the outbox for desired states). EVERYTHING it touches is injected (database client, store, key reader, the wall clock AND a monotonic one, timers, the app's handlers), which is what lets `test/remote.test.mjs` run two engines against the emulator with the real transport and cipher. Its standing rules: nothing is judged, answered or announced before THIS session measured the server's clock; a receipt is owed (on disk) until it is written, once; a standing request is written one at a time per node, after a look at what is there; a device's card and status only move forward, measured against the newest stamp ever seen (never against what happens to be held); `watch()` / `unwatch()` are settled in the order they were asked — the last call wins; a mailbox too large to read is a flood, said and thinned, never retried every five seconds. Persists `remote:state` + `remote:audit` only — ids, stamps, codes and a 16-hex tag of the address, never the key | remotelogic, remotecrypto |
+| `remotehost.js` | the ONE place that builds the engine and feeds it the app: resolves the database address (the family's synced `remoteDbUrl` → the build's `keys.remoteDbUrl()`), reads the key and the dedup windows from settings.js, re-reads them when a settings write lands (`onSettingsWritten`), and owns `enableRemote` / `rotateRemoteKey` / `disableRemote` (each pulls the backup FIRST through an injected hook, so a second device adopts the family's key instead of minting its own) | remote, rtdb, remotecrypto, remotelogic, settings, platform, keys; `update.js` dynamically |
+| `ui/remotepanel.js` | the parent tab ("שליטה מרחוק"): `mountRemotePanel(root, deps)`. Device cards are keyed by device id and patched in place (a repaint must not close what the parent opened or eat what they are typing); live only while the tab is on screen — that is what starts and stops the "watching" leases. Its DOM outlives a visit, so the answer to a press is taken off when the tab is left and the two advanced forms (the same-press windows, the family's database address) are read again when it comes back; the address form is read again mid-visit too, with every engine the host builds (it builds one only when the address changed), and an answer leaves with the section or the address it was given for; the address has two fields and ONE writer (`saveUrl`). The recorded message's flow lives here too (choose → `mediaSendRefusal` → upload → sweep → the sealed `media` command); the picker and the Drive door are HANDED to it (`deps.media`), so the tab itself names no input and makes no request | remotehost, remotelogic, medialogic, db, search, ui/modal, ui/toast |
+| `medialogic.js` | **the pure half of "a recorded message from the parent"**: what may be sent (`mediaAccept` — type judged by the file's own type, else its extension; 64 MB) and when (`mediaSendRefusal`), the name and tag a recording carries in Drive (`mediaMetadata` — `kpMsg`, never the backup's tags), the multipart ends, what each answer of Drive means (`readUploadResult` — a full Drive told from a rate limit by Drive's own reason; `readMediaInfo` → ok / absent / foreign / unreadable), the tablet's answers (`mediaRefusal`, `mediaFirstAnswer`), the card (`mediaCardView`, `mediaPhaseOn`, `mediaShownKind` — a clip whose picture cannot be decoded is a voice message, `mediaCardFocus`), the waits (`MEDIA_ANSWER_WAIT_MS`, `mediaTransferTimeoutMs`) and ⚠️ `retentionPlan` — the ONE function that names files to DELETE in the Drive that holds the family's backup, written so the backup cannot be named | — (imports nothing) |
+| `drivemedia.js` | **the Drive door for recordings** — `makeDriveMedia(deps)` → `upload` / `info` / `download` (which a caller can give up: an `AbortSignal`) / `sweep`, over the WebView's own `fetch` (a recording is tens of megabytes; the native HTTP bridge would carry it as a base64 string). EVERYTHING is injected (fetch, a SILENT token, the ids it must never delete, clock, timers), so node drives this very module against an in-memory Drive. Nothing in it throws and nothing in it asks a person for anything: on the child's tablet a consent screen must never come up because a parent sent a video. One instance, built in `app.js` | medialogic |
+
+What the feature added to existing modules: `keys.js` `remoteDbUrl()` (the build's database
+address, from the same gitignored `keys.local.js`; NOT a secret), `settings.js`
+`onSettingsWritten` (a write observer — local writes AND a peer's values applied by a pull)
+and `getAllSettingsStrict` (a read that THROWS instead of answering `{}` — `putSetting`, the
+Drive document and the parent gate are built on it: what could not be read is never taken
+for empty), `pin.js` `pinGateMode` (unknown ⇒ the VERIFY pad, never SETUP),
+`plan.js` `PARENT_TAB_IDS` gained `'remote'`, `platform.js` `deviceStatus` /
+`setDeviceVolume` / `setVolumePolicy` / `setScreenBrightness` / `speakText` / `stopSpeaking`
+(never throw; a browser answers "unsupported"), `ui/sound.js` `playRing`/`stopRing`,
+`ui/dpad.js` (a parent's card owns the TV remote while it is up — the top one of the stack),
+`index.html` (the three cards, `#rc-media` < `#rc-msg` < `#rc-ring` — their order in the page
+IS their stacking order — and the parent's two file inputs, one of which carries the page's
+only `capture` attribute) and `app.js` — the handlers (`runRemoteCommand`, the four
+`applyRemote*` wants, `remoteAppStatus`, `remoteLocalRelease`), the cards and what waits under
+them (`remoteHoldVideo` / `remoteReleaseVideo` / `remoteVideoStarted` / `remoteVideoEnded`),
+the recorded message's player (`remoteMedia`), the one `driveMedia` door — plus
+`initRemote()`, which is started but never awaited at boot.
+
+```
+phone: tab button → remote.send / setWant ── seal(AAD = node) ──► PUT  f/<fid>/to/<tablet>/…
+tablet: SSE on f/<fid>/to/<tablet> ─► open ─► commandVerdict / wantVerdict (server clock)
+        ─► commandGate (what is on screen) ─► app.js handler ─► seal(receipt) ─► pub/ack/…
+phone: SSE on f/<fid>/pub (only while the tab is open) ─► open ─► "בוצע ✓" / "לא בוצע — …"
+
+a recorded message (the ONLY thing of this feature that touches Drive besides the key):
+phone: a finished file ─► drivemedia.upload ─► the family's Drive (tag kpMsg) ─► sweep(older than a day)
+       └─ sealed `media` { file id, auto } ─► tablet: drivemedia.info (is it one of ours?) ─► download ─► card #rc-media
+```
+
+Dev tooling: [tools/fake-rtdb.mjs](tools/fake-rtdb.mjs) is an in-process emulator of the
+database that ENFORCES [firebase/database.rules.json](firebase/database.rules.json)'s tree (a
+test proves the two agree); `npm run serve` mounts it at `/__rtdb`, so two browser tabs on
+two ports can be a phone and a tablet (docs/TESTING.md §3).
+
 Native (android/, canonical copies in native-reference/): `MainActivity.java`
-(YouTube-nav blocking, real fullscreen, popups, share onNewIntent, and the site-viewer
-back/pause/resume hooks), `KidsNativePlugin.java` (keepAwake, share inbox, APK installer),
+(YouTube-nav blocking, real fullscreen, popups, share onNewIntent, the site-viewer
+back/pause/resume hooks, and since v1.2.0 the volume-key gate — `dispatchKeyEvent` asks
+`KidsNativePlugin.volumeKeyBlocked` FIRST, ahead of the TV kiosk guard), `KidsNativePlugin.java`
+(keepAwake, share inbox, APK installer; v1.2.0: `getDeviceStatus`, `setVolume`,
+`setVolumePolicy` — a ceiling + locked volume keys, held by the key gate and by a
+VOLUME_CHANGED receiver; ONE percent→step mapping (floor, never below one audible step for a
+positive percent) shared by the ceiling, the setter and the key gate — `setBrightness` (this
+window only, floored at 5%) and `speak`/`stopSpeaking`
+(TextToSpeech, which is why the manifest gained a `<queries>` entry — and a second one for
+the camera app that the parent's "צילום סרטון" hands over to — and NO permission: the app
+records nothing, it is given a finished file),
 `GoogleAuthPlugin.java` (AuthorizationClient drive.file), `KidsWebPlugin.java` (v1.0.45 —
 the restricted site viewer: the ONLY place a child's web navigation is enforced; see
 [docs/WEBSITES.md](docs/WEBSITES.md)), `PlaybackService.java` (v1.0.63 — the app's ONLY

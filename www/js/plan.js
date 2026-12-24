@@ -1681,8 +1681,9 @@ export function attentionDot({ pending = 0, updateReady = false } = {}) {
   return null;
 }
 
-/** The parent screen's tabs, in order. app.js renders from this list. */
-export const PARENT_TAB_IDS = ['about', 'approve', 'add', 'sources', 'sites', 'settings'];
+/** The parent screen's tabs, in order. app.js renders from this list.
+ *  v1.2.0 — 'remote' (שליטה מרחוק) is LAST on purpose: every older tab keeps its place. */
+export const PARENT_TAB_IDS = ['about', 'approve', 'add', 'sources', 'sites', 'settings', 'remote'];
 
 /**
  * v1.0.24 — PURE: which parent-screen tab opens?

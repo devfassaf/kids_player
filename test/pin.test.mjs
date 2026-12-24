@@ -91,6 +91,53 @@ test('a PIN cleared on ONE device is not resurrected by the legacy key', async (
   assert.equal(await pin.hasPin(), false, 'a cleared PIN came back from the legacy key');
 });
 
+test('a parent code that could not be READ is not "no code": the gate never offers to choose a new one (v1.2.0)', async () => {
+  // Every door in the app asks hasPin() and opens the SETUP flow when the answer is no. The
+  // settings store is read through the native bridge, and a read that failed used to come
+  // back as "nothing stored" — so one bad read handed whoever was holding the tablet the
+  // chance to choose the parent code, and the gate then opened for them.
+  store.clear();
+  await pin.setPin('1234');
+  const before = storedHash();
+  assert.ok(before, 'a code is stored');
+  let failing = true;
+  const writes = [];
+  globalThis.window = { Capacitor: { Plugins: { Preferences: {
+    // the settings document cannot be read; every other key answers (the legacy key is gone)
+    get: async ({ key }) => {
+      if (failing && key === 'settings') throw new Error('bridge not ready');
+      return { value: store.has(key) ? store.get(key) : null };
+    },
+    set: async ({ key, value }) => { writes.push(key); store.set(key, value); },
+    remove: async ({ key }) => { store.delete(key); }
+  } } } };
+  try {
+    await assert.rejects(() => pin.hasPin(), /bridge not ready/, 'NOT "false" — false is what opens the setup flow');
+    await assert.rejects(() => pin.verifyPin('1234'), /bridge not ready/);
+    await assert.rejects(() => pin.verifyPin(''), /bridge not ready/);
+    // …and a code chosen in that moment is not written over the family's
+    await assert.rejects(() => pin.setPin('9999'), /bridge not ready/);
+    await assert.rejects(() => pin.clearPin(), /bridge not ready/);
+    assert.deepEqual(writes, [], 'nothing was written');
+    assert.equal(storedHash(), before);
+    // the door itself: unknown asks for the CODE, never for a new one
+    assert.equal(await pin.pinGateMode(), 'verify');
+    // the store answers again: the same code, and only that code
+    failing = false;
+    assert.equal(await pin.pinGateMode(), 'verify');
+    assert.equal(await pin.hasPin(), true);
+    assert.equal(await pin.verifyPin('1234'), true);
+    assert.equal(await pin.verifyPin('9999'), false);
+  } finally { delete globalThis.window; }
+  // 'setup' is offered in exactly one case: the store ANSWERED, and holds no code
+  store.clear();
+  assert.equal(await pin.pinGateMode(), 'setup');
+  await pin.setPin('1234');
+  assert.equal(await pin.pinGateMode(), 'verify');
+  await pin.clearPin();
+  assert.equal(await pin.pinGateMode(), 'setup', 'a code the parent cleared is no code');
+});
+
 test('a wrong PIN is refused — including near-misses and junk', async () => {
   store.clear();
   await pin.setPin('1234');

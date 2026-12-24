@@ -16,3 +16,27 @@ export async function defaultYtApiKey() {
   }
   return cached;
 }
+
+let cachedDbUrl = null;
+
+/**
+ * v1.2.0 — the remote-control MAILBOX this build ships with: a Firebase Realtime Database
+ * URL, exported from the same gitignored file as `REMOTE_DB_URL`.
+ *
+ * It is NOT a secret (unlike the API key above): the address alone opens nothing — every
+ * payload is sealed with a key only the family's own devices hold, and the database rules
+ * give a stranger nothing to read. It lives in keys.local.js so that a fork points its own
+ * build at its own free project without touching tracked source, and so that a clone with
+ * no such file simply has the feature switched off.
+ * Missing file / missing export → '' → "not configured": the app sends NOTHING.
+ */
+export async function remoteDbUrl() {
+  if (cachedDbUrl !== null) return cachedDbUrl;
+  try {
+    const m = await import('./keys.local.js');
+    cachedDbUrl = typeof m.REMOTE_DB_URL === 'string' ? m.REMOTE_DB_URL : '';
+  } catch {
+    cachedDbUrl = '';
+  }
+  return cachedDbUrl;
+}

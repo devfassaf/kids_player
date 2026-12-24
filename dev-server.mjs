@@ -2,6 +2,11 @@
 // - Serves www/ with `Cache-Control: no-store` so you always get the latest code (no stale modules).
 // - Provides a same-origin `/__proxy?url=` endpoint that fetches remote lists server-side, so the
 //   browser never hits a CORS wall when loading a Google Sheet / Drive file.
+// - Mounts an in-memory stand-in for the Firebase Realtime Database under `/__rtdb`
+//   (tools/fake-rtdb.mjs, v1.2.0), so remote control can be exercised end to end with no
+//   Firebase project: point the app at `http://localhost:5173/__rtdb` (parent screen →
+//   שליטה מרחוק → כתובת מסד הנתונים). It enforces the SAME rules as
+//   firebase/database.rules.json, holds nothing on disk and forgets everything on restart.
 // The installed Android app NEVER uses this — it fetches natively via CapacitorHttp.
 //
 // Hardening: binds to 127.0.0.1 only (not reachable from the LAN), the proxy refuses private/loopback
@@ -13,6 +18,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createFakeRtdb, asHttpHandler } from './tools/fake-rtdb.mjs';
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), 'www');
 const PORT = process.env.PORT || 5173;
@@ -36,8 +42,13 @@ function isBlockedHost(h) {
   return false;
 }
 
+// One database per server process — two browser tabs (a "phone" and a "tablet") meet in it.
+const rtdbEmulator = asHttpHandler(createFakeRtdb(), { prefix: '/__rtdb' });
+
 const server = createServer(async (req, res) => {
   try {
+    // the emulator answers (and streams) by itself; true = the request was its own
+    if (rtdbEmulator(req, res)) return;
     const u = new URL(req.url, 'http://localhost');
 
     // Same-origin proxy for remote lists (dev only). GET passes through as before;
