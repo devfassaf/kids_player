@@ -764,3 +764,156 @@ export function exitApp() {
   if (App && App.exitApp) { App.exitApp(); return; }
   try { window.close(); } catch {}
 }
+
+/* ---------------- remote control: device levers (v1.2.0) ---------------- */
+// A parent's phone steers this tablet (docs/REMOTE_CONTROL.md). These six are the thin end
+// of that: the DEVICE facts and levers the native side holds (KidsNativePlugin's v1.2.0
+// block) — media volume and a ceiling over it, this window's brightness, the battery, and
+// a voice for a message to a child who cannot read. The protocol, the decisions and every
+// "may this phone do that" live above this layer; nothing here decides anything.
+//
+// THE CONTRACT, the same for all six:
+//   - NEVER THROWS, never rejects — a remote command lands on a child's tablet with no
+//     adult in front of it, so a bridge error must end as a value, not an unhandled rejection;
+//   - A MISSING BRIDGE (the browser preview, an older APK) ANSWERS THE STATUS QUO — null /
+//     false, and the caller reports "not available on this device" instead of pretending;
+//   - NUMBERS ARE SANITIZED HERE, before the bridge: Capacitor's getInt() answers its
+//     DEFAULT for anything that is not a whole number, so an unrounded 42.5 would silently
+//     become "no ceiling" on the native side.
+
+/**
+ * A whole number in [lo, hi], or `fallback` when `n` is not a number at all.
+ * typeof FIRST: Number(null), Number('') and Number(false) are all 0, and a zero here is
+ * never neutral — as a volume it is "mute", as a ceiling it is "silence everything" (the
+ * plan.screenOffMinutes trap). A finite number out of range is CLAMPED, not refused: 140
+ * from a slider that overshot means "as loud as it goes".
+ */
+function wholeInRange(n, lo, hi, fallback) {
+  if (typeof n !== 'number' && typeof n !== 'string') return fallback;
+  if (typeof n === 'string' && n.trim() === '') return fallback;
+  const v = Number(n);
+  if (!Number.isFinite(v)) return fallback;
+  return Math.min(hi, Math.max(lo, Math.round(v)));
+}
+
+/**
+ * What the parent's phone shows about this tablet -> the native status object
+ * { volume, volumeMax, volumeKeysLocked, volumeFixed, brightness, battery, charging,
+ *   model, manufacturer, sdk }, or null (no bridge / the read failed).
+ * `volume` and `battery` are -1 when they could not be read and `brightness` is -1 while
+ * the screen follows the system — map all three before drawing them: clamped into 0..100
+ * they would read as "0%".
+ * The native read RE-ASSERTS the volume policy first (the ceiling, and the level a button
+ * lock holds) — a belt for a device whose volume-changed broadcast never arrives, not the
+ * mechanism: the policy is held natively, by a receiver and a route watch.
+ */
+export async function deviceStatus() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.getDeviceStatus) return null;
+  try {
+    const r = await kids.getDeviceStatus();
+    return r && typeof r === 'object' && !Array.isArray(r) ? r : null;
+  } catch { return null; }
+}
+
+/**
+ * Set the media volume -> the volume the stream actually has afterwards (0..100), or null.
+ * The parent's ceiling clamps it natively unless `force` is LITERALLY true — and force is
+ * for "find the tablet" alone, which has to be heard whatever the ceiling says (the native
+ * side re-clamps by itself two minutes later, so a ring that dies midway cannot leave a
+ * limited tablet at full volume).
+ * A percent that is not a number changes NOTHING: junk must never be read as silence.
+ */
+export async function setDeviceVolume(percent, opts = {}) {
+  const pct = wholeInRange(percent, 0, 100, null);
+  if (pct === null) return null;
+  const force = !!opts && opts.force === true; // read by hand: destructuring null would reject
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.setVolume) return null;
+  try {
+    const r = await kids.setVolume({ percent: pct, force });
+    return r && Number.isFinite(r.volume) ? r.volume : null;
+  } catch { return null; }
+}
+
+/**
+ * The parent's standing volume policy -> { volume, volumeMax, volumeKeysLocked } as the
+ * device now holds it (`volume` -1 = the stream could not be read), or null.
+ * { max: 100, lockKeys: false } IS "no policy", and it is
+ * also what every junk or missing field means: a ceiling that is not a number is no
+ * ceiling, a lock that is not literally true is no lock. The direction is deliberate — a
+ * corrupted call must never mute or lock a tablet nobody limited.
+ * The native statics outlive a page reload, so push this on EVERY boot, "no policy" included.
+ */
+export async function setVolumePolicy(policy = {}) {
+  const p = policy && typeof policy === 'object' ? policy : {};
+  const max = wholeInRange(p.max, 0, 100, 100);
+  const lockKeys = p.lockKeys === true;
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.setVolumePolicy) return null;
+  try {
+    const r = await kids.setVolumePolicy({ max, lockKeys });
+    if (!r || typeof r !== 'object') return null;
+    return {
+      volume: Number.isFinite(r.volume) ? r.volume : null,
+      volumeMax: Number.isFinite(r.volumeMax) ? r.volumeMax : null,
+      volumeKeysLocked: r.volumeKeysLocked === true
+    };
+  } catch { return null; }
+}
+
+/**
+ * Dim this app's window: 1..100, or -1 = follow the system -> boolean (applied as asked).
+ * EVERYTHING that is not a whole 1..100 means "follow the system" — 0, a negative, junk —
+ * because the one unsafe reading of a bad value is a screen left dark. It is the WINDOW's
+ * brightness, not the system setting: it ends when the child leaves the app, and a new
+ * window (an app restart) starts on the system's again, so re-apply it on boot.
+ */
+export async function setScreenBrightness(percent) {
+  const n = wholeInRange(percent, -1, 100, -1);
+  const pct = n >= 1 ? n : -1;
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.setBrightness) return false;
+  try {
+    const r = await kids.setBrightness({ percent: pct });
+    return !!r && r.brightness === pct;
+  } catch { return false; }
+}
+
+/** The native side caps a spoken message at the same length (KidsNativePlugin
+ *  SPEAK_MAX_CHARS) — clipped here first so a huge string never crosses the bridge. */
+const SPEAK_MAX_CHARS = 500;
+
+/** Trimmed and capped, never cutting a surrogate pair in half (the lone half is read out
+ *  as a replacement character). The same rule the Java applies — and the only copy of it a
+ *  node test can run. */
+function clipSpeech(text) {
+  const t = typeof text === 'string' ? text.trim() : '';
+  if (t.length <= SPEAK_MAX_CHARS) return t;
+  let end = SPEAK_MAX_CHARS;
+  const last = t.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return t.slice(0, end).trim();
+}
+
+/**
+ * Say `text` aloud in Hebrew -> boolean, and ONLY an explicit `ok === true` counts: an
+ * initialised engine with a Hebrew voice accepted the utterance. No voice installed, no
+ * engine, an empty message, a missing bridge and a thrown bridge error are all just
+ * `false` — "said" on the parent's phone must never mean "probably said".
+ * (The voice mixes over a playing video; pausing around it is the caller's decision.)
+ */
+export async function speakText(text) {
+  const t = clipSpeech(text);
+  if (!t) return false;
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.speak) return false;
+  try { return (await kids.speak({ text: t })).ok === true; } catch { return false; }
+}
+
+/** Cut whatever is being said. Never throws; a no-op without the bridge. */
+export async function stopSpeaking() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.stopSpeaking) return;
+  try { await kids.stopSpeaking(); } catch {}
+}

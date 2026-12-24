@@ -1267,6 +1267,119 @@ html.tv .tile:active, html.tv button:active { transform: none; }
 .yts-browse-thumb.yts-wide { width: 84px; aspect-ratio: 16 / 9; border-radius: 10px; }
 .yts-browse-body { flex: 1 1 auto; min-width: 0; }
 
+/* ---------- Remote control: what a parent's phone shows on this screen (v1.2.0) ----------
+   A message and "find the tablet". ABOVE the modal and the floating mini-player (both can
+   be up when one arrives) and BELOW the toast. Never above a FULLSCREEN video — nothing
+   outside the fullscreen element can be — which is why app.js leaves fullscreen first. */
+.rc-overlay {
+  position: fixed; inset: 0; z-index: 80; display: flex;
+  overflow-y: auto; overscroll-behavior: contain; padding: 14px;
+  background: rgba(45, 42, 74, 0.62);
+}
+.rc-overlay-ring { z-index: 81; background: rgba(163, 50, 58, 0.72); }
+.rc-card {
+  margin: auto; background: #fff; border-radius: 28px; box-shadow: var(--shadow);
+  padding: 26px 26px 24px; width: min(92vw, 480px); text-align: center;
+  animation: modalPop 0.18s ease-out;
+}
+.rc-emoji { font-size: 64px; line-height: 1.1; }
+.rc-emoji-ring { animation: splash-bob 0.7s ease-in-out infinite; }
+.rc-title { font-size: 24px; margin: 10px 0 6px; color: var(--ink); }
+/* the parent's own words: large (a child is the reader), and never clipped — a long
+   message scrolls the overlay rather than losing its end */
+.rc-text { font-size: 26px; font-weight: 800; color: var(--ink); margin: 0 0 20px;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.rc-overlay-ring .rc-text { font-size: 19px; font-weight: 700; color: var(--muted); }
+.rc-ok { font-size: 20px; min-height: var(--tap); padding: 12px 30px; }
+/* a RECORDED message: the parent's video sits on the card itself (never fullscreen — the
+   card's own "close" must stay reachable), and a voice note has no frame at all */
+.rc-media-slot { margin: 6px 0 14px; border-radius: 18px; overflow: hidden; background: #1c1a2e; }
+.rc-media-slot video { display: block; width: 100%; max-height: 46vh; object-fit: contain; background: #1c1a2e; }
+.rc-media-slot audio { display: none; }
+.rc-media-text { font-size: 22px; margin-bottom: 16px; }
+.rc-media-text:empty { display: none; }
+.rc-media-btns { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+
+/* "N more minutes, then we rest" — a chip, never interactive: it must not take a tap
+   meant for the video or the grid under it. */
+.rc-countdown {
+  position: fixed; z-index: 70; top: calc(10px + env(safe-area-inset-top, 0px));
+  left: 50%; transform: translateX(-50%);
+  padding: 8px 16px; border-radius: 999px;
+  background: rgba(45, 42, 74, 0.9); color: #fff;
+  font-size: 17px; font-weight: 800; white-space: nowrap;
+  pointer-events: none; box-shadow: 0 6px 18px rgba(45, 42, 74, 0.35);
+}
+/* the in-player twin: positioned in the player's own box, and shown ONLY while the player
+   is the fullscreen element (the outside chip covers every other case) */
+.rc-countdown-fs { position: absolute; z-index: 5; top: 12px; display: none; }
+.player-wrap:fullscreen .rc-countdown-fs:not(.hidden),
+.player-wrap:-webkit-full-screen .rc-countdown-fs:not(.hidden) { display: block; }
+html.pip .rc-countdown { display: none; }
+
+/* ---------- Remote control: the parent's tab (v1.2.0) ----------
+   Built by ui/remotepanel.js. One card per device of the family, and every kind of control
+   inside a card is its own <details> — ten kinds of control still fit a phone screen.
+   (.rc-card / #rc-msg above belong to the CHILD's overlays; the tab uses .rc-dev / .rc-line.) */
+/* The only two-word tab: unbroken, so the row gives it the width its label needs (a flex
+   item never shrinks below its min-content) instead of wrapping it and growing a taller row. */
+#tab-remote { white-space: nowrap; }
+.rc-line { margin: 8px 0; min-height: 0; font-size: 15px; overflow-wrap: anywhere; }
+.rc-line:empty { display: none; }
+.rc-box { background: #fff; border-radius: 18px; padding: 14px 16px; margin: 12px 0; box-shadow: var(--shadow); }
+.rc-h { margin: 0 0 6px; font-size: 17px; color: var(--ink); }
+.rc-inline { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+.rc-inline .input { flex: 1 1 auto; min-width: 0; }
+.rc-inline .btn { flex: 0 0 auto; }
+.rc-field { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
+.rc-field-label { font-size: 14px; font-weight: 700; color: var(--muted); }
+.rc-field-range { flex-direction: row; align-items: center; gap: 10px; }
+.rc-field-range .rc-field-label { flex: 0 0 auto; min-width: 52px; }
+.rc-range { flex: 1 1 auto; min-width: 0; height: 36px; accent-color: var(--brand-2); }
+/* the number is LTR ("40%"), and a fixed width so the slider does not jitter as it changes */
+.rc-range-val { flex: 0 0 auto; min-width: 50px; text-align: end; font-weight: 800; color: var(--ink); direction: ltr; }
+.rc-num { max-width: 150px; padding: 10px 12px; }
+.rc-switch { padding: 8px 0; font-size: 15px; }
+.rc-sub { margin: 12px 0 4px; }
+.rc-url { direction: ltr; text-align: left; font-size: 14px; }
+.rc-say { resize: vertical; min-height: 84px; }
+
+.rc-dev { background: #fff; border-radius: 20px; padding: 14px 16px 6px; margin: 12px 0; box-shadow: var(--shadow); }
+.rc-dev-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.rc-dot { flex: 0 0 auto; align-self: center; width: 12px; height: 12px; border-radius: 50%; background: #c9c6dd; }
+.rc-dot-on { background: var(--green); box-shadow: 0 0 0 4px rgba(52, 199, 89, 0.18); }
+.rc-dot-parent { background: var(--brand); }
+.rc-dev-name { font-size: 18px; font-weight: 800; color: var(--ink); overflow-wrap: anywhere; }
+.rc-dev-model { font-size: 13px; color: var(--muted); }
+.rc-dev-summary { margin-top: 6px; font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
+.rc-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.rc-chips:empty { display: none; }
+.rc-chip { background: #f3f0ff; color: var(--ink); border-radius: 999px; padding: 4px 10px; font-size: 13px; font-weight: 700; }
+.rc-controls { margin-top: 12px; }
+.rc-quick .btn { flex: 1 1 0; min-width: 86px; }
+.rc-offline { background: #fff6e0; color: #8a5a00; border-radius: 12px; padding: 8px 12px; margin: 0 0 10px; }
+.rc-dev .btn[disabled], .rc-box .btn[disabled], .rc-adv .btn[disabled], .rc-pick[disabled] { opacity: 0.55; cursor: default; }
+.btn.rc-dim { opacity: 0.55; }
+
+.rc-sec { border-top: 1px solid #eeecf8; }
+.rc-sec > summary { cursor: pointer; padding: 12px 2px; font-size: 16px; font-weight: 800; color: var(--ink); }
+.rc-sec-body { padding: 0 2px 12px; }
+.rc-adv > .rc-sec:first-of-type { border-top: none; }
+
+.rc-pick-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.rc-pick {
+  border: none; border-radius: 12px; background: #f3f0ff; color: var(--ink); cursor: pointer;
+  padding: 12px; font-family: inherit; font-size: 15px; font-weight: 700; text-align: start; overflow-wrap: anywhere;
+}
+.rc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0 12px; }
+.rc-log { list-style: none; padding: 0; margin: 8px 0 0; }
+.rc-log li { padding: 8px 0; border-top: 1px solid #eeecf8; font-size: 14px; color: var(--ink); overflow-wrap: anywhere; }
+.rc-log li:first-child { border-top: none; }
+.rc-diag.ok { color: #1f8a3d; }
+.rc-diag.warn { color: #b26a00; }
+.rc-diag.err { color: var(--danger); font-weight: 800; }
+.rc-held { border-top: 1px solid #eeecf8; margin-top: 10px; padding-top: 4px; }
+
 /* ---------- Toast (v1.0.26) ----------
    The only non-blocking feedback channel. Above everything (a share can land while the
    PIN screen or a confirm dialog is up) but never interactive — it must not swallow a tap

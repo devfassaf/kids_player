@@ -483,11 +483,22 @@ test('public-Drive access lives in ONE module and never touches OAuth (v1.0.56)'
   assert.doesNotMatch(CODE.get('www/js/gdrivepub.js'), /Authorization/,
     'gdrivepub.js attaches an Authorization header — it is the KEYLESS/public path');
 
-  // the drive/v3 REST literal stays here: one blast radius when Google changes it, and
-  // drive.js (the OAuth backup file) is the only other legitimate carrier
+  // the drive/v3 REST literal stays here: one blast radius when Google changes it. The
+  // other legitimate carriers are the two that speak for the FAMILY's own account, both
+  // under the unchanged `drive.file` scope: drive.js (the backup file) and, since v1.2.0,
+  // drivemedia.js (a parent's recorded message — files this app itself created, and which
+  // is handed its token rather than importing gauth: test/drivemedia.test.mjs).
   const carriers = [...CODE].filter(([, b]) => /googleapis\.com\/drive\/v3/.test(b)).map(([p]) => p);
-  assert.deepEqual(carriers.sort(), ['www/js/drive.js', 'www/js/gdrivepub.js'],
-    'a Drive REST literal appeared outside its two modules: ' + carriers.join(', '));
+  assert.deepEqual(carriers.sort(), ['www/js/drive.js', 'www/js/drivemedia.js', 'www/js/gdrivepub.js'],
+    'a Drive REST literal appeared outside its three modules: ' + carriers.join(', '));
+  // …and the UPLOAD endpoint is another path (`/upload/drive/v3`) that the guard above
+  // does not see. Its carriers: the same two that upload for the family, and
+  // medialogic.js — pure, no I/O — which only RECOGNISES Drive's own upload-session
+  // address before a recording is sent to it (isUploadSession). A new Drive version has
+  // to reach all three, or the session route quietly falls back to one request.
+  const uploaders = [...CODE].filter(([, b]) => /googleapis\.com\/upload\/drive\/v3/.test(b)).map(([p]) => p);
+  assert.deepEqual(uploaders.sort(), ['www/js/drive.js', 'www/js/drivemedia.js', 'www/js/medialogic.js'],
+    'a Drive UPLOAD literal appeared outside its three modules: ' + uploaders.join(', '));
 
   // the parsers must be TOTAL — a 200-with-HTML or an error envelope may never become a
   // child's tile caption. Behaviour is pinned in gdrivepub.test.mjs; this pins that the
@@ -897,8 +908,21 @@ test('the home entry PULLS before it SYNCS, and nothing else pulls (v1.0.25)', (
   // which never pulled at all — so a site or an approval made on another device could not
   // arrive through the one control whose whole promise is "fetch what is new". Raise this
   // only for another deliberate surface, never to silence a break.
+  // v1.2.0: FOUR, deliberately. The fourth is forcedBackupPull — the remote-control switch
+  // must READ the family's backup before it may mint a key (a second key would split the
+  // family into two mailboxes that never meet), and "is a key already there?" cannot be
+  // answered from a cache. It keeps the rule this test exists for, and that is pinned
+  // below: it waits for an entry refresh in flight BEFORE it pulls.
   const callers = (app.match(/maybePullDrive\(/g) || []).length - 1; // minus the definition
-  assert.ok(callers <= 3, `maybePullDrive has ${callers} call sites — entry + resume + the refresh button`);
+  assert.ok(callers <= 4,
+    `maybePullDrive has ${callers} call sites — entry + resume + the refresh button + the remote-control switch`);
+  const fbp = app.slice(app.indexOf('async function forcedBackupPull('));
+  const fbpBody = fbp.slice(0, fbp.indexOf('\n}\n') + 1);
+  assert.match(fbpBody, /maybePullDrive\(\{ force: true \}\)/,
+    'the remote-control switch decides from a throttled (possibly skipped) pull');
+  const waitAt = fbpBody.indexOf('await entryRefreshInFlight');
+  assert.ok(waitAt > -1 && waitAt < fbpBody.indexOf('maybePullDrive('),
+    'the forced pull no longer waits for a running entry refresh — a pull beside a sync is the v1.0.25 race');
   const dsr = app.slice(app.indexOf('async function doSyncAndRefresh'));
   const dsrBody = dsr.slice(0, dsr.indexOf('\n}\n') + 1);
   assert.match(dsrBody, /maybePullDrive\(\{ force: true \}\)/,
@@ -1135,7 +1159,9 @@ test('the preview bubble leaves the screen behind it untouched (v1.0.26)', () =>
   const close = sliceAt('function closePreview(');
   assert.match(close.slice(0, close.indexOf('\n}\n') + 1), /innerHTML = ''/,
     'closing the bubble leaves the iframe alive and playing');
-  assert.match(app, /onLeave: \(\) => closePreview\(\)/,
+  // v1.2.0 — the handler gained a second duty (letting go of the remote tab's live view),
+  // so it is a block now; what is pinned is unchanged: closePreview is its FIRST statement.
+  assert.match(app, /onLeave: \(\) => \{ closePreview\(\);/,
     'leaving the parent screen no longer stops the preview');
 
   // 3. Hardware back must close the BUBBLE first, not throw the parent out of the screen.
@@ -3457,7 +3483,12 @@ test('the TV kiosk key guard is armed by the SETTING, swallows by whitelist, and
     const dke = javaMethodBody(code, code.indexOf('public boolean dispatchKeyEvent('));
     assert.match(dke, /keyGuardArmed\(this\)[\s\S]*?!KidsNativePlugin\.keyAllowedUnderGuard\(event\)/,
       `${f}: dispatchKeyEvent no longer swallows by the armed whitelist`);
-    assert.match(dke, /return true;/, `${f}: a blocked key is no longer CONSUMED — the fallback still launches the app`);
+    // v1.2.0 — read from the kiosk gate's OWN block. dispatchKeyEvent gained a second
+    // `return true;` above it (the remote volume policy), and a whole-method match was
+    // satisfied by that line alone: plant-proven green with the kiosk branch returning false.
+    const gateAt = dke.indexOf('if (KidsNativePlugin.keyGuardArmed(this)');
+    assert.ok(gateAt >= 0, `${f}: lost the kiosk gate anchor — re-anchor this guard`);
+    assert.match(javaMethodBody(dke, gateAt), /return true;/, `${f}: a blocked key is no longer CONSUMED — the fallback still launches the app`);
     assert.match(dke, /return super\.dispatchKeyEvent\(event\);/, `${f}: allowed keys no longer reach the app at all`);
     const stopAt = code.indexOf('public void onStop()');
     const stopBody = javaMethodBody(code, stopAt);
@@ -3494,6 +3525,14 @@ test('the TV kiosk key guard is armed by the SETTING, swallows by whitelist, and
     'the snapshot picker no longer flags its departure');
   assert.match(app, /allowLeave\(\)\.catch\(\(\) => \{\}\); \$\('links-file'\)\.click\(\)/,
     'the links picker no longer flags its departure');
+  // v1.2.0 — the recorded-message pickers (a file, or the phone's own camera app) leave the
+  // app the same way, and for longer: a clip takes a while to record
+  assert.match(app, /allowLeave\(\)\.catch\(\(\) => \{\}\); \$\('rc-media-file'\)\.click\(\)/,
+    'the recorded-message file picker no longer flags its departure');
+  assert.match(app, /allowLeave\(\)\.catch\(\(\) => \{\}\); \$\('rc-media-cam'\)\.click\(\)/,
+    'the camera-app picker no longer flags its departure');
+  // …and every DOM click that opens a picker is one of these four: a fifth must flag itself too
+  assert.equal((app.match(/\$\('[\w-]+-(file|cam)'\)\.click\(\)/g) || []).length, 4, 'a picker is opened from a place this guard does not know');
 });
 
 /* ---- v1.0.45 review findings, each pinned so it cannot come back ---- */

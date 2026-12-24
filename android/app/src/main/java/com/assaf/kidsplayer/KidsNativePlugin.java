@@ -22,6 +22,10 @@ package com.assaf.kidsplayer;
 //   7) copyText (v1.0.93): ClipboardManager.setPrimaryClip — the links list's
 //      "📋 העתקת הרשימה". No permission, no new window (so it works under the kiosk
 //      lock, where every share sheet is silently refused), and a failure is reported.
+//   8) Remote-control device levers (v1.2.0): the media volume + a parent's ceiling over
+//      it and a lock on the volume buttons, this window's brightness, the battery, and a
+//      TextToSpeech voice for a message to a child who cannot read. Foreground-only and
+//      permission-free; JS owns the protocol, this side only reaches the device.
 //
 // Canonical copy: native-reference/KidsNativePlugin.java — keep both in sync.
 
@@ -768,13 +772,750 @@ public class KidsNativePlugin extends Plugin {
         pipReceiver = null;
     }
 
+    /* ---------------- remote control: device levers (v1.2.0) ---------------- */
+    //
+    // A parent's phone steers this tablet (docs/REMOTE_CONTROL.md). JS owns the whole
+    // protocol — who may command, what a command means, when it is too late to obey — and
+    // this block is only the DEVICE facts and levers a WebView cannot reach by itself: the
+    // media volume and a ceiling over it, this window's brightness, the battery, and a voice
+    // for a message to a child who cannot read yet.
+    //
+    // PERMISSION-FREE, each by construction rather than by restraint:
+    //   - STREAM_MUSIC is the stream the volume keys already move — any app may set it;
+    //   - the brightness is THIS WINDOW's attribute, never the system setting (that one is
+    //     WRITE_SETTINGS, a special-access permission this app deliberately does not hold),
+    //     so it ends with the window;
+    //   - the battery is a sticky broadcast anyone may read;
+    //   - TextToSpeech needs only a <queries> entry to SEE the engine (API 30+ package
+    //     visibility) — a declaration, not a permission.
+    //
+    // HOW FAR EACH ONE REACHES, said plainly — the first version of this comment claimed
+    // "foreground-only by construction", and the review showed that was not true:
+    //   - the volume policy is held for as long as this PROCESS lives, not only while the
+    //     activity is in front: its receiver sits on the application context, so a ceiling
+    //     still clamps the system slider while a video floats or plays with the screen off.
+    //     When the process dies the policy is gone until the next launch pushes it again;
+    //   - the brightness follows this WINDOW, and our own picture-in-picture window is
+    //     still this window: a dimmed screen can stay dimmed while the video floats over
+    //     the launcher (a device checklist item — docs/TESTING.md).
+    //
+    // The volume POLICY is pushed from JS into statics — the setKioskGuard / setPipState
+    // shape, and for the same reason: MainActivity.dispatchKeyEvent and the volume-changed
+    // receiver read it synchronously, with no bridge in reach. The statics outlive a page
+    // reload inside one process ON PURPOSE (a limit must not lapse because the WebView
+    // restarted), which is why JS pushes the policy on every boot — "no policy" included.
+    //
+    // EVERY FAILURE ANSWERS THE STATUS QUO. A broken guard must not eat a key, a junk policy
+    // must not mute or lock a tablet nobody limited, and a missing voice says so instead of
+    // letting the parent believe the child heard the message.
+
+    private static final int MUSIC = android.media.AudioManager.STREAM_MUSIC;
+
+    /** The main thread: the delayed re-clamp below, and every TextToSpeech step further down. */
+    private static final android.os.Handler MAIN =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /** The parent's ceiling, a percent of the stream's range. 100 = no ceiling. */
+    private static volatile int volumeMaxPct = 100;
+    /** The parent locked the tablet's volume BUTTONS (the phone can still set the level). */
+    private static volatile boolean volumeKeysLocked = false;
+    /**
+     * The stream index a button lock HOLDS, or -1 for "nothing held". Consuming the keys
+     * (volumeKeyBlocked) only stops the buttons this ACTIVITY is handed — and it is handed
+     * none of them while a video floats in picture-in-picture, plays with the screen off,
+     * on an Android TV whose system keeps the volume keys to itself, or when the level is
+     * moved by the system slider or a Bluetooth headset. So a lock also freezes the LEVEL:
+     * whatever moves it, enforceVolumePolicy puts it back. Frozen lazily — the first
+     * enforcement after the lock arrives freezes what the ceiling left standing — and
+     * moved only by the phone (setVolume), the one hand a button lock leaves free.
+     */
+    private static volatile int volumeHeldSteps = -1;
+    /**
+     * "Find the tablet" must ring at FULL volume, ceiling or not — and the two things that
+     * hold the ceiling (the receiver below, and the enforcement inside every status read)
+     * would pull a forced level straight back down. Until this instant they stand down.
+     * BOUNDED ON PURPOSE: an override of a parental limit that lasts until somebody
+     * remembers to cancel it is a limit one JS exception can lose for good. The next
+     * ordinary setVolume ends it early; the clock ends it regardless, and
+     * scheduleForceExpiry brings the CEILING back at that moment even if no key is pressed
+     * and no status is read. It only has to outlast the longest ring the protocol allows
+     * (60 s — remotelogic COMMANDS.ring).
+     */
+    private static volatile long volumeForceUntil = 0L;
+    private static final long VOLUME_FORCE_HOLD_MS = 2 * 60 * 1000L;
+
+    private static android.media.AudioManager audioManager(Context ctx) {
+        return (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+    }
+
+    /**
+     * THE percent → stream-index mapping. ONE helper, used by the ceiling, the setter and
+     * the key guard, so the three can never disagree about where "40%" is — two mappings
+     * that round differently would let a key press land one step above the cap that the
+     * enforcement then pulls back: a volume that visibly fights itself.
+     * FLOOR, never round: a percent must not buy MORE than it says (40% of 15 steps is 6;
+     * 7 would be 47%). 0% is index 0 — "mute" has to mean silence — and ONLY 0% is: a
+     * positive percent smaller than one step (5% of 15 steps floors to 0) is the lowest
+     * AUDIBLE step, never silence. A parent who asked for a quiet ceiling did not ask for a
+     * mute tablet, and a spoken message under such a ceiling would say nothing at all.
+     */
+    static int percentToSteps(int pct, int maxSteps) {
+        if (maxSteps <= 0 || pct <= 0) return 0;
+        if (pct >= 100) return maxSteps;
+        return Math.max(1, (maxSteps * pct) / 100);
+    }
+
+    /**
+     * A stream index as a percent of the stream's range — what the phone shows, and the
+     * EXACT INVERSE of the floor above: CEILING, never round. Handing this number back to
+     * percentToSteps lands on the same index for every stream of up to 100 steps, so
+     * "put the volume back where it was" after a ring — or a parent re-sending the level
+     * the phone shows — cannot walk the stream down. Rounded, step 2 of 15 read "13%" and
+     * 13% floored back to step 1; step 1 of 30 read "3%" and came back MUTED.
+     * 0 only for index 0, 100 only for the maximum. (Past 100 steps a percent is coarser
+     * than the stream, and the round trip may land a step or two higher — under 1% of the
+     * range.) What the phone is actually SHOWN goes through reportedPercent below.
+     */
+    private static int stepsToPercent(int steps, int maxSteps) {
+        if (maxSteps <= 0 || steps <= 0) return 0;
+        if (steps >= maxSteps) return 100;
+        return (steps * 100 + maxSteps - 1) / maxSteps;
+    }
+
+    /**
+     * The percent the PHONE is shown for a stream index: the inverse mapping, except that a
+     * stream sitting inside the ceiling never reads ABOVE it. The one way it could is the
+     * one-step minimum in percentToSteps — a 5% ceiling on a 15-step stream holds step 1,
+     * which the inverse reads as 7% — and "7% under a 5% ceiling" on a parent's screen
+     * looks like a limit that failed. The ceiling's own number maps back to that same
+     * step, so showing it loses nothing.
+     */
+    private static int reportedPercent(int steps, int maxSteps) {
+        int pct = stepsToPercent(steps, maxSteps);
+        int ceiling = volumeMaxPct;
+        if (steps > 0 && ceiling < 100 && steps <= percentToSteps(ceiling, maxSteps)) return Math.min(pct, ceiling);
+        return pct;
+    }
+
+    /**
+     * STREAM_MUSIC right now, 0..100 — or -1 when the stream cannot be read. NOT 0: 0 is a
+     * real level ("muted"), and the siren puts back the level it found — an unreadable
+     * stream reported as 0 would have it MUTE the tablet on its way out. Total.
+     */
+    private static int currentVolumePercent(Context ctx) {
+        try {
+            android.media.AudioManager am = audioManager(ctx);
+            if (am == null) return -1;
+            return reportedPercent(am.getStreamVolume(MUSIC), am.getStreamMaxVolume(MUSIC));
+        } catch (Throwable ignored) { return -1; }
+    }
+
+    /**
+     * Pull the stream back DOWN to the ceiling — and never anything else: no ceiling, a
+     * stream already under it, or a forced ring still in progress all leave the volume
+     * exactly where it is. The lower-only half of enforceVolumePolicy below, which is what
+     * every caller goes through.
+     * TOTAL — it runs inside a broadcast, where a throw is an app crash.
+     */
+    static void enforceVolumeCeiling(Context ctx) {
+        try {
+            int pct = volumeMaxPct;
+            if (pct >= 100) return;
+            if (android.os.SystemClock.elapsedRealtime() < volumeForceUntil) return;
+            android.media.AudioManager am = audioManager(ctx);
+            if (am == null) return;
+            int cap = percentToSteps(pct, am.getStreamMaxVolume(MUSIC));
+            // flags 0: no system volume panel — the correction must not draw over the video
+            if (am.getStreamVolume(MUSIC) > cap) am.setStreamVolume(MUSIC, cap, 0);
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * Putting a HELD level back is the one correction something else can answer: another
+     * limiter app, or a headset that syncs a level of its own, would turn two corrections
+     * into a loop at broadcast speed. So it has a budget — VOLUME_HOLD_FIXES per window —
+     * and past it ONE trailing pass is booked for the end of the window instead: the level
+     * is still put back, just never at the other side's pace. (The ceiling's lower-only
+     * clamp is not budgeted: a limit is not something to give up under pressure.)
+     * Called only from inside enforceVolumePolicy, i.e. under its lock.
+     */
+    private static final int VOLUME_HOLD_FIXES = 40;
+    private static final long VOLUME_HOLD_WINDOW_MS = 2000L;
+    private static long volumeHoldWindowAt = 0L;
+    private static int volumeHoldFixes = 0;
+    private static boolean volumeHoldRetryBooked = false;
+
+    private static boolean holdBudgetLeft(Context ctx) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - volumeHoldWindowAt >= VOLUME_HOLD_WINDOW_MS) { volumeHoldWindowAt = now; volumeHoldFixes = 0; }
+        if (volumeHoldFixes < VOLUME_HOLD_FIXES) { volumeHoldFixes++; return true; }
+        if (!volumeHoldRetryBooked) {
+            volumeHoldRetryBooked = true;
+            final Context app = ctx.getApplicationContext();
+            MAIN.postDelayed(() -> holdRetry(app), VOLUME_HOLD_WINDOW_MS);
+        }
+        return false;
+    }
+
+    private static synchronized void holdRetry(Context app) {
+        volumeHoldRetryBooked = false;
+        enforceVolumePolicy(app);
+    }
+
+    /**
+     * THE enforcement — the ceiling, then the hold. Everything that can notice the level
+     * moved comes through here: the volume-changed receiver, a change in the audio
+     * devices, the activity coming forward, every status read, the policy push itself, and
+     * the timer that ends a forced ring.
+     *   1. the ceiling — lower-only (enforceVolumeCeiling);
+     *   2. the hold — while the buttons are locked the level is the parent's, so a level
+     *      that moved is put back, up or down. A lock with nothing frozen yet (or frozen
+     *      above a ceiling that came down since) freezes what step 1 left standing.
+     * A forced ring stands both down, and when its hold runs out this is what brings the
+     * level back: to the ceiling, and to the frozen level when there is one.
+     * A level the system REFUSES (safe-volume with headphones, a vendor's own limiter) is
+     * not fought: what it left standing becomes the held level.
+     * synchronized: the bridge thread and the main thread both come through here, and a
+     * freeze must not interleave with a restore. TOTAL — it runs inside a broadcast.
+     */
+    static synchronized void enforceVolumePolicy(Context ctx) {
+        enforceVolumeCeiling(ctx);
+        try {
+            if (!volumeKeysLocked) return;
+            if (android.os.SystemClock.elapsedRealtime() < volumeForceUntil) return;
+            android.media.AudioManager am = audioManager(ctx);
+            if (am == null) return;
+            int cap = percentToSteps(volumeMaxPct, am.getStreamMaxVolume(MUSIC));
+            int cur = am.getStreamVolume(MUSIC);
+            int held = volumeHeldSteps;
+            if (held < 0 || held > cap) { volumeHeldSteps = Math.min(cur, cap); return; }
+            if (cur == held || !holdBudgetLeft(ctx)) return;
+            // flags 0: no system volume panel — the correction must not draw over the video
+            am.setStreamVolume(MUSIC, held, 0);
+            int left = am.getStreamVolume(MUSIC);
+            if (left != held) volumeHeldSteps = Math.min(left, cap);
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * A forced level is re-clamped when its hold runs out — by a timer, not by luck. The
+     * hold only makes the enforcement STAND DOWN; with nothing scheduled, a ring whose JS
+     * died halfway would leave the tablet at full volume until the next volume event.
+     * +250ms, and the two clocks differ in the safe direction: the Handler's stops in deep
+     * sleep and the hold's does not, so the hold is always OVER when this runs (and a tablet
+     * that slept through it is re-clamped by MainActivity.onResume the moment it wakes).
+     * A later forced call posts its own; this one then finds the newer hold live and does
+     * nothing.
+     */
+    private static void scheduleForceExpiry(Context ctx) {
+        try {
+            final Context app = ctx.getApplicationContext();
+            MAIN.postDelayed(() -> enforceVolumePolicy(app), VOLUME_FORCE_HOLD_MS + 250L);
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * The system broadcasts every volume change, and a drag on the SYSTEM slider never
+     * passes dispatchKeyEvent — this receiver is the only thing that sees it. The action
+     * is a literal because AudioManager's own constant for it is hidden from the SDK: the
+     * string IS the API. Registered only while a POLICY exists — a ceiling or a button lock
+     * (no policy = no receiver = zero cost) — and on the APPLICATION context: the policy is
+     * a static that outlives an activity, and a receiver registered on an activity dies —
+     * or leaks — with it.
+     */
+    private static final String VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
+    private static android.content.BroadcastReceiver volumeReceiver = null;
+
+    private static synchronized void syncVolumeReceiver(Context ctx) {
+        try {
+            Context app = ctx.getApplicationContext();
+            boolean want = volumeMaxPct < 100 || volumeKeysLocked;
+            if (want && volumeReceiver == null) {
+                android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        enforceVolumePolicy(context);
+                    }
+                };
+                android.content.IntentFilter f = new android.content.IntentFilter(VOLUME_CHANGED);
+                // The registerPipReceiver rule: API 33+ wants the export flag said out loud.
+                // NOT_EXPORTED still receives this broadcast — the system itself sends it.
+                if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
+                else app.registerReceiver(r, f);
+                volumeReceiver = r;
+            } else if (!want && volumeReceiver != null) {
+                android.content.BroadcastReceiver r = volumeReceiver;
+                volumeReceiver = null;
+                app.unregisterReceiver(r);
+            }
+        } catch (Throwable ignored) {
+            // A refused registration costs the INSTANT correction only: the key guard never
+            // needed it, and a change of audio device, the activity coming forward and every
+            // status read re-assert the policy.
+        }
+    }
+
+    /**
+     * A level is PER OUTPUT: plugging headphones in, or a Bluetooth speaker connecting,
+     * swaps the stream to that output's own remembered index — and no volume-changed
+     * broadcast is promised for it. So while a policy exists, a change in the set of audio
+     * devices re-asserts it: at once, and twice more shortly after (the route follows the
+     * device list by a moment, and the first look can still read the old output).
+     * API 23+ — the callback class does not exist below it, which is why every reference to
+     * it lives in a class of its own: a device on API 22 never has to resolve it. There,
+     * MainActivity.onResume and the next volume event are the belt.
+     */
+    private static Object routeWatch = null;
+    private static final long[] ROUTE_SETTLE_MS = { 0L, 700L, 2500L };
+
+    private static void reassertSoon(Context app) {
+        try {
+            for (long delay : ROUTE_SETTLE_MS) MAIN.postDelayed(() -> enforceVolumePolicy(app), delay);
+        } catch (Throwable ignored) { }
+    }
+
+    private static final class RouteWatch extends android.media.AudioDeviceCallback {
+        private final Context app;
+        private RouteWatch(Context app) { this.app = app; }
+        @Override
+        public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { reassertSoon(app); }
+        @Override
+        public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { reassertSoon(app); }
+        static Object attach(android.media.AudioManager am, Context app) {
+            RouteWatch w = new RouteWatch(app);
+            am.registerAudioDeviceCallback(w, MAIN);
+            return w;
+        }
+        static void detach(android.media.AudioManager am, Object w) {
+            am.unregisterAudioDeviceCallback((RouteWatch) w);
+        }
+    }
+
+    private static synchronized void syncRouteWatch(Context ctx) {
+        try {
+            if (Build.VERSION.SDK_INT < 23) return;
+            Context app = ctx.getApplicationContext();
+            android.media.AudioManager am = audioManager(app);
+            if (am == null) return;
+            boolean want = volumeMaxPct < 100 || volumeKeysLocked;
+            if (want && routeWatch == null) {
+                routeWatch = RouteWatch.attach(am, app);
+            } else if (!want && routeWatch != null) {
+                Object w = routeWatch;
+                routeWatch = null;
+                RouteWatch.detach(am, w);
+            }
+        } catch (Throwable ignored) {
+            // No watch = the pre-23 belt: onResume and the next volume event.
+        }
+    }
+
+    /**
+     * MainActivity.dispatchKeyEvent asks this FIRST, for every key. True = consume it.
+     * Blocked: all three volume keys while the parent locked the buttons; and VOLUME_UP
+     * alone while a ceiling exists and the stream already sits at (or above) it — DOWN and
+     * MUTE stay free under a mere ceiling, because turning it down is never what the parent
+     * forbade. Stopping the key is what keeps a ceiling QUIET: without it every press
+     * would raise the stream, pop the system panel, and be pulled back a moment later.
+     * A FIXED-VOLUME device (a TV box whose volume belongs to the television) is exempt
+     * from the ceiling rule: its stream always reads "full", so the rule would swallow
+     * every VOLUME_UP for ever while DOWN still worked — a remote that can only make the
+     * television quieter. The button lock is not exempted here, but JS no longer pushes one
+     * to such a device (remotelogic.fixedVolumeRefuses answers "not supported"): the level
+     * behind those keys is the television's, and nothing in this file can hold it.
+     * Any other key answers false after ONE comparison chain (this runs per key press, a
+     * held D-pad included). TOTAL: a guard that throws must not become a dead keyboard.
+     */
+    static boolean volumeKeyBlocked(Context ctx, android.view.KeyEvent e) {
+        try {
+            int c = e.getKeyCode();
+            if (c != android.view.KeyEvent.KEYCODE_VOLUME_UP
+                    && c != android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+                    && c != android.view.KeyEvent.KEYCODE_VOLUME_MUTE) return false;
+            if (volumeKeysLocked) return true;
+            int pct = volumeMaxPct;
+            if (c != android.view.KeyEvent.KEYCODE_VOLUME_UP || pct >= 100) return false;
+            android.media.AudioManager am = audioManager(ctx);
+            if (am == null || am.isVolumeFixed()) return false;
+            return am.getStreamVolume(MUSIC) >= percentToSteps(pct, am.getStreamMaxVolume(MUSIC));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * What the parent's phone shows about this tablet -> { volume, volumeMax,
+     * volumeKeysLocked, volumeFixed, brightness, battery, charging, model, manufacturer,
+     * sdk }. Never rejects: each fact fails to its own "unknown" (battery -1, volume -1)
+     * instead of taking the whole answer down — a status with one hole is still a status.
+     * volumeFixed = this device's volume is not Android's to move (a TV box behind a
+     * television): the slider and the ceiling do nothing there, and the phone should be
+     * able to say so instead of showing a control that silently fails.
+     *
+     * The policy is RE-ASSERTED before the volume is read, so the number reported is the
+     * one the policy left standing. This is NOT a steady poll and nothing may lean on it as
+     * one: JS reads the status while a parent's screen is watching this device, on coming
+     * forward and on going back. What holds the policy is the receiver, the audio-device
+     * watch and MainActivity.onResume.
+     */
+    @PluginMethod
+    public void getDeviceStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        Context ctx = getContext();
+        enforceVolumePolicy(ctx);
+        ret.put("volume", currentVolumePercent(ctx));
+        ret.put("volumeMax", volumeMaxPct);
+        ret.put("volumeKeysLocked", volumeKeysLocked);
+        boolean volumeFixed = false;
+        try {
+            android.media.AudioManager am = audioManager(ctx);
+            volumeFixed = am != null && am.isVolumeFixed();
+        } catch (Throwable ignored) { }
+        ret.put("volumeFixed", volumeFixed);
+        ret.put("brightness", brightnessPct);
+        int battery = -1;
+        boolean charging = false;
+        try {
+            // A sticky broadcast: registering NO receiver simply returns the last one sent.
+            Intent b = ctx.registerReceiver(null,
+                    new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (b != null) {
+                int level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+                int scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
+                // A TV box reports a battery that is not there; a made-up "0%" would read as
+                // a tablet about to die. Not present = unknown.
+                boolean present = b.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, true);
+                if (present && level >= 0 && scale > 0) {
+                    battery = Math.max(0, Math.min(100, Math.round(level * 100f / scale)));
+                }
+                charging = b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            }
+        } catch (Throwable ignored) { }
+        ret.put("battery", battery);
+        ret.put("charging", charging);
+        ret.put("model", Build.MODEL == null ? "" : Build.MODEL);
+        ret.put("manufacturer", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER);
+        ret.put("sdk", Build.VERSION.SDK_INT);
+        call.resolve(ret);
+    }
+
+    /**
+     * Set the media volume -> { volume } (what the stream actually is afterwards).
+     * CLAMPED TO THE CEILING unless `force` is explicitly true — and force exists for one
+     * caller only, "find the tablet", which must be heard from under a sofa cushion
+     * whatever the ceiling says. A forced level arms volumeForceUntil so the enforcement
+     * does not undo it a moment later; any ordinary call disarms it again.
+     * A missing or out-of-range percent changes NOTHING and rejects: JS sanitizes before
+     * the bridge, so junk arriving here is a corrupted call, not a request for silence.
+     */
+    @PluginMethod
+    public void setVolume(PluginCall call) {
+        Integer pct = call.getInt("percent");
+        if (pct == null || pct < 0 || pct > 100) { call.reject("bad-percent"); return; }
+        boolean force = Boolean.TRUE.equals(call.getBoolean("force", false));
+        try {
+            android.media.AudioManager am = audioManager(getContext());
+            if (am == null) { call.reject("no-audio"); return; }
+            int max = am.getStreamMaxVolume(MUSIC);
+            int target = percentToSteps(pct, max);
+            if (!force) target = Math.min(target, percentToSteps(volumeMaxPct, max));
+            // Armed (or disarmed) BEFORE the stream moves: the change fires the receiver.
+            volumeForceUntil = force
+                    ? android.os.SystemClock.elapsedRealtime() + VOLUME_FORCE_HOLD_MS : 0L;
+            // …and for the same reason the level a button lock HOLDS moves first: the phone
+            // is the one hand a lock leaves free, and the receiver must find the new level
+            // already frozen or it puts the old one back. A forced ring freezes nothing —
+            // when it ends, the level held before it is what returns.
+            if (!force && volumeKeysLocked) volumeHeldSteps = target;
+            // flags 0: no system volume panel over the child's video
+            am.setStreamVolume(MUSIC, target, 0);
+            if (force) scheduleForceExpiry(getContext());
+            JSObject ret = new JSObject();
+            ret.put("volume", reportedPercent(am.getStreamVolume(MUSIC), max));
+            call.resolve(ret);
+        } catch (Throwable t) {
+            call.reject("volume-failed: " + t.getMessage());
+        }
+    }
+
+    /**
+     * The parent's standing policy -> { volume, volumeMax, volumeKeysLocked }.
+     * { max: 100, lockKeys: false } is "no policy", and it is also what EVERY junk or
+     * missing field falls back to: a ceiling that is not an integer 0..100 is no ceiling,
+     * a lock that is not literally true is no lock. The direction is deliberate — a
+     * corrupted call must never mute or lock a tablet nobody limited, while a real limit
+     * that failed to arrive is re-pushed by JS on its next pass.
+     * Applied at once: the receiver and the audio-device watch are registered (or
+     * dropped), a stream above the new ceiling comes down now rather than at the child's
+     * next key press, and a new button lock freezes the level it finds.
+     */
+    @PluginMethod
+    public void setVolumePolicy(PluginCall call) {
+        try {
+            Integer max = call.getInt("max", 100);
+            volumeMaxPct = (max == null || max < 0 || max > 100) ? 100 : max;
+            volumeKeysLocked = Boolean.TRUE.equals(call.getBoolean("lockKeys", false));
+            // No lock = nothing held. A lock that is ALREADY holding keeps its level: JS
+            // re-pushes the policy on every boot, and a re-push must not re-freeze whatever
+            // the stream happens to read at that instant (a ring in progress, for one).
+            if (!volumeKeysLocked) volumeHeldSteps = -1;
+            Context ctx = getContext();
+            syncVolumeReceiver(ctx);
+            syncRouteWatch(ctx);
+            enforceVolumePolicy(ctx);
+            JSObject ret = new JSObject();
+            ret.put("volume", currentVolumePercent(ctx));
+            ret.put("volumeMax", volumeMaxPct);
+            ret.put("volumeKeysLocked", volumeKeysLocked);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            call.reject("policy-failed: " + t.getMessage());
+        }
+    }
+
+    /** What this window was last told, BRIGHTNESS_MIN_PCT..100. -1 = following the system —
+        which is also where every NEW window starts, so load() resets it with the bridge. */
+    private static volatile int brightnessPct = -1;
+    /** The dimmest a remote may make this window. remotelogic's WANTS.dim.read floors at the
+        same number, so the phone never remembers a value the tablet did not apply. */
+    private static final int BRIGHTNESS_MIN_PCT = 5;
+
+    /**
+     * Dim (or restore) THIS APP'S window -> { brightness }. 1..100 overrides the system
+     * for as long as this window is on screen; -1 hands the screen back to the system
+     * (BRIGHTNESS_OVERRIDE_NONE) — and so does anything that is not an integer 1..100,
+     * because the only safe reading of junk is "leave the screen as the system has it".
+     * Floored at BRIGHTNESS_MIN_PCT: a window brightness near 0 is a BLACK screen on many
+     * panels, a child holding a tablet that looks switched off is not what "dim" means —
+     * and the screen a parent needs in order to undo it (the parent code) is under this
+     * same window. The floor is applied to the NUMBER, so what is remembered and reported
+     * is what the window was actually given.
+     * On the UI thread — a window's attributes belong to it.
+     */
+    @PluginMethod
+    public void setBrightness(PluginCall call) {
+        Integer arg = call.getInt("percent", -1);
+        final int pct = (arg == null || arg < 1 || arg > 100) ? -1 : Math.max(BRIGHTNESS_MIN_PCT, arg);
+        final Activity a = getActivity();
+        if (a == null) { call.reject("no-activity"); return; }
+        a.runOnUiThread(() -> {
+            try {
+                WindowManager.LayoutParams lp = a.getWindow().getAttributes();
+                lp.screenBrightness = pct < 0
+                        ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                        : pct / 100f;
+                a.getWindow().setAttributes(lp);
+                brightnessPct = pct;
+                JSObject ret = new JSObject();
+                ret.put("brightness", pct);
+                call.resolve(ret);
+            } catch (Throwable t) {
+                call.reject("brightness-failed: " + t.getMessage());
+            }
+        });
+    }
+
+    /* ----- a voice for a message: TextToSpeech (v1.2.0) ----- */
+    // The parent's message pops up on the tablet and a child of five cannot read it, so the
+    // tablet says it. LAZY: the engine is bound on the first message, never at launch — a
+    // family that sends none pays nothing. Binding is asynchronous, so a message that
+    // arrives before the engine is ready WAITS for it instead of failing.
+    //
+    // All engine state below lives on the MAIN thread (speak/stop hop there, the engine
+    // answers there, Capacitor destroys plugins there): no locks, and every waiting call
+    // leaves the list before it is answered, so none can be resolved twice.
+    //
+    // { ok: true } means exactly one thing: an initialised engine WITH a Hebrew voice
+    // accepted the utterance. Anything short of that is ok:false with its reason, because
+    // "said" on the parent's phone must never mean "probably said".
+
+    private static final int SPEAK_MAX_CHARS = 500;
+    private static final long TTS_INIT_TIMEOUT_MS = 10000L;
+
+    private static final class Utterance {
+        final PluginCall call;
+        final String text;
+        Utterance(PluginCall call, String text) { this.call = call; this.text = text; }
+    }
+
+    private android.speech.tts.TextToSpeech tts = null;
+    private boolean ttsReady = false;
+    /** Set by handleOnDestroy: a call that was already on its way to the main thread when
+        the bridge died must not bind a fresh engine to a plugin nobody will ever destroy. */
+    private boolean ttsClosed = false;
+    private final java.util.ArrayList<Utterance> ttsWaiting = new java.util.ArrayList<>();
+
+    /** Say `text` in Hebrew -> { ok, reason? }. Never rejects — "no voice on this tablet"
+        is an ordinary answer here, not an error. Reasons: empty · no-engine · no-voice ·
+        speak-failed · superseded · stopped. */
+    @PluginMethod
+    public void speak(PluginCall call) {
+        final String text = clipSpeech(call.getString("text"));
+        if (text.isEmpty()) { resolveSpoken(call, false, "empty"); return; }
+        MAIN.post(() -> {
+            if (ttsClosed) { resolveSpoken(call, false, "no-engine"); return; }
+            if (tts != null && ttsReady) { speakNow(call, text); return; }
+            ttsWaiting.add(new Utterance(call, text));
+            if (tts != null) return; // already binding — its answer drains the list
+            try {
+                startTts();
+            } catch (Throwable t) {
+                failTts(tts); // answers this call too — it is already in the waiting list
+            }
+        });
+    }
+
+    /** Cut whatever is being said. A message still WAITING for the engine is answered
+        "stopped" rather than left to start talking after the parent cancelled it. */
+    @PluginMethod
+    public void stopSpeaking(PluginCall call) {
+        MAIN.post(() -> {
+            try {
+                for (Utterance u : drainWaiting()) resolveSpoken(u.call, false, "stopped");
+                if (tts != null) tts.stop();
+            } catch (Throwable ignored) { }
+        });
+        call.resolve();
+    }
+
+    private void startTts() {
+        ttsReady = false;
+        final android.speech.tts.TextToSpeech[] box = new android.speech.tts.TextToSpeech[1];
+        // onInit can fire INSIDE the constructor (no engine to bind to) — before `box` is
+        // filled. Posting the answer puts it after this method on the same thread, so the
+        // engine it is about is always the one already stored in `tts`.
+        box[0] = new android.speech.tts.TextToSpeech(getContext().getApplicationContext(),
+                status -> MAIN.post(() -> onTtsInit(box[0], status)));
+        tts = box[0];
+        // An engine that never answers must not leave the parent's message pending for ever.
+        MAIN.postDelayed(() -> { if (tts == box[0] && !ttsReady) failTts(box[0]); },
+                TTS_INIT_TIMEOUT_MS);
+    }
+
+    private void onTtsInit(android.speech.tts.TextToSpeech engine, int status) {
+        if (engine == null || engine != tts) return; // a dropped engine's late answer
+        if (status != android.speech.tts.TextToSpeech.SUCCESS) { failTts(engine); return; }
+        ttsReady = true;
+        // Several messages may have queued while the engine was binding. QUEUE_FLUSH would
+        // cut each one off with the next before a syllable was heard, so only the NEWEST is
+        // spoken — and the rest are told the truth rather than "ok".
+        java.util.ArrayList<Utterance> waiting = drainWaiting();
+        for (int i = 0; i < waiting.size(); i++) {
+            Utterance u = waiting.get(i);
+            if (i == waiting.size() - 1) speakNow(u.call, u.text);
+            else resolveSpoken(u.call, false, "superseded");
+        }
+    }
+
+    /** No engine: none installed, the bind was refused, or it never answered. The failure
+        is NOT cached — the engine is dropped, so the next message binds again, and a parent
+        who installs a voice does not have to restart the app to use it. */
+    private void failTts(android.speech.tts.TextToSpeech engine) {
+        if (engine != tts) return; // not the current engine: its waiters were answered long ago
+        tts = null;
+        ttsReady = false;
+        try { if (engine != null) engine.shutdown(); } catch (Throwable ignored) { }
+        for (Utterance u : drainWaiting()) resolveSpoken(u.call, false, "no-engine");
+    }
+
+    private java.util.ArrayList<Utterance> drainWaiting() {
+        java.util.ArrayList<Utterance> out = new java.util.ArrayList<>(ttsWaiting);
+        ttsWaiting.clear();
+        return out;
+    }
+
+    /** The one place a message is handed to the engine — and the ONLY place that may answer
+        ok:true. In order: the engine is ready, a Hebrew voice is selected, the engine took
+        the utterance. QUEUE_FLUSH: a newer message replaces one still being read — two
+        voices talking over each other help nobody. On the MUSIC stream, said explicitly, so
+        the parent's volume ceiling covers the voice exactly as it covers a video. */
+    private void speakNow(PluginCall call, String text) {
+        try {
+            android.speech.tts.TextToSpeech engine = tts;
+            if (engine == null || !ttsReady) { resolveSpoken(call, false, "no-engine"); return; }
+            if (!selectHebrew(engine)) { resolveSpoken(call, false, "no-voice"); return; }
+            android.os.Bundle params = new android.os.Bundle();
+            params.putInt(android.speech.tts.TextToSpeech.Engine.KEY_PARAM_STREAM, MUSIC);
+            int queued = engine.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, params, "kids-say");
+            if (queued == android.speech.tts.TextToSpeech.SUCCESS) resolveSpoken(call, true, null);
+            else resolveSpoken(call, false, "speak-failed");
+        } catch (Throwable t) {
+            resolveSpoken(call, false, "speak-failed");
+        }
+    }
+
+    /**
+     * Hebrew, under both of its names: "he" is the current ISO code and "iw" the one Java
+     * itself used for decades. Which spelling a given Android version and engine normalise
+     * to is not ours to bet on, so both are asked, newest first.
+     * Asked on EVERY message rather than once at init: a voice the parent downloads in the
+     * engine's settings becomes usable without restarting the app. Only an explicit
+     * "available" counts — missing data and not-supported are both no voice.
+     */
+    private static boolean selectHebrew(android.speech.tts.TextToSpeech engine) {
+        java.util.Locale[] hebrew = {
+            new java.util.Locale("he", "IL"),
+            new java.util.Locale("iw", "IL")
+        };
+        for (java.util.Locale loc : hebrew) {
+            try {
+                if (engine.setLanguage(loc) >= android.speech.tts.TextToSpeech.LANG_AVAILABLE) return true;
+            } catch (Throwable ignored) { }
+        }
+        return false;
+    }
+
+    /** Trimmed and capped. The cap is a seatbelt (JS clips first): an engine handed a
+        megabyte of text may stall for minutes. Never cuts a surrogate pair in half — the
+        lone half would be read out as a replacement character. */
+    private static String clipSpeech(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.length() <= SPEAK_MAX_CHARS) return t;
+        int end = SPEAK_MAX_CHARS;
+        if (Character.isHighSurrogate(t.charAt(end - 1))) end--;
+        return t.substring(0, end).trim();
+    }
+
+    private static void resolveSpoken(PluginCall call, boolean ok, String reason) {
+        JSObject ret = new JSObject();
+        ret.put("ok", ok);
+        if (reason != null) ret.put("reason", reason);
+        call.resolve(ret);
+    }
+
     /* ---------------- share-intent inbox (F12b) ---------------- */
 
     private static final ArrayDeque<JSObject> INBOX = new ArrayDeque<>();
     private static KidsNativePlugin instance;
 
     @Override
-    public void load() { instance = this; }
+    public void load() {
+        instance = this;
+        // v1.2.0 — a new bridge is a new WINDOW, and a window starts on the system's
+        // brightness: the value JS last pushed belonged to the window that died. (The
+        // volume policy is NOT reset here — it is about the device, not the window.)
+        brightnessPct = -1;
+    }
+
+    /**
+     * v1.2.0 — the bridge is going away (the activity is being destroyed): release the
+     * TextToSpeech binding. It holds a service connection; left bound it is reported as
+     * leaked and keeps the engine tied to a plugin nobody can reach any more. Messages
+     * still waiting are dropped unanswered — the page that asked died with the WebView.
+     */
+    @Override
+    protected void handleOnDestroy() {
+        try {
+            ttsClosed = true;
+            ttsWaiting.clear();
+            ttsReady = false;
+            android.speech.tts.TextToSpeech engine = tts;
+            tts = null;
+            if (engine != null) { engine.stop(); engine.shutdown(); }
+        } catch (Throwable ignored) { }
+        super.handleOnDestroy();
+    }
 
     /** Called from MainActivity for both cold-start and warm onNewIntent deliveries. */
     public static void enqueueShare(String text, String subject) {

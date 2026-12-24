@@ -1,0 +1,1079 @@
+# Remote control — design, as built (v1.2.0)
+
+> **Status.** The remote-control **foundation is implemented** in v1.2.0: the family key,
+> the encrypted mailbox, the transport, the engine, every foreground command and desired
+> state in §7–§8, the parent's tab — and **a recorded message from the parent** (§7.1): a
+> video or a voice note the parent makes on their own phone, shown on the child's screen.
+> **Approved for Phase 1, designed, and NOT built:** the overt camera peek and the live
+> view (§14.2) — they need a camera permission on the child's device and a device to prove
+> them on. Nothing in the app captures a camera, a microphone or a location today — it
+> holds no permission for any of them — and a test fails if it starts to (§4.6).
+> Phase 2 (background wake, location) and Phase 3 (child-to-child calls) are future
+> sessions (§14.3, §16).
+>
+> Companions: [REMOTE_SETUP.md](REMOTE_SETUP.md) (the one-time database setup),
+> [ARCHITECTURE.md](../ARCHITECTURE.md) (module map), [TESTING.md](TESTING.md) (what is
+> proven where, and the device checklist).
+
+## 1. Goal
+
+A parent sees every tablet of the family and **controls the tablet and the kids_player
+app on it from the same app installed on their own phone** — pause, play a specific
+video, lock for a rest, hold the child inside one folder, limit the volume, send a
+message, ring a lost tablet. Commands arrive **within seconds**, not minutes.
+
+Control is **per device, not per profile**: two tablets may show the same child, and a
+"pause" is meant for the one in the living room.
+
+## 2. Constraints (decided with the user — none of them is negotiable)
+
+1. **Free for ever, no credit card at any provider.** Firebase on the **Spark** plan
+   (no card, no Cloud Functions) and the family's own Google Drive (already used).
+2. **No secret in the APK.** The repository is public and the APK is downloadable by
+   anyone, so nothing that ships in it may be what keeps a stranger out.
+3. **Capture is overt or it does not exist.** No camera, microphone or location is ever
+   read without a visible, non-defeatable indication on the device being read. A hidden
+   remote capture is a stalkerware primitive; it is not built, in any phase, for anyone.
+4. **Drive stays the single source of truth for library data.** Firebase carries
+   signals only: no library, no video, no picture.
+5. **A lock can always be released with the parent code on the locked device itself.**
+6. **Only a device of the family may make anything happen** — and a stranger who breaks
+   in must not be able to watch, listen to, or locate a child. §4 is the answer.
+
+## 3. How it works
+
+```
+ Parent's phone (same app, same Google account)          Child's tablet
+ ───────────────────────────────────────────────         ─────────────────────────────
+   family key  ◄──── synced settings, in the family's own Google Drive ────►  family key
+        │                                                        │
+        │  seal(command)                                         │  open → judge → act
+        ▼                                                        ▼
+ ┌──────────── Firebase Realtime Database (Spark) — an UNTRUSTED MAILBOX ────────────┐
+ │  /f/<address>/…   every value is  { n, c }  = AES-256-GCM ciphertext               │
+ │  no login, no library data, no media; the address and the key both come from       │
+ │  the family key, and the database never sees either the key or a plaintext         │
+ └────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Identity is possession of the family key.** The key is a random 256-bit value minted
+  on a device and stored as a synced *account* setting, so it travels in the family's
+  Drive document — the one thing only the family's Google account can read. Signing in
+  to the same Google account is therefore still what makes a device part of the family;
+  no pairing code is typed anywhere.
+- **The database is a mailbox, not an authority.** It has no accounts. Its rules admit
+  any well-formed write under any 64-hex address (§5). What a message *means* is decided
+  only by the device that opens it with the key.
+- **Foreground only (Phase 1).** A tablet listens while the app is on screen; the
+  connection is closed when the app goes to the background and reopened when it returns.
+
+### 3.1 Why not "Sign in with Google → Firebase Auth"
+
+That was the first approved design, and it was replaced during implementation — same
+semantics for the parent (same Google account ⇒ same family, nothing to pair), better
+security, fewer moving parts:
+
+| | Firebase Auth (replaced) | Family key in Drive (built) |
+|---|---|---|
+| Google scopes | needs `openid`/`email` for an ID token — the app's test-pinned invariant is **`drive.file` only** | none added |
+| Who can read a command | Google/Firebase (plaintext at rest), anyone the rules admit | **only key holders** — end-to-end encrypted |
+| A rules mistake | exposes every family | exposes ciphertext and lets strangers write noise |
+| Setup by the user | auth provider, SHA-1s, web client id, `google-services.json` | create a database, paste one rules file |
+| Testable off-device | no (needs real Google sign-in) | **yes** — two engines against an emulator, in node |
+
+The cost: there is no server-side notion of "who". Access control is cryptographic, so
+the honest list of what an outsider can still do is longer than "nothing" (§4.4).
+
+## 4. Security model
+
+### 4.1 The family key
+
+- **Minted** on the device where a parent first switches the feature on: 32 bytes from
+  the platform CSPRNG, written base64url (43 characters) into the synced account setting
+  `remoteKey`. It is never logged, never shown, never sent to the database.
+- **Switching on requires Drive backup**, and a *forced* pull first: if another device
+  already minted a key, this one **adopts** it instead of minting a second
+  (`remotelogic.enablePlan` → `need-backup | adopt | mint | retry`; a pull that could not
+  be read is `retry`, never "no key exists").
+- **"Reset pairing" rotates the key**: this device first deletes the family's mailbox,
+  then writes a new key. Every other device moves to the new address when it next reads
+  the settings; a device that never does (lost, sold, signed out) is simply left behind
+  with a key that addresses an empty mailbox.
+- **Switching off** writes the empty key. Every device drops its connection and removes
+  its own nodes when it sees that.
+- The engine reads the key through an injected hook and **persists only its own state**
+  (`remote:state`, `remote:audit`) — never the key.
+
+### 4.2 Derivation, envelope, binding
+
+WebCrypto only, no fallback cipher: a WebView without it reports `nocrypto` and the
+feature stays off.
+
+```
+HKDF-SHA256(key, salt "kids-player/remote/v1", info "fid") → 256 bits → 64 hex = the mailbox ADDRESS
+HKDF-SHA256(key, salt "kids-player/remote/v1", info "enc") → a NON-EXTRACTABLE AES-256-GCM key
+```
+
+The address is not the key and cannot be turned back into it; the cipher key cannot be
+exported by script once derived.
+
+Every stored value is an **envelope** `{ n, c }`: a fresh 96-bit nonce and the
+ciphertext with its 128-bit tag, both base64url. The **additional authenticated data is
+the identity of the node** the envelope is for:
+
+```
+aadFor(kind, ...ids) = "kp1/<kind>/<id>/<id>"     e.g.  kp1/cmd/<deviceId>/<commandId>
+```
+
+so an envelope **opens only at the node it was sealed for**. A genuine command copied to
+another tablet's inbox, to another command id, or under another desired-state name is
+noise there. `open()` answers `undefined` for anything that is not the family's — it
+never throws, and the engine treats `undefined` as "not a message".
+
+**Size buckets.** AES-GCM hides the bytes, never their *number* — and "pause" and "find
+the tablet" used to seal to different lengths, as did every receipt code, so whoever can
+watch the mailbox could read which button was pressed off the size. A short plaintext is
+therefore padded with trailing spaces to the next multiple of 256 bytes (`JSON.parse`
+ignores them, so `open` is unchanged; from 2048 bytes up nothing is padded). Every
+receipt, every standing request and every command with an ordinary value lands in
+**one** bucket (test-pinned). What still shows is coarse: a long written message takes a
+second or third block, and a status report is larger again.
+
+### 4.3 Freshness and replay
+
+A valid ciphertext is not yet a command. The gates below are pure
+(`remotelogic.commandVerdict` / `wantVerdict`) and all on the **server's clock**:
+
+- **Server time.** Each device measures its offset to the database's clock by writing
+  `{".sv":"timestamp"}` to its own `clk` node (the rules admit only "now" there, so
+  nobody can plant a time). The estimate assumes the middle of the round trip. A probe
+  that took longer than 10 s (a page suspended mid-flight) is thrown away, and so is one
+  during which the device's wall clock was set — it straddles two clocks and describes
+  neither.
+- **A device with no measured clock neither judges, nor answers, nor announces itself.**
+  "Measured" means *by this session*: the offset an earlier session saved, or a probe a
+  dead session left on the wire, is never this session's measurement. Until a probe
+  lands, a pass over the inbox simply **ends** (the measurement that succeeds runs it
+  again), no receipt is stamped, and no status or registry card is written — a parent
+  must not read "connected" over a tablet that is judging nothing. The tab says "waiting
+  for the server's clock" meanwhile. An unmeasured clock is asked for again after 3 s,
+  then 6, 12, 24, and every 30 s from there; any exchange that succeeds restarts the fast
+  pace; a good measurement is refreshed every 10 minutes. A database whose rules deny the
+  probe therefore **fails closed**: the feature does nothing, and says so.
+- **Two clocks on the device.** Intervals — leases, polls, retries, "ten minutes since
+  the clock was checked" — are measured on a monotonic clock nobody can set, never on the
+  wall clock (wound back an hour, every one of them used to go negative: no poll, no
+  lease, no clock check, for an hour). And every reading of the server's time first
+  holds the wall clock against the monotonic one: a wall clock set **back** is corrected
+  by exactly the jump, at once — also when it was set while the app was in the
+  background; one set **forward** is indistinguishable from a device that slept, so the
+  offset is left alone. Either way this session's clock is "not measured" again until a
+  new probe lands, and nothing is judged in between.
+- **A command has a short life** (`ttl`, 20 s–5 min by type; a sender may shorten it,
+  never extend it). Older ⇒ `expired`. Stamped more than 90 s ahead ⇒ `clock`.
+- **At most once.** The id of every command a tablet judged is written to its own
+  storage **before** the command runs.
+- **The replay floor.** The handled-ids list is bounded (10 minutes / 300 ids). What
+  falls out of it lifts a floor — "nothing stamped at or before this is ever accepted" —
+  keyed to command stamps, never to the device clock. Forgetting an id and refusing its
+  stamp are the same event, so winding a tablet's clock back revives nothing.
+- **A replay is never answered twice.** A command whose id is remembered and whose
+  receipt was already written is deleted in silence; one older than the floor is deleted
+  in silence too — not remembered, not answered, not logged. An answer would let whoever
+  holds the mailbox's address overwrite the receipt the phone already has, and keep the
+  tablet writing.
+- **Desired state is last-writer-wins by the stamp inside the ciphertext**, and the last
+  stamp acted on is persisted per name: an older or equal stamp is `stale` for ever
+  (replay and rollback are the same refusal). A stamp ahead of the clock is not applied
+  and not consumed — it waits, and ONE rule decides both "open this one?" and "is
+  another look at the inbox due?". Anything at a request's node that is not an envelope
+  is never opened.
+- **A device's card and status only move forward in its own stamps.** A watcher keeps
+  the newest stamp it has EVER seen for a device — apart from what it shows, so the mark
+  outlives the envelope it came from. (It used to be the stamp of whatever was HELD, and
+  junk written over the node, a delete, the parent's tab closed and opened again and the
+  app going to the background each emptied that: the old envelope put back after any of
+  them was news again.) An older genuine envelope at the node is never news — it used to
+  show "done ✓✓" again over a lock that had been released on the tablet; with nothing
+  newer to show, the device is simply not listed until its own next word. A device
+  never stamps at or below the last stamp it wrote.
+
+### 4.4 What an outsider can and cannot do
+
+"Outsider" = someone without the family key. The first row is everyone; the second is
+someone who somehow learned a family's 64-hex address (it is not secret-grade: it appears
+in request paths, which the database operator and the network path's TLS endpoints see).
+
+| Who | Can | Cannot |
+|---|---|---|
+| Anyone on the internet | write well-formed noise under an address they invent (it costs the shared free quota — §13) | find a family: addresses are 256-bit and the database cannot be listed |
+| Someone who knows a family's address | read ciphertext; delete or overwrite nodes; put an old genuine envelope back at its own node; flood an inbox or the registry | **read anything**; forge a command, a status or a receipt; move a command to another device; make an old command act again; make a tablet answer noise; make a device's card or status go back in time |
+| The database operator (Google) / the project owner | all of the row above, plus see paths, sizes and timing. A path names the family's address, the random device ids, command/receipt ids and the **name** of a standing request — so "a `lock` request exists for device X" is visible, its details (until when, which folder) are not; a command's *type* is inside the ciphertext | the same "cannot" — they hold no key |
+| A device that left the family (old phone) | everything a family device can, **until the key is rotated** | anything after "reset pairing" |
+| Whoever controls the family's Google account / Drive | be the family | — (turn on 2-step verification) |
+
+So the worst an address-holder achieves is **availability** — nothing below makes a
+tablet *do* anything it was not asked to by the family, and each case is SAID on the
+parent's screen rather than hidden:
+
+- **Commands lost** read "no answer". **A device's card deleted**: the device is
+  missing from the list until its next session writes the card again.
+- **A standing request rolled back before it was applied.** An older genuine request
+  for the same name can be put back over a newer one the tablet has not opened yet; the
+  tablet then applies the older one (it is the newest stamp it has seen). Once a request
+  was applied it cannot be rolled back — older and equal stamps are refused for ever.
+  The tablet's status carries the stamp it last acted on, so the phone notices: a
+  request that was sent to a connected device and is still not confirmed after 15 s
+  reads **"sent, but the device did not confirm — send again"**, not "sent".
+- **A flooded inbox.** Noise costs the tablet one decryption attempt per entry (it is
+  opened once and remembered), is deleted in batches of 50, and is never acknowledged.
+  An inbox too large to READ at all (a stream whose first event passes 2 MB, a poll over
+  512 KB) is a flood: its `cmd/` branch — the only one that can grow without bound under
+  the rules — is emptied blind, at most once a minute (a real command caught in it reads
+  "no answer"; standing requests and the watch lease are not touched), and while it stays
+  unreadable it is looked at more and more rarely, up to once in 5 minutes — every look
+  at a flood is paid from the monthly allowance, and a parent tapping "refresh" buys one
+  look, not the fast pace back.
+- **A flooded registry.** More than 2000 well-named cards, or a public half too large to
+  read: the phone cannot know which devices are real and has nothing it may delete
+  blind, so it says **"the family's mailbox was flooded — reset pairing"** instead of
+  showing a list that looks whole. Reset pairing moves the family to a new address
+  (§4.1); there is no automatic recovery.
+- **Quota.** Every item above is also a way to spend the shared free allowance (§13).
+
+Under the deployed rules a stranger can write only under well-formed names (§5) — but a
+*primitive* can still be written at a level that only holds children (the rules carry
+no `.validate` there, see §5); every reader treats a level that is not a map as empty.
+
+### 4.5 Inside the family
+
+Every family device holds the key, so every family device *can* send. The gate inside
+the family is the one the app already has: **the remote tab is behind the parent code**
+(it is a tab of the parent screen). A device marked "this is a parent's device" opens no
+inbox at all, so nothing can be sent *to* it.
+
+### 4.6 The app captures nothing — and the one door to a camera is a parent's own hand
+
+`remotelogic.COMMANDS` contains no camera, microphone or location entry, and that is
+pinned three ways: the catalog test (`isCommandType('peek') === false`, same for
+`locate`), the engine test (sending one is refused as `bad`), and a source guard that
+fails the suite if **any** capture, geolocation or peer-connection API appears anywhere
+under `www/js`. The manifest declares **no camera and no microphone permission** (its
+six permissions are pinned by name), so the app could not open a lens even if such a
+call were written.
+
+**A recorded message (§7.1) is not capture by the app**, and the guard says exactly how
+far that goes. The page holds **one** `capture` attribute —
+`<input id="rc-media-cam" type="file" accept="video/*" capture="user" …>` — and the guard
+pins that tag whole, that it is the only one, the complete list of the page's file
+pickers, that no script can make a capture input or a file input of its own, and that
+the input is clicked in one place: the picker handed to the parent's tab, behind the
+parent code. What that input does is ask Android for **the phone's own camera app**. The
+camera app records — with its own shutter and its own indicator, in the hands of whoever
+is holding the phone — and the app is handed a finished file, exactly as if a file had
+been picked. No command can reach it: a phone cannot make a tablet open a camera. The
+verb a tablet obeys, `media`, only **plays** a file.
+
+When the overt peek is built (§14.2) the guard is reshaped *deliberately* again, to
+admit exactly one capture module — it is never loosened to a list of exceptions.
+
+### 4.7 Residual risks, stated plainly
+
+- **The Google account is the family.** Phishing it defeats everything. 2-step
+  verification is the defence; the app cannot be stronger than the account it rides on.
+- **A device that leaves keeps the key** until someone presses "reset pairing".
+- **Availability is not guaranteed** against someone who learned the address (§4.4), nor
+  against the shared free quota running out (§13).
+- **A tablet obeys its own clock for a lock already applied** (a remote lock becomes a
+  local record — §8), online or not: moving the device's clock forward ends it early,
+  moving it back delays a lock that was still counting down or stretches one that is on.
+  Accepted: the parent code opens it anyway, and the clock setting is the system's.
+- **A standing request can be rolled back until the tablet applied it** by someone who
+  holds the address and a previous genuine request (§4.4). The phone says so; it cannot
+  prevent it.
+- **A process that dies under a handler leaves that command unanswered** (at most once:
+  the id was on disk before it ran). And a handler that did not answer in 10 s is
+  reported as "did not answer in time — it may have been done", because it may still
+  finish.
+- **A phone whose wall clock was set forward** may write one lease stamped ahead in the
+  moments before it re-measures the clock (at most one refresh, 30 s).
+- **A recorded message is a file in the family's Drive, not a sealed envelope.** Only its
+  *name* travels through the mailbox (sealed, like every command). The recording itself
+  is protected the way the family's backup is — by the Google account — and can be opened
+  by anyone who can open that Drive, in the Drive app too. It stays there for at least a
+  day and until the next recording is sent (§7.1).
+- **The app/folder lock and "play" act on the child who is active on the tablet.** A
+  lock onto the app or a folder is the active profile's; the video picker searches the
+  PHONE's copy of that child's library, and the tablet plays only what its own copy of
+  that library holds.
+- **"Lock the whole tablet" is best effort in Phase 1.** It asks Android to pin the
+  screen; a reboot or a device that refuses pinning frees the tablet. Real device-level
+  locking needs device-admin and is Phase 2.
+- **The real database's behaviour is asserted by an emulator**, which enforces the
+  shipped rules file (a test proves the two describe the same tree). The in-app
+  self-check (§10) is what proves it on a real project.
+
+## 5. Data layout
+
+```
+/f/<fid>/                      fid = the 64-hex address
+  pub/dev/<device>             registry entry: name, model, role, app version, tv     (envelope)
+  pub/stat/<device>            what the device is doing — only while a parent watches  (envelope)
+  pub/ack/<device>/<command>   the receipt for one command                             (envelope)
+  to/<device>/cmd/<command>    a momentary command                                     (envelope)
+  to/<device>/want/<name>      a desired state: lock | contain | volmax | dim          (envelope)
+  to/<device>/watch            "a parent screen is watching", a 75-second lease        (envelope)
+  to/<device>/clk              the server's own timestamp (the clock probe)            (number)
+  sig/<session>/<k>            reserved: signalling for the overt peek / calls         (envelope, larger)
+```
+
+- Ids: `^[a-z][0-9a-z]{7,39}$` — a device id is `d` + 19 random characters, minted once
+  per install; a command id is `c` + 9 base-36 digits of server time + 11 random, so an
+  inbox sorts by time (housekeeping only — freshness is the stamp *inside*).
+- An envelope's ciphertext is at most **6000** base64 characters (24000 under `sig/`);
+  the client refuses a larger payload itself rather than be told by a 401.
+- **Rules** ([firebase/database.rules.json](../firebase/database.rules.json)): nothing is
+  readable or writable outside `/f/<64 hex>`; inside, only the shapes above; `clk` only
+  within ±5 s of the server's `now`; `/f` itself has no rule, so families cannot be
+  listed. There is **no `auth`** in the file, by design — a rule that started to require
+  it would lock every device out, and a test fails if one appears.
+- **Names are part of the shape.** A device node must be named like a device id
+  (exactly 20 characters, `d` + `[0-9a-z]`), a command or receipt node like a command id
+  (exactly 21, `c` + `[0-9a-z]`), a standing request only `lock | contain | volmax |
+  dim`; an envelope is exactly `{ n, c }` with a 16-character nonce and a bounded
+  ciphertext. So a stranger's noise can only sit under names a device would have used,
+  and its size is bounded per node. The key-shape conditions live on the **leaf**
+  `.validate` rules: a `.validate` on a level that only holds children would be
+  evaluated for every write beneath it, and what it sees when its last child is deleted
+  is not something that can be proven off a real database — so those levels carry none
+  (test-pinned), and a delete is always allowed under a valid address.
+- The emulator ([tools/fake-rtdb.mjs](../tools/fake-rtdb.mjs)) enforces the same tree,
+  and `test/rtdb.test.mjs` derives one schema from the rules file and one from the
+  emulator and requires them to be equal. After changing the rules, **deploy them
+  again** ([REMOTE_SETUP.md](REMOTE_SETUP.md)) — the in-app self-check has a row that
+  fails on a database still running the older, looser file.
+
+## 6. Devices, roles, presence
+
+- **Every device is controlled by default.** A parent marks their own phone "this is a
+  parent's device — do not control it" in the tab; that device then opens no inbox and
+  is listed as a parent.
+- **Registry**: on coming to the foreground a device writes its registry entry (and a
+  status, once) — after this session measured the clock, never before (§4.3). A tablet
+  usually wakes before its Wi-Fi does, so the announcement is retried until it lands.
+  Devices are not expired automatically; "remove from the list" deletes a device's
+  nodes, and a device that is still in use registers again the next time its app comes
+  to the front. On coming forward a device also sweeps its own receipts nobody collected
+  (older than 10 minutes, at most 50 a pass).
+- **A device that leaves the family cleans up after itself** — when the key changes or
+  the feature is switched off it removes its own nodes, *after* any write of its own
+  still on the wire has landed, so nothing it wrote a moment earlier is left behind.
+  What the engine saves on the device names no path, no answer text and no other device:
+  ids, stamps, codes and a 16-hex tag of the address — never key material.
+- **A tablet nobody is watching writes nothing.** While the remote tab is open on a
+  phone, the phone refreshes a 75-second **lease** on every controlled device every 30
+  seconds. A leased tablet publishes its status when it changes (at most every 2 s) and
+  at least every 20 s; "connected now" = a foreground status younger than 50 s. When the
+  tab closes the lease lapses and the tablet goes quiet. Going to the background
+  publishes one last status so the phone sees "left" rather than a silence. Opening and
+  closing the tab are settled in the order they were asked (`watch()` / `unwatch()`: the
+  LAST call wins — a tab closed while the engine was still starting is not watched, and
+  holds no stream and no lease for a screen nobody is looking at), and a lease written
+  before the session measured its clock is written again the moment it has.
+- **Status** carries what a parent needs to decide: the screen, the child (profile), the
+  folder, the video and its position, volume (as a percent of the device's own steps,
+  rounded up) and its ceiling, whether the buttons are locked, dimming, battery, the lock
+  and containment that are on and when they end, and how each desired state ended.
+
+## 7. Commands — momentary, worthless late
+
+| Command | Value | Life | Same-press window | On the tablet |
+|---|---|---|---|---|
+| `ping` | — | 20 s | 0 | answered by the engine itself |
+| `pause` / `resume` | — | 30 s | 2 s | the player. A parent's pause is a person's pause, **always** — also when the video is already silent under a message card — so a call that ends, the boot nudge or the card's dismissal will not undo it. "Carry on" under a card waits for the card to go (`remotelogic.transportPlan`) |
+| `next` | — | 30 s | 2 s | the grid's own order, wrapped gifts skipped, no wrap-around |
+| `stop` | — | 30 s | 3 s | what a video that ends does: back to where the child came from |
+| `home` | — | 30 s | 3 s | the app's one way home, so a folder or websites lock still holds; a fullscreen video's surface is left first |
+| `exit` | — | 30 s | 10 s | unpin, say goodbye, close the app (locks are records on the device and are still on at the next launch) |
+| `refresh` | — | 5 min | 10 s | pull the family's backup now; the full sync too when no video is playing |
+| `play` | `{ key }` | 30 s | 3 s | open that video — only out of the **active child's own library** as the tablet holds it; refused for a deleted or parked record, a wrapped gift, or anything outside the lock the tablet is held in |
+| `volume` | `{ pct }` | 30 s | 0 | set the media volume (clamped by the ceiling); refused as "not supported" on a device whose volume is not its own — a TV box behind a television |
+| `ring` | `{ sec 3–60 }` | 60 s | 8 s | a siren at full volume with a card saying why. It ends by itself (the tab sends 10 s) or when "מצאנו" is tapped; the previous level is restored after — or the level a parent sent *while* it sounded, which is then the one put back — and the native side re-clamps by itself after two minutes whatever happens. A siren that never got to end is settled too: a remote `exit` ends it first (level put back, then the goodbye), and for an app closed or killed while it sounded the level owed is on disk (`remote:ring`) before the volume goes up — the next launch puts it back, only ever **downward** (pure `ringLeftover`), never on a level somebody has since turned down. While it rings nothing starts a video or changes the screen (`busy`) |
+| `say` | `{ text ≤300, speak }` | 2 min | 5 s | a card with the text, optionally read aloud; the video waits under it. A message that is NOT read aloud ends the voice of the one before it |
+| `media` | `{ file, auto }` | 2 min | 0 | a card with a recording the parent made — a video or a voice note — fetched from the family's Drive by its file id and played when the child presses ▶, or at once with `auto`. Refused when this device is not connected to the family's Drive, when Drive holds no such recording, or when it cannot be fetched or played here (§7.1) |
+| `profile` | `{ id }` | 30 s | 5 s | switch child — refused under a containment lock, judged against the screen again just before it happens, and answered `error` if the switch did not take |
+| `rename` | `{ name ≤40 }` | 5 min | 0 | the device's display name (engine) |
+
+- **Values are normalized twice** — by the sender, and again by the receiver, which
+  never takes a sender's word for its own value.
+- **The screen decides too** (`remotelogic.commandGate`): nothing moves the screen or
+  starts a video while a parent is holding the tablet (parent screen, code prompt, a
+  setup dialog) → `parent-screen`; nothing changes content under an open dialog, a
+  loading screen or the siren's card → `busy`, or during a rest → `locked`. A *message*
+  card is deliberately not "busy": it waits for a child who may not be there, and must
+  not lock the phone out of the tablet.
+- **A card must be seen.** A card is drawn in the app, and the website viewer is a
+  native view laid over the whole app — so a card first closes a website the child has
+  open (and leaves a fullscreen video), and when the last card is gone the page reopens
+  if the screen under it is still the one it was opened from; a tablet locked to one
+  site reopens that site, locked (`remotelogic.siteReturnPlan`). A viewer a **parent**
+  opened from the parent screen is never closed — nothing moves under a parent's hands;
+  the card waits under it.
+- **The video waits under a card — every card, every time.** Each card that comes up
+  pauses a video that is playing (`remotelogic.cardHoldPlan`) — also one that had
+  started again under a card already up — and only the *last* card leaving lets it
+  carry on (`overlayResume`: the very video the cards paused, still in the player, not
+  paused by a person meanwhile, never onto a rest screen). While a card is up the count
+  to the next video stands still and the play nudge stands down, so nothing *opens*
+  under a card either. A video that **ended** under a card is no longer waiting: the
+  card's leaving must not press play on a player that is over. And **under the siren
+  nothing plays** — the level is at 100 for the siren alone — so a video that starts by
+  any door while the siren's card is up is paused again at once and carries on when the
+  siren is over (`remoteVideoStarted`, the backstop behind the doors nobody thought of).
+- **Two-stage feedback.** "Sent" = the database accepted the write. "Done" = the
+  tablet's encrypted receipt, with a code: `ok`, or the reason nothing happened
+  (`expired`, `clock`, `dup`, `no-video`, `gift`, `outside-lock`, `parent-screen`, …;
+  for a recorded message `no-drive`, `no-file`, `drive`, `no-play` — §7.1).
+  Every refusal reads as "not done — <reason>" on the phone. No receipt within the
+  command's life ⇒ "no answer".
+- **A command that ran is always answered.** Its receipt is OWED until it is in the
+  mailbox: the answer is kept on the device, and the command stays in the inbox, until
+  the receipt is written — so a network that fails under the answer, or an app that
+  goes to the background while the handler runs, still ends in a receipt (paid by the
+  next pass, or the next session; at once when the network returns). A receipt that
+  could not be written for ten minutes is let go, and its command with it.
+- **A handler's word is not trusted to be an answer.** "Done" (and "applied", for a
+  standing request) is said only for exactly `ok === true`; a failure is reported under
+  one of the catalog's own codes and never under `ok` (`remotelogic.failureCode`). A
+  handler that did not answer within 10 s is reported as **"the device did not answer in
+  time — it may have been done"**, never as "not done"; if it does answer later, a
+  standing request's word is corrected. A family command this build does not know (a
+  newer app on the phone) is answered `unsupported`, once.
+- **Idempotent, with a window the parent sets.** A repeat of the same command and value
+  inside the window acts once and is answered `dup`. The window (0–600 s per type) is a
+  synced setting and **travels inside the command**, so the phone that sent it decides,
+  not whatever the tablet last synced. A recorded message's window starts at 0, and a
+  number typed in its row of the list changes nothing: every send uploads a new file,
+  so no two sends carry the same value and no window could ever join them.
+- **Never queued.** A command that could not be written within 6 s is reported "not
+  sent"; the parent decides whether to press again. A "ring" must not fire an hour later.
+
+### 7.1 A recorded message from the parent
+
+**What the parent does.** In the device's card: "🎥 צילום סרטון" (the phone's own camera
+app) or "📂 בחירת קובץ" (any video or sound file on the phone — a voice note recorded in
+any app), an optional "play at once", and "שליחת ההקלטה".
+
+**What happens.**
+
+1. The tab refuses *before anything is uploaded* when there is no file, when the file is
+   not a video or a sound recording, is empty or is over **64 MB**, or when the tablet is
+   not connected right now — a recording does not travel to Drive for a tablet that is not
+   there to show it (`medialogic.mediaSendRefusal`).
+2. The phone uploads the file to the family's Drive with the sign-in it already has
+   (`drive.file`, unchanged) — `drivemedia.upload`: one request up to 5 MB, an upload
+   session above it, falling back to one request whenever no session could be opened —
+   its address cannot be read, or Drive answered anything but an expired sign-in or a
+   full Drive (those two are reported at once: the one-request route would only hear
+   them again after the whole file had been sent). The file is named
+   `kids-player-message-<kind>-<date>-<time>.<ext>` and tagged
+   `appProperties.kpMsg = "1"` — **never** with the backup's tags, so it can neither be
+   taken for the backup nor push the backup out of the search that finds it. It goes
+   up under the type that was *judged* (the file's own when that is a media type, else
+   the one its extension names), never under free text from a picker. The answer is
+   `{ ok, id, at }` — the file's id and the creation time **Drive** stamped on it; an
+   answer that came without the stamp (the last answer of an upload session) is asked
+   for it, or nothing would ever be swept after a large upload. The sign-in token is
+   waited for at most 8 s, and the transfer two minutes plus the time its size needs
+   at 64 KB/s (`medialogic.mediaTransferTimeoutMs` — about 19 minutes for a full
+   64 MB): a transfer that stalls is cut, one that is merely slow is not.
+3. Recordings older than a day are removed (see *Retention*), and a sealed `media`
+   command goes to the tablet. It carries the file's **id** and the `auto` flag — nothing
+   else, and never an address.
+4. The tablet asks Drive what that id is (`drivemedia.info` — **one** deadline of 3.5 s
+   for the sign-in token *and* the question together, so a slow authorization is never
+   reported as a slow tablet) and goes on only if Drive says it is one of this app's
+   recordings: it carries the tag and neither of the backup's, is a video or a sound
+   type, is not in the trash and is within the size limit (`medialogic.readMediaInfo`).
+   With `drive.file` the tablet can read back only files this app created in the
+   family's own account, so a command can make a tablet play **only a recording this
+   app put in the family's own Drive**. It then fetches the bytes
+   (`drivemedia.download`: only a `200` is the file — a refusal has a body too — and a
+   body that is not the size Drive stated is thrown away) and shows the card. The
+   tablet's sign-in is asked for **non-interactively**: a recorded message never
+   raises a Google consent screen on a child's tablet.
+
+**When the upload fails** the line under the buttons says why, and the recording stays
+chosen: this phone is not connected to Drive, the sign-in expired, there is no
+connection, the family's Drive is full, or a plain "try again". "Full" is told apart
+from Drive's *rate limit* — both answer `403`, and the rate limit's own message speaks
+of a quota — by the reason Drive names (`storageQuotaExceeded`), so a parent is never
+told there is no room in a Drive that has plenty. A recording chosen *while* another
+was on its way stays the chosen one, whatever became of the first: after a send,
+`medialogic.mediaKeptAfterSend` decides it and the line describes the one that is
+chosen; after a failed *upload* the line still says why the first one failed, and the
+next press sends the one chosen last.
+
+**Retention.** The file in Drive is a transport copy; the original stays on the parent's
+phone. It is kept **at least a day**, then deleted for good (not moved to the trash,
+which would go on counting against the family's storage for a month) by the *next*
+upload from any of the family's phones — oldest first, at most 25 per pass, with age
+measured from the creation time **Drive** stamped on the new upload, never from a
+device's clock. So the last recording sent stays in Drive until another one is sent.
+`medialogic.retentionPlan` can name only a file that carries the recording tag **and**
+the recording name prefix **and** none of the backup's tags **and** is not the backup's
+id as this device last saw it. When reading that id **fails**, nothing is deleted at
+all; a device that has simply never seen a backup id is held by the other three
+conditions — and the backup fails every one of them. A pass stops at the first removal
+that got no answer or met a dead sign-in: the rest would hear the same.
+**Only the phone's tab uploads or deletes — the tablet's half only reads.**
+
+**What the phone is told.** "Done" means the card is up. Once Drive has said what the
+file is (within 3.5 s), the tablet waits up to 4 s for the recording itself
+(`MEDIA_ANSWER_WAIT_MS`). One that arrived inside that wait is answered truthfully —
+shown, or why not; one still on its way gets its card anyway ("the message is on its
+way") and the card says what became of it. Waiting for a whole download would be
+reported as a slow *tablet* (the engine's 10 s ceiling), which it is not — a test
+holds the three numbers together.
+
+| Answer | Meaning |
+|---|---|
+| `no-drive` | this device is not signed in to the family's Drive |
+| `no-file` | Drive holds no such recording — deleted, another account, or not one of this app's recordings |
+| `drive` | Drive could not be reached, or the fetch failed |
+| `no-play` | this device cannot play that file |
+
+**The card.** Like a written message: its own card, overt, closed by anyone holding the
+tablet; the video under it waits and carries on afterwards. It shows ▶ once the
+recording is there to be played ("▶ לצפייה" / "▶ להאזנה"), "🔁 שוב" when it ended, and
+says so when it could not be fetched or played. A clip whose **picture** this device
+cannot decode (a phone's high-efficiency codec on an older tablet) still plays its
+sound, and is shown as what it is here — a voice message — never as a black frame
+(`medialogic.mediaShownKind`). A player that says nothing about bytes it already holds
+is offered after 15 s anyway, and its own events speak from there. The player has no
+native controls: the card's two buttons are the only ones. On a TV the remote's OK
+lands on ▶ the moment it appears and otherwise on "close" — a focused button nobody
+can see is a remote that does nothing (`medialogic.mediaCardFocus`).
+
+**Three cards, one order.** A recorded message, a written message and the siren can be
+up together. Their order in `index.html` *is* their stacking order — recorded, written,
+siren, whichever came up first — and the top card is the one that stands last in that
+order among those showing: the remote's arrows live in it (`ui/dpad.js`), BACK closes
+it, the focus moves to it when the card above it closes, and a card that comes up
+*under* another does not take the focus (a remote's OK would otherwise answer a
+message nobody has read). The style sheet says the same once more for the siren — its
+card is drawn one level above the other two — and never lifts a card by its id; a
+guard holds both.
+
+**One sound.** A recorded message never sounds together with anything else:
+
+- it plays only while its card is the top one **and can be seen** — not under the siren
+  (the level is at 100, for the siren alone), not under a written message, and not
+  while the app is in the system's floating window (the window shows the player alone;
+  the card is under it, with a "close" nobody could press). A card that comes up
+  over it pauses it; the floating window never finds it playing (the window needs a
+  video that plays, and a video that starts pauses the recording — next line);
+  afterwards it waits for a press and does not start by itself;
+- the video under the card waits while the card is up (§7). If a video starts again
+  under it (a parent's "play", a headset key), the recording pauses; pressing ▶ on the
+  card pauses that video until the last card is closed;
+- it pauses when the app leaves the screen, and when the floating window goes away.
+
+**A recording nobody is waiting for stops coming.** Closed by the child, replaced by a
+newer one or refused, its card is gone — and so is its download (`releaseRemoteMedia`
+fires the recording's own `AbortSignal`, which `drivemedia.download` hands to the
+request): the rest of up to 64 MB is not fetched for nobody.
+
+**Known bounds** — accepted, and written down so that nobody "fixes" one by accident:
+
+- **The newer recording wins.** A recording that reaches the card while another is on
+  it replaces it; one that is refused before it gets there (not found, not playable)
+  leaves the card as it was — a recording still loading on it included. A *handler*
+  still on its way is dropped the moment a newer `media` command starts — even if
+  that newer one is then refused: it had outlived its time by then, so the phone has
+  already read "did not answer in time".
+- A recording the child closed while it was still downloading finishes downloading and
+  is dropped — the fetch is not aborted, but no player is built for a card that is
+  gone. A card that could not play keeps its bytes until it is closed.
+- A recording whose command could not be delivered (the tablet went offline during the
+  upload) is uploaded again by the next press; the orphan is swept a day later.
+- **Cards are not closed by other screens.** A rest lock, the parent-code pad and a
+  profile switch leave a card where it is, and a recorded message is shown — and with
+  "play at once", played — over a rest lock: "time to rest" is exactly what a parent
+  sends then. Under a website a *parent* opened from the parent screen the card is up
+  but cannot be seen (nothing moves under a parent's hands, §7), and a recording sent
+  with "play at once" is heard there. In the floating window no card is seen and a
+  recording never plays.
+- A parent's "play" or "next" from the phone — or a headset key — can start a video
+  under a message card (it is deliberately not "busy", §7); a recorded message then
+  pauses. Never under the siren. A headset's ⏯ during a recorded message acts on the
+  main video, not on the recording.
+- A parent's "carry on" while the count to the next video stands still under a card
+  does nothing; a video that lost the launch-time play race under a card stays paused
+  until somebody presses play; ▶ on the card does nothing for the moment in which the
+  siren's level is being put back.
+- The siren's backstop pauses a video *after* it started: on a YouTube video a fraction
+  of a second can sound at full volume first. A message sent with "read aloud" while
+  the siren sounds is read at the siren's level.
+- After the last card is closed the focus of a keyboard or a TV remote is on nothing in
+  particular, as after any dialog.
+- A player that fails in the instant between "it plays" and its card coming up is
+  missed: the phone has been told "done", the card offers ▶, and the press does nothing.
+- On the parent's phone the camera app is the system's: which lens it opens, and whether
+  this app is still alive when it returns (Android may reclaim it while the camera is in
+  front — the clip is then in the gallery, and "📂 בחירת קובץ" picks it), are not the
+  app's to decide. A camera or a picker that was left without an answer simply never
+  answers, until the next press replaces it.
+
+## 8. Desired state ("wants") — anything that lasts
+
+| Want | Value | On the tablet |
+|---|---|---|
+| `lock` | `on`, `afterMs` (0–12 h), `durationMs` (0 = until released), `tablet` | "N more minutes, then rest": a countdown chip, then the app's own rest screen. `tablet: true` also asks Android to pin the screen (best effort) |
+| `contain` | `mode: app \| folder \| off`, `folderId`, `durationMs` | the app's own padlock: held in the app, or in one folder |
+| `volmax` | `max` 0–100, `lockKeys` | a ceiling on the media volume; optionally the volume buttons do nothing (the level is held where it is). A percent maps DOWN to the device's own steps and a positive one never to silence; what the phone is shown never reads above the ceiling. On a fixed-volume device (a TV box behind a television) a real ceiling **and a button lock** are refused ("not supported") rather than stored — the system handles those keys there; removing a limit always works |
+| `dim` | `pct` 0–100 (0 = off) | the app window's brightness, never below 5% — below that a tablet looks switched off, and a child who cannot see the screen cannot be shown why |
+
+- **Applied once per stamp**, and only if still valid at that moment: a "lock for 30
+  minutes" that reaches a tablet 40 minutes later is answered `expired` and never
+  applied. Durations travel as durations, resolved against the server clock — neither
+  device's own clock stretches a lock.
+- **After that the tablet's own mechanism holds it.** The lock becomes a record on the
+  device (`remote:lock`), the containment becomes the padlock's own stamps, the ceiling
+  and the dimming become device settings re-applied at every launch. The remote lock is
+  the *device's*: it holds on the profile picker too, and across a force-close.
+- **The hard promise.** Everything a phone set is released on the tablet with the
+  parent code: the rest screen's own "open for parents", the padlock, and — for the
+  ceiling and the dimming, which have no screen — a "release everything set from afar on
+  this device" control in the parent screen there.
+- **A released state stays released.** The want was consumed when it was applied, so
+  coming back from the background does not re-impose it. The phone hears how it ended —
+  `released` (the code, on the tablet), `ended` (its time ran out), `changed` (a parent
+  replaced it there) — instead of reading "done" for ever. (A request whose handler was
+  cut off by the device changing role is applied again; applying twice is harmless.)
+- **Queued only while it is still meaningful.** If the phone has no network, a want is
+  kept (one per device and name) and sent with its *original* stamp when the network
+  returns — unless it has expired by then.
+- **One write at a time per request node, and a look before a late write.** A queued
+  request flushed late used to race a newer one for the same node, and the last to
+  *land* won — "release" pressed, "sent" shown, tablet still locked. Every write of a
+  standing request now takes its turn in a per-node lane; a queued request first reads
+  what is at the node and never goes over a newer one (another parent's phone may have
+  asked meanwhile) — it is reported "replaced by a newer request"; and a write the
+  database *refuses* is dropped and reported, never retried for ever.
+- **The parent code on the rest screen opens the lock that is ON.** That door also
+  opens the profile's own screen-time break, which no phone asked for — and a lock a
+  parent set for *later* ("ten more minutes, then rest") is not on that screen, so
+  opening the break in front of it no longer cancels it silently. "Release everything
+  set from afar" is the door for a lock that is still counting.
+- **The tablet rested.** The profile's own break counts from the child's first video on
+  the wall clock, and it went on counting through a lock set from a phone: a child
+  locked for an hour came out of it straight into "the tablet is resting", and a parent
+  who pressed "release" watched the tablet stay locked — by the other break — while the
+  phone said "released". When a remote lock that had **begun** goes away (its time ran
+  out, the phone released or replaced it, the parent code opened it, "release
+  everything"), the device stamps that moment in the same step that drops the lock, and
+  every break countdown armed before it starts over at the next video
+  (`remotelogic.armedAfterRest`). A lock cancelled while still counting down is not a
+  rest; a rest stamped ahead of the clock is not believed (the breaks would silently
+  stop until the clock caught up).
+- **Nothing is drawn over a lock, and no screen is taken with a video's fullscreen
+  still up.** The rest screen leaves fullscreen itself (a lock from a phone lands in the
+  middle of a video far more often than the profile's own break does); so do "home",
+  "switch profile" and the folder-lock landing. Launching the app or switching child
+  during a lock puts the lock back on top at once instead of five seconds later, and
+  the locked folder or website is opened when the lock ends. A break that ends under a
+  *websites* lock returns to the websites screen — and reopens a locked site — never to
+  the videos.
+
+## 9. Transport
+
+`rtdb.js` — REST and server-sent events over the WebView's own `fetch`. No SDK, no
+bundler, no dependency.
+
+- Requests carry nothing but a path and a body: no cookies, no referrer, no cache, no
+  header of ours (the stream adds `Accept: text/event-stream`).
+- Writes go out as real `PUT`/`PATCH`/`DELETE`; if the network refuses those verbs the
+  client falls back to `POST` with a method override and stays there.
+- A request with no answer in 6 s is a timeout, never a hang — and a write that timed
+  out on the plain verb is, once in a while, tried on the override route too (a filter
+  that *swallows* the preflight never answers at all, and without this the fallback was
+  never reached on exactly the networks it exists for). A `200` that is not JSON (a
+  captive portal) is an error, never "an empty node". A response body is read up to a
+  ceiling (2 MiB; 512 KiB for a polled mailbox) and no further.
+- The stream has a staleness watchdog (90 s; a stream that opened, never heard a
+  keep-alive and went quiet doubles it — 180, 360, up to 600 s — instead of flapping)
+  and reconnects with backoff (1 → 30 s). **A stream earns a fast reconnect by
+  holding**: only one that stayed open 30 s resets the failure count, so a path that
+  opens a stream and cuts it straight away is counted as failing and reaches the
+  fallback built for it. After three failed connections a device **polls every 5 s**
+  instead and tries the stream again after 5 minutes. Polling is plain REST and does not
+  hold one of the project's simultaneous connections (§13).
+- "No internet" is said when a stream could not be *opened*; a database that answered
+  with more than a mailbox holds is a flood (§4.4), not a dead network.
+- The client refuses to write at the database root, whatever the rules say.
+- A database address must be `https` (plain `http` only for the loopback dev emulator),
+  with no credentials, query, fragment or `.json`.
+
+## 10. The parent's tab ("שליטה מרחוק")
+
+The seventh tab of the parent screen, on every device, behind the parent code.
+
+- **Off / needs backup / needs a database**: says which, and what to do
+  ([REMOTE_SETUP.md](REMOTE_SETUP.md)).
+- **This device**: its name, the "this is a parent's device" switch, and whatever a
+  remote parent left on *here* with the release control (§8).
+- **The family's devices**: a card each — connected or last seen, child, screen, video,
+  volume, battery, locks — with the commands and desired states of §7–§8 (the recorded
+  message of §7.1 among them: record or pick, "play at once", send), the result of each
+  press, and "remove from the list".
+- **Advanced**: the same-press windows; the family's own database address (§13); the
+  **self-check** (key, clock, an encrypted round trip, and four probes that the rules
+  *deny* what they must); the activity log (the last 100 things sent and received, on
+  this device only); reset pairing; switch off.
+
+The tab is live only while it is the tab on screen — that is what starts and stops the
+leases of §6.
+
+Its top line always says where things stand, in this order: no database in this build →
+no WebCrypto → switched off → the database refuses (check the rules) → no internet →
+connecting → **the mailbox was flooded — reset pairing** → **waiting for the server's
+clock** → connected (or "connected, updating every few seconds" while polling). Every
+line a parent reads is produced by the pure layer (`remotelogic.linkText`, `wantText`,
+`refusalText`), never composed in the DOM code.
+
+## 11. Modules
+
+| Module | Role | Imports |
+|---|---|---|
+| `remotelogic.js` | every pure decision: ids, paths, payload readers, verdicts, plans, the SSE parser, the texts | nothing |
+| `remotecrypto.js` | key, derivation, `seal` / `open` | nothing |
+| `rtdb.js` | REST + SSE client | `remotelogic` (three constants + the parser) |
+| `remote.js` | the engine — both roles; everything it touches is injected | `remotelogic`, `remotecrypto` |
+| `remotehost.js` | builds the one engine, reads the settings, owns enable / rotate / disable | remote, rtdb, remotecrypto, remotelogic, settings, platform, keys (and `update.js`, dynamically, for the app version) |
+| `medialogic.js` | the pure half of a recorded message (§7.1): what may be sent, what a tablet may play, what each answer of Drive means, the card's phases, the retention plan | nothing |
+| `drivemedia.js` | the Drive door for recordings — upload, info, download, sweep — over the WebView's own `fetch`; it is **handed** its token and never signs in | `medialogic` |
+| `ui/remotepanel.js` | the tab | remotehost, remotelogic, medialogic, search, db, modal, toast |
+| `app.js` | the handlers: what "pause" does on this screen; the cards and the recorded message's player; the status; the wiring (the one `driveMedia` door is built here) | all of the above |
+
+Native (`KidsNativePlugin`, both copies): device status, media volume, the volume policy
+(ceiling + locked keys, enforced on the volume keys in `MainActivity.dispatchKeyEvent`
+and by a volume-changed receiver), window brightness, text-to-speech. The manifest gains
+two package-visibility `<queries>` entries — the speech engine, and the camera app that
+"צילום סרטון" hands the parent (without it the button quietly opens the file picker on
+Android 11+) — and **no permission**: the list is pinned to exactly those two actions,
+and the permissions to the same six.
+
+`tools/fake-rtdb.mjs` is the in-process database emulator (it enforces the shipped
+rules); `npm run serve` mounts it at `/__rtdb` so two browser tabs can be a phone and a
+tablet.
+
+**What could not be READ is never taken for empty.** The feature made three old
+assumptions dangerous, and the review found each of them live in the app:
+
+- The engine's own start-up: a state store or a family key that could not be read is
+  not "a new device" / "no key" — start-up is retried (every 10 s, six times) and
+  nothing is minted or wiped meanwhile.
+- `settings.putSetting` reads the whole store **strictly** before it writes it back: a
+  read that failed used to be taken for `{}`, and the write that followed erased every
+  setting on the device — the family key included.
+- The Drive document is built from, and applied over, a strictly read store
+  (`getAllSettingsStrict`); a failed read aborts the push or the apply instead of
+  uploading an empty settings map over the family's.
+- The parent gate (`pin.pinGateMode`): "could not read whether a code exists" opens the
+  **verify** pad, never the *set a new code* pad — which would have let whoever held the
+  tablet choose the code.
+
+## 12. What is proven, and how
+
+- `test/remotelogic.test.mjs` (pure), `test/remotecrypto.test.mjs` (the cipher's
+  properties, stated as the attacks they stop), `test/rtdb.test.mjs` (the transport, the
+  rules and the emulator agreeing), `test/remote.test.mjs` (two real engines, the real
+  transport and the real cipher against the emulator: "phone taps → tablet acts → phone
+  sees ✓", and everything a stranger can try), `test/remotehost.test.mjs` (the family
+  key's three writers — mint, reset, switch off — run for real against the emulator),
+  `test/remote-wiring.test.mjs` and `test/invariants.test.mjs` (the DOM and app wiring
+  node cannot run, pinned at source level), `test/remote-native.test.mjs` and
+  `test/platform.test.mjs` (the native half),
+  `test/medialogic.test.mjs` (the recorded message's pure rules — above all which files
+  the sweep may delete) and `test/drivemedia.test.mjs` (the Drive door against an
+  in-memory Drive: every request it makes, each refusal, each timeout, and the sweep
+  never naming the backup).
+- **Every guard was proven red on a planted regression**, including mutation sweeps of
+  the security rules themselves (each freshness, replay, binding and cipher rule removed
+  or loosened in turn), of the transport, the rules file and the emulator, of the engine,
+  of the tablet-side handlers, and of the recorded message — its pure rules, its Drive
+  door and its catalog entry, statement by statement. Every mutant is caught, every
+  mutant was checked to still *parse* (one that is a syntax error is red for the wrong
+  reason), and an audit confirmed that every assertion of the wiring guards has itself
+  been the one that failed. The counts, and what the sweeps found (rules that could be
+  deleted with every test green), are in [TESTING.md](TESTING.md).
+- **Independently reviewed before release** (the release gate, §15), twice: four
+  reviewers that had not written the code — the engine, the security model, the native
+  half, the app wiring — and, once the recorded message was built, two more on that.
+  Each worked from the source alone. Every finding was checked against the code before
+  it was acted on. What was confirmed was fixed together with a test that fails without
+  the fix; what was deliberately not changed is stated as a limit in §4.4, §4.7 and
+  §7.1. The list of what the reviews changed is in the v1.2.0 entry of CLAUDE.md.
+- **And read once more as a whole** when the feature was complete — every hunk of the
+  diff, by the session that wrote it, so this pass is thorough but NOT independent. It
+  found a way around the forward-only rule (§4.3) and a siren that could leave a tablet
+  at full volume (§7), and gave the family key's module its first executed tests; the
+  same rule applied (each finding checked against the code, each fix with a test that
+  fails without it).
+- **Browser-verified end to end** with two tabs against the emulator, a stubbed native
+  bridge and an in-memory Drive. **The Gradle build passed** (`npm run apk`,
+  2026-12-24; the packed APK's permission set is v1.1.1's, unchanged). **Not verified
+  yet**: a real Firebase project and a real device — the recorded message's Drive
+  transfer from inside a WebView included; see the device checklist in
+  [TESTING.md](TESTING.md).
+
+## 13. Limits and costs
+
+The Spark plan allows **100 simultaneous connections, 1 GB stored, 10 GB downloaded per
+month** — per *project*, which means **shared by every family using the same build of
+the app**. (Verified against Firebase's own documentation on 2026-12-21: no payment
+method is needed; the connection limit cannot be raised on Spark; a plain REST request
+does not count as a connection, an open stream does.)
+
+- **Exceeding a monthly quota switches the database OFF until the next month** —
+  Firebase's wording for a Spark project is that the app "will be turned off for the
+  remainder of that month". For a database built into the APK that means remote control
+  stops for **every** family on that build at once. Nothing else in the app depends on
+  it (the library, the backup and playback never touch this database), and a tablet's
+  already-applied locks keep working — they are local records (§8).
+- **A rough capacity estimate (an estimate, not a measurement):** about 100 devices can
+  hold a live stream at the same moment — foreground tablets plus open remote tabs — and
+  the rest fall back to polling, where one poll is ~1–2 KB every 5 s (≈1–1.5 MB per
+  device-hour on screen). 10 GB a month is therefore in the order of **7,000–10,000
+  device-hours of polling**, far more when most devices stream. A few hundred moderately
+  active families fit comfortably; an APK distributed widely does not, and one abusive
+  client writing noise (§4.4) spends the same quota.
+- **Whoever builds the APK decides** whether to bake a shared database in
+  (`REMOTE_DB_URL` in the gitignored `keys.local.js`) or to ship without one and let
+  each family bring its own ([REMOTE_SETUP.md](REMOTE_SETUP.md) covers both).
+- **The published build ships one** (the maintainer's decision, 2026-12-24, taken with
+  the cost stated): no family has to set anything up, and every family on that build
+  shares one free project. Anyone on the internet can spend its quota (§4.4, first row),
+  which switches the feature off for all of them until the next month — and does nothing
+  else: nothing can be read, and no tablet can be made to do anything. What the decision
+  obliges: the project's Usage tab is looked at after each release; a family may leave
+  for a database of its own at any time (the tab's "מסד נתונים משלנו"); and the address
+  can be replaced in a later release — the family key lives in the Drive document and
+  the mailbox address is derived from it, so no pairing is lost, while a device still on
+  the older build stays on the old database until it updates, and nothing stored in the
+  old one is carried over.
+
+- A tablet holds one connection only while the app is on screen; a phone holds one only
+  while the remote tab is open. An unwatched tablet writes nothing. A device that cannot
+  get a stream polls (no connection held), so running out of connections costs latency
+  (≈5 s), not function.
+- Stored data is a few kilobytes per family; receipts are pruned after 10 minutes.
+- **A recorded message costs this database one padded envelope** — the recording itself
+  goes to the family's own Drive (§7.1): up to 64 MB of the family's storage and of the
+  phone's upload per recording, kept a day and until the next one is sent.
+- **A family can use its own database** — the tab's advanced section takes an address,
+  stored as a synced setting, which overrides the one built into the app for that family
+  only. That is the escape hatch if the shared project is ever exhausted or abused.
+  A blank field — also one left holding only spaces — goes back to the built-in one;
+  anything else must be a usable address or nothing changes (`rtdb.typedDbUrl`).
+  The tab has TWO fields for that one address (the setup box while nothing is
+  configured, the advanced section afterwards): whichever stores it, one answer is on
+  screen and the advanced form shows what is stored — and that form is read again with
+  every visit, because one that still shows an address another device has since replaced
+  would write the old one back for the whole family. For the same reason it follows the
+  address while the tab stays OPEN: the host builds a new engine only when the address
+  changed, and the form is read again with it — never on a timer, and never over text
+  that is being typed (a field that was only tapped is not being typed in). An answer
+  that was given about the previous address leaves the screen with that address. And a
+  removal, like a save, says so when the other devices were not told (no working
+  backup): they stay on the address this device has just left, in another mailbox.
+- There is no App Check: it cannot attest a sideloaded APK. Noise is therefore possible
+  (§4.4) and bounded only by the rules' size limits and the plan's quota.
+
+## 14. Phasing
+
+### 14.1 Shipped in v1.2.0
+
+Everything in §3–§13 — the foundation, and the first of the two media features: **a
+recorded message from the parent to the child** (§7.1). It was built so that it needs
+**no camera or microphone permission at all**: the recording is made by the phone's own
+camera app (or picked as a file) in the parent's hands, and the tablet only plays.
+
+### 14.2 Approved for Phase 1, designed, not built — needs a device
+
+**Overt peek** — a short clip (video + sound) to Drive on demand, and a live view over
+the home Wi-Fi (WebRTC, device to device, signalled through the reserved `sig/` nodes).
+
+**Why it is its own step.** It is the first thing that would make the app *able* to
+capture. It needs `CAMERA` and `RECORD_AUDIO` on the child's device — a change to the
+manifest's permission list, a runtime grant, Android's own indicators — and its whole
+safety argument (the indication cannot be defeated, capture stops with the foreground,
+the on-device switch really is local) is about behaviour only a device shows. This
+version was written with no Android SDK and no device. Shipping capture code that has
+never run on one would be the opposite of the rule in §4.6, so it waits for a session
+that has a device at hand.
+
+Design constraints already fixed:
+
+- **armed on the tablet**: a device-local switch behind the parent code, **off by
+  default, never synced** — a stolen key cannot turn it on from afar;
+- **non-defeatable indication**: a banner across the screen and a chime for as long as
+  anything is captured, in addition to Android's own indicator; foreground only;
+- an entry in the activity log on both devices for every capture;
+- clips are files in the family's own Drive, with a retention sweep — the recorded
+  message's Drive door (`drivemedia.js`) is the place, with a tag **of their own** (a
+  clip of a child must never be listed, kept or swept as "a message from the parent");
+- the capture code lives in **one** module, and the no-capture guard (§4.6) is narrowed
+  to exactly that module in the same change.
+
+### 14.3 Later phases (new sessions)
+
+Each of these is a feature of its own. It starts the way this one did — planned with the
+user until it is understood, then code, documents, tests and a review in one change. What
+is written here is what was ASKED for and what the foundation already fixes; it is not a
+finished design, and the lists of open questions are where the planning starts.
+
+**Order.** This version on real devices first (§15, item 7): everything below is built
+on an engine, a transport and a Drive door that have never run on one. Then the overt
+peek (§14.2) — the smallest thing that crosses the capture threshold. Then Phase 2 and
+Phase 3; the calls reuse every part of the peek, and need Phase 2 only to ring a device
+whose app is closed.
+
+**Phase 2 — acting while the app is in the background or closed.**
+
+- *Asked for*: a command reaches a tablet whose app is not on the screen; real locking
+  and screen-off of the device; the child's location "at any moment", with its history.
+- *Decided in planning*: the wake is a **content-free** FCM message relayed by a Google
+  Apps Script the family deploys in its own account (free, no card, nothing secret in
+  the APK). It carries no command: the woken app opens its mailbox and judges what it
+  finds exactly as it does today. Device locking through device-admin. Location is
+  **overt and opt-in on the device** (§2, rule 3 — never a silent locator), and its
+  history is kept in the family's own Drive, not in the mailbox.
+- *What it moves that is pinned today*: the manifest's permission list (six, by name);
+  "foreground only" and "a tablet nobody is watching writes nothing" (§6); the free
+  plan's connection budget (§13) — a woken device must not sit on one of the hundred
+  connections; and the setup, which grows a second half (Cloud Messaging needs the
+  Firebase project's app registration in the build, where today a build needs nothing
+  but an address).
+- *To settle in planning*: who may call the relay and how often — its address is a
+  capability like the database address, so a stranger who learns it can wake devices,
+  and a wake must therefore stay worthless and be rate-limited; what a woken app may do
+  under Android's background limits (for how long, whether it needs a foreground
+  service, what Doze delays); what "overt" means for location on current Android (which
+  indicator, whether a person can dismiss it, the separate grant for the background);
+  how much history is kept and how it is swept (the recorded message's sweep is the
+  model — with a tag of its own); whether points are sealed with the family key or
+  protected the way the backup is; what device-admin costs a family (it must be switched
+  on by hand on the device, and an app that holds it cannot be uninstalled until it is
+  switched off).
+
+**Phase 3 — video calls between the family's own devices, on the home Wi-Fi.**
+
+- *Asked for* (the user, 2026-12, on the day the live peek was approved): everyone in
+  the household — the devices that share the Google account — can video-call one another
+  while they are on the same Wi-Fi, and the call travels over the home network.
+  **Between devices, not profiles**: two tablets may share one child's profile. With
+  sound, in good quality, with no lag. Free outside services are acceptable **as long as
+  the video is secure**. "Like WhatsApp": talking, filters and emoji, text messages.
+- *What the foundation already gives it*: the family is whoever holds the family key, so
+  "whom can I call" is the device registry (`pub/dev`) — per device, nothing to pair,
+  and nobody outside the family to call or to be called by. `sig/<session>/<k>` is
+  reserved for exactly this in the paths, the rules, the emulator and the size limits
+  (§5, §16). Signalling travels as sealed envelopes, and that is the call's security
+  argument: WebRTC encrypts the media itself between the two devices (DTLS-SRTP), the
+  fingerprints that authenticate that encryption travel inside the session description,
+  and the session description travels sealed with the family key — so someone who holds
+  only the database address can neither listen, nor join, nor stand in the middle. The
+  mailbox carries a few small envelopes per call; picture and sound never touch it.
+- *Fixed by the constraints of §2*: no relay server — a relay (TURN) costs money, and
+  it is where video would leave the home. A call therefore needs a direct path, which is
+  what "the same Wi-Fi" buys; when there is none the app says so and offers nothing
+  else. And a call is a capture, under rule 3 and §4.6 in full: it rings, and a lens
+  opens only when a person on that device answers — opening one without that tap is the
+  peek, with the peek's rules; the lens and the microphone are live only while the
+  call's own screen is on top, with the app's indicator beside Android's; every call is
+  written in both devices' activity logs.
+- *What it shares with the peek (§14.2) — which is why the peek comes first*: `CAMERA`
+  and `RECORD_AUDIO` in the manifest and their runtime grant; the WebView handing that
+  grant to the page; the ONE module allowed to name a capture or a peer-connection API
+  (the guard of §4.6 admits one module, never a list); the indicator; and what declaring
+  `CAMERA` does to the parent's "צילום סרטון" button (§16).
+- *What it needs from Phase 2*: nothing, for two devices that both have the app on the
+  screen. To RING a tablet whose app is closed, or whose screen is off, it needs Phase
+  2's wake — say which of the two is being built before it is promised.
+- *To settle in planning*: who may call whom, and when (children among themselves? only
+  a parent's device? hours? under a rest lock or a containment?); whether a device must
+  be armed for calls behind the parent code, as it must be for the peek (recommended:
+  yes — off by default, never synced); ringing, declining, "busy", a missed call; two
+  devices calling each other at the same moment; more than two devices in one call;
+  where text messages travel and whether they are kept; which filters a cheap tablet can
+  run without costing the "no lag" that was asked for (an emoji is an overlay, a filter
+  is work on every frame); what a TV box does (no camera); and whether a free STUN
+  server is wanted at all — what was asked permits it and one network does not need it,
+  and using one tells a third party both devices' addresses.
+- *Only a device answers these — measure before promising*: whether the WebView offers
+  the two devices' real local addresses to each other (browsers hide them behind
+  generated `.local` names in some states); routers and guest networks that isolate
+  wireless clients from one another; picture and sound on the family's actual tablets,
+  both directions at once; echo with two devices in one room; what Android does to a
+  call when the screen turns off or the app leaves the screen.
+- *Testing shape*: the call's state machine (ring, answer, decline, time out, busy, both
+  calling at once, hang up, the other side vanishing) is pure and belongs in node, like
+  `remotelogic.js`; signalling runs between two real engines against the emulator, as
+  the commands do today; the media path can only be driven in a browser and on devices,
+  and the device checklist carries it.
+
+## 15. Release gate (user directive)
+
+This version is not released until all of these hold:
+
+1. Documentation updated in the same change as the code — this file,
+   [REMOTE_SETUP.md](REMOTE_SETUP.md), [ARCHITECTURE.md](../ARCHITECTURE.md),
+   [TESTING.md](TESTING.md), CLAUDE.md.
+2. A test for every new behaviour; pure decisions extracted so they can be tested.
+3. Every guard proven red on a planted regression.
+4. The whole suite green.
+5. The changed flows verified end to end in the browser; device-only items written into
+   the checklist.
+6. An independent code review, findings resolved.
+7. **On the release machine**: `npm run apk` (the real Gradle build — only a `javac`
+   type-check was possible where this was written; **passed 2026-12-24**), the device
+   checklist, and a real Firebase project passing the self-check. The last two are open.
+
+## 16. Handoff for the next session
+
+Start from §14.2 (if still open), then §14.3. Read §2 and §4 first; they are the
+contract. Things that will bite:
+
+- The engine is deliberately dependency-injected — keep it that way; it is the only
+  reason the pipeline is testable.
+- `sig/<session>/<k>` already exists in the paths, the rules, the emulator and the size
+  limits. Signalling payloads are envelopes like everything else (AAD
+  `kp1/sig/<session>/<k>`).
+- Adding a command is a product decision: it is something a phone can make a child's
+  tablet do. Add it to `COMMANDS`, to `commandGate`'s lists, to the handler in `app.js`,
+  to the tab — and to the tests that enumerate the catalog (they fail until you do).
+- The permission count in the manifest is test-pinned. Changing it is supposed to be
+  loud.
+- **Declaring `CAMERA` changes "צילום סרטון" on the parent's phone.** Today the app
+  declares no camera permission, so the WebView may open the camera app for the page's
+  one `capture` input without a grant. Once `CAMERA` is in the manifest (the peek), the
+  WebView demands that grant first — the peek's permission flow must cover the parent's
+  button too, or it starts failing on phones that never granted it.
+- **A new way to start a video is a new door under the cards.** Shut it where it is —
+  the count to the next video and the play nudge both ask `remoteHolds` before they
+  act — and do not lean on the backstop (`remoteVideoStarted`): it pauses a video
+  *after* it started, which under the siren is already a moment at full volume.
+- **A fourth card must be placed in the stack deliberately**: its position in
+  `index.html` is its place in the stack — and the siren's card is drawn one level
+  above the others (`z-index` 81 over 80), so a card placed after it in the document
+  would be drawn UNDER the siren while the remote and BACK took it for the top one.
+  BACK must learn the new card too, and the guard that lists the three cards fails
+  until all of it is decided. A card that makes sound must also say what it does to
+  the recorded message's "one sound" rule (§7.1).
+- **The recorded message's Drive transfer has never run on a device.** It is the
+  WebView's own `fetch` to `www.googleapis.com` with a bearer token (the backup uses the
+  native HTTP bridge, which has no CORS). The device checklist in
+  [TESTING.md](TESTING.md) lists what to watch: the upload, the session address being
+  readable, the download, and which phone-camera formats the tablet can play.

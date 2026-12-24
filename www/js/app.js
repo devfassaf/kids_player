@@ -7,14 +7,15 @@ import {
   profileNameExists, profileNameConflict, duplicateProfileNames
 } from './store.js';
 import * as wake from './wake.js';
-import { hasPin, setPin, verifyPin, clearPin } from './pin.js';
+import { pinGateMode, setPin, verifyPin, clearPin } from './pin.js';
 import { getSetting, getSettings, putSetting } from './settings.js';
 import { playItem, stop, playbackState, pauseCurrent, resumeCurrent, seekRelative, markUserToggle } from './player.js';
 import { clearCache } from './media.js';
 import { onAppResume, onAppPause, onBackButton, exitApp, prefGet, prefSet, prefRemove,
   siteViewerAvailable, openSiteViewer, closeSiteViewer, clearSiteData, onSiteEvent,
   setOrientation, httpGetBlob, audioMode, startBackgroundPlayback, stopBackgroundPlayback, onPlaybackCommand, ensureNotificationPermission,
-  pipSupported, setPipState, onPipChanged, onPipHidden, setKioskGuard, allowLeave } from './platform.js';
+  pipSupported, setPipState, onPipChanged, onPipHidden, setKioskGuard, allowLeave,
+  deviceStatus, setDeviceVolume, setVolumePolicy, setScreenBrightness, speakText, stopSpeaking } from './platform.js';
 import { canonicalSitePrefix, ruleCandidatesFor, ruleIdFor, shortcutIdFor,
   extractSiteIconFromHtml, rulesForLockedSite, rulesForLockedPage } from './weblock.js';
 import { runMigrationIfNeeded } from './migrate.js';
@@ -57,7 +58,19 @@ import * as db from './db.js';
 import { syncLibrary, shouldSync } from './sync2.js';
 import { normalizeTitle, homeOf } from './normalize.js';
 import { burst } from './ui/confetti.js';
-import { playUnwrap } from './ui/sound.js';
+import { playUnwrap, playRing, stopRing } from './ui/sound.js';
+import { mountRemotePanel } from './ui/remotepanel.js';
+import { configureRemote, remoteForeground, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded } from './remotehost.js';
+import { makeDriveMedia } from './drivemedia.js';
+import {
+  MEDIA_ANSWER_WAIT_MS, MEDIA_DECODE_WAIT_MS, mediaRefusal, mediaFirstAnswer, mediaLoadedPhase, mediaShownKind, mediaCardView, mediaPhaseOn,
+  mediaCardFocus
+} from './medialogic.js';
+import { getAccessToken, invalidateToken } from './gauth.js';
+import {
+  commandGate, evalRemoteLock, remoteLockRecord, remoteLockStarted, armedAfterRest, countdownText, clockText,
+  overlayResume, cardHoldPlan, transportPlan, siteReturnPlan, fixedVolumeRefuses, dimLevel, ringLeftover
+} from './remotelogic.js';
 import { initShareTarget, drainShareQueue } from './share.js';
 import { TOUR_SLIDES, ADD_GUIDE_SLIDES, nextIndex, slideState, deckChrome, backAction } from './tour.js';
 
@@ -246,12 +259,111 @@ async function schedLockSettings(pid) {
   return { afterMin: after, durationMin: dur };
 }
 
+/* ---------------- Remote lock (v1.2.0) ----------------
+ * The rest break a parent set from ANOTHER device (remote control). It shares the lock
+ * SCREEN with the scheduled break, and differs from it in three deliberate ways:
+ *  - it belongs to the DEVICE, not to a profile: the parent locked "the tablet", and a
+ *    child must not walk out of it by picking a sibling — so it holds on the profile
+ *    picker too, and evalActiveLock asks it BEFORE its "no profile ⇒ off";
+ *  - it may have NO END ("until released"): there is no countdown to run out, so the
+ *    tick's `msLeft <= 0 ⇒ clear` rule must never be applied to it (`remote: true`);
+ *  - it is ALWAYS releasable with the parent code on this device (the user's requirement):
+ *    פתיחה להורים drops it together with the scheduled break. A remote lock that could
+ *    strand a tablet whose parent's phone is lost, flat or offline would be a trap.
+ * The record is the tablet's OWN (its local clock, Preferences), written once when the
+ * command is applied — nothing remote "holds" the lock, so losing the network, or the
+ * whole remote-control service, changes nothing about a lock that is already on.
+ * The decision is pure (remotelogic.evalRemoteLock); junk reads as OFF.
+ */
+const REMOTE_LOCK_KEY = 'remote:lock';
+const REMOTE_RESTED_KEY = 'remote:rested';
+let remoteLockRec; // undefined = not read yet · null = none · { startAt, until, tablet }
+let remoteRestedAt; // undefined = not read yet · when this device last came out of a remote lock (0 = never)
+
+async function loadRemoteLock() {
+  if (remoteLockRec !== undefined) return remoteLockRec;
+  let rec = null;
+  try { const raw = await prefGet(REMOTE_LOCK_KEY); rec = raw ? JSON.parse(raw) : null; } catch { rec = null; }
+  // a write that landed while the read was in flight is the newer fact — keep it
+  if (remoteLockRec === undefined) remoteLockRec = rec && typeof rec === 'object' ? rec : null;
+  return remoteLockRec;
+}
+
+/** When this device last came out of a lock a phone had set (0 = never) — armedAfterRest. */
+async function loadRemoteRested() {
+  if (remoteRestedAt !== undefined) return remoteRestedAt;
+  let at = 0;
+  try { at = Number(await prefGet(REMOTE_RESTED_KEY)) || 0; } catch { at = 0; }
+  // a rest stamped while the read was in flight is the newer fact — keep it
+  if (remoteRestedAt === undefined) remoteRestedAt = at;
+  return remoteRestedAt;
+}
+
+/**
+ * THE ONE WRITER of the remote lock — and so the one place that knows THE TABLET RESTED.
+ *
+ * v1.2.0 review: the profile's own break kept counting through a lock set from a phone, so
+ * a lock that ended — or that a parent released — dropped the child straight into "the
+ * tablet is resting" again. When the record going away is a lock that had STARTED (a
+ * countdown that was cancelled is not a rest), the moment is stamped, and every countdown
+ * armed before it starts over (armedAfterRest, read by evalActiveLock).
+ *
+ * Stamped HERE, in the same synchronous step that changes the record, on purpose. A lock
+ * goes away five ways (its time runs out, the phone releases it, the phone replaces it,
+ * the parent code opens it, "release everything"), and an evaluation that could see "no
+ * lock" one await before "the tablet rested" would read the stale countdown as DUE and
+ * lock the child again on the spot.
+ */
+async function setRemoteLock(rec) {
+  const next = rec && typeof rec === 'object' ? rec : null;
+  if (remoteLockRec === undefined) await loadRemoteLock(); // only ever before a session's first read
+  const rested = remoteLockStarted(remoteLockRec, Date.now());
+  if (rested) remoteRestedAt = Date.now();
+  remoteLockRec = next;
+  try {
+    if (next) await prefSet(REMOTE_LOCK_KEY, JSON.stringify(next));
+    else await prefRemove(REMOTE_LOCK_KEY);
+  } catch { /* the in-memory record still holds for this session */ }
+  // AFTER the record: a process that dies between the two writes must not come back to a
+  // lock its parent had already released
+  if (rested) { try { await prefSet(REMOTE_RESTED_KEY, String(remoteRestedAt)); } catch { /* held in memory for this session */ } }
+}
+
+/** → evalRemoteLock's answer. A finished or unreadable record is DROPPED here, so it can
+ *  never be judged again against a clock that has since moved. */
+async function remoteLockNow() {
+  const rec = await loadRemoteLock();
+  if (!rec) return evalRemoteLock(null);
+  const e = evalRemoteLock(rec, Date.now());
+  if (e.phase === 'off') {
+    await setRemoteLock(null);
+    remoteWantEnded('lock', 'ended'); // its time ran out: the phone that set it reads "ended", not "done"
+  }
+  return e;
+}
+
+/** What the lock screen says under its title: a countdown, or — for a lock with no end —
+ *  who opens it. One place, because the screen is painted from two (show + tick). */
+function paintLockedTexts(e) {
+  const forever = !!(e && e.remote && e.forever);
+  $('locked-sub').textContent = forever ? 'הטאבלט נח עכשיו.' : 'הטאבלט נח עכשיו. נחזור עוד:';
+  $('locked-countdown').textContent = forever ? 'עד שההורים יפתחו 🔑'
+    : (e && e.remote ? clockText(e.msLeft) : lockCountdownLabel(e ? e.msLeft : 0));
+}
+
 /** Read the device-local timer state + settings and let the pure helper decide. */
 async function evalActiveLock() {
   const pid = activeProfileId;
+  // v1.2.0 — the REMOTE lock is the device's: asked first, and it holds with no child chosen.
+  const rl = await remoteLockNow();
+  if (rl.phase === 'locked') {
+    return { phase: 'locked', msLeft: rl.msLeft, pid, durationMin: 0, remote: true, forever: rl.forever };
+  }
   if (!pid) return { phase: 'off', msLeft: 0, pid: null };
   const { afterMin, durationMin } = await schedLockSettings(pid);
-  const armedAt = Number(await prefGet(lockArmedKey(pid))) || 0;
+  // v1.2.0 review — a countdown armed BEFORE the tablet last rested under a parent's lock
+  // is not armed any more: the rest was the break (armedAfterRest; stamped by setRemoteLock)
+  const armedAt = armedAfterRest(await prefGet(lockArmedKey(pid)), await loadRemoteRested(), Date.now());
   const lockedUntil = Number(await prefGet(lockUntilKey(pid))) || 0;
   return { ...evalScheduledLock({ armedAt, lockedUntil, afterMin, durationMin }), pid, durationMin };
 }
@@ -282,11 +394,19 @@ async function enterScheduledLock(pid, durationMin) {
  * junk reads as OFF (the boolSetting rule).
  */
 async function breakContainment(pid = activeProfileId) {
-  if (!pid) return lockScreenContainment({});
+  // v1.2.0 — a REMOTE lock can ask for the whole tablet by itself (`tablet`), on top of the
+  // profile's own setting; and it can hold the screen with NO child chosen (the picker).
+  // There the kiosk was armed at boot from the last active profile (the v1.0.25 rule), so
+  // that profile's settings are the ones that answer — the askExit fallback. Without it a
+  // lock ending on the picker would unpin a kiosk session.
+  let remoteTablet = false;
+  try { const rl = await remoteLockNow(); remoteTablet = rl.phase === 'locked' && rl.tablet === true; } catch { remoteTablet = false; }
+  if (!pid) { try { pid = await prefGet('activeProfile'); } catch { pid = null; } }
+  if (!pid) return lockScreenContainment({ lockTablet: remoteTablet });
   try {
     const s = await getSettings(pid, ['exitLock', 'lockTablet'], false);
-    return lockScreenContainment({ kiosk: s.exitLock === true, lockTablet: s.lockTablet === true });
-  } catch { return lockScreenContainment({}); }
+    return lockScreenContainment({ kiosk: s.exitLock === true, lockTablet: s.lockTablet === true || remoteTablet });
+  } catch { return lockScreenContainment({ lockTablet: remoteTablet }); }
 }
 
 // v1.0.55: does the BREAK hold the OS pin right now? Runtime ownership, deliberately NOT
@@ -299,9 +419,13 @@ let breakPinHeld = false;
 
 /** Clear the lock AND the armed stamp — the next video re-arms a fresh cycle. */
 async function clearScheduledLock(pid = activeProfileId) {
-  if (!pid) return;
-  await prefRemove(lockUntilKey(pid)).catch(() => {});
-  await prefRemove(lockArmedKey(pid)).catch(() => {});
+  // v1.2.0 — the stamps are per profile, the PIN RELEASE below is not: a remote lock can
+  // hold (and pin) the screen with no child chosen, and returning early here left the
+  // tablet pinned after that lock ended on the picker.
+  if (pid) {
+    await prefRemove(lockUntilKey(pid)).catch(() => {});
+    await prefRemove(lockArmedKey(pid)).catch(() => {});
+  }
   // v1.0.55: release the pin THE BREAK HOLDS (breakPinHeld — ownership, see above), and
   // ONLY when the kiosk is off: pure lockScreenContainment.unpinOnClear is the kiosk veto
   // (v1.0.36 — a kiosk session stays pinned; its release points are the code-gated exits).
@@ -329,9 +453,12 @@ async function tickScheduledLock() {
     const e = await evalActiveLock();
     if (e.phase === 'due') { await enterScheduledLock(e.pid, e.durationMin); return; }
     if (e.phase === 'locked') {
-      if (e.msLeft <= 0) { await clearScheduledLock(e.pid); if (nav.isActive('locked')) leaveLockedScreen(); return; }
+      // v1.2.0 — `!e.remote`: a remote lock "until released" reports msLeft 0 for its whole
+      // life, and a timed one is dropped by remoteLockNow itself — this rule is the
+      // scheduled break's alone, and applying it to a remote lock would open it at once.
+      if (!e.remote && e.msLeft <= 0) { await clearScheduledLock(e.pid); if (nav.isActive('locked')) leaveLockedScreen(); return; }
       if (nav.isActive('locked')) {
-        $('locked-countdown').textContent = lockCountdownLabel(e.msLeft);
+        paintLockedTexts(e);
         // v1.0.55: RE-APPLY containment on every tick while the break screen is up —
         // re-pin after the hold-back+recents unpin gesture (which never backgrounds the
         // app, so no resume event fires), and refresh the exit door after a settings
@@ -374,6 +501,11 @@ async function showLockedScreen() {
   // very screen where they set the timer would be absurd. The next tick (or their return to
   // the gallery) shows it once they leave. The lock is stamped either way, so no time is lost.
   if (nav.isActive('parent') || nav.isActive('pin') || nav.isActive('connect') || nav.isActive('tour')) return;
+  // v1.2.0 review — …AND OUT OF FULLSCREEN. A lock from a parent's phone lands in the
+  // middle of a video far more often than the profile's own break does, and the video is
+  // fullscreen: a surface the WebView puts over the whole app and an orientation the app
+  // forces sideways (v1.0.54). Neither ends by itself when the view under it is replaced.
+  exitAnyFullscreen();
   // v1.0.77 — a break ends the floating mini-player too: a video floating over the lock
   // screen would defeat the break entirely (and sit above it at z-index 60).
   teardownMini();
@@ -383,7 +515,7 @@ async function showLockedScreen() {
   // parent-screen guard for the same reason it is: a parent mid-configuration is not a break.
   await disarmBackgroundPlayback().catch(() => {});
   pauseCurrent();
-  $('locked-countdown').textContent = lockCountdownLabel(e.msLeft);
+  paintLockedTexts(e);
   // Containment BEFORE the reveal (review finding): the exit door's `hidden` class is
   // sticky DOM state from the PREVIOUS break, so painting first showed a stale — possibly
   // free — door for the duration of the settings read. Still AFTER the guards above,
@@ -429,6 +561,16 @@ function leaveLockedScreen() {
     renderFolderView().catch(() => {});
     return;
   }
+  // v1.2.0 review — …and under a WEBSITES lock it is the websites screen: the gallery is
+  // the videos, exactly what that lock keeps the child out of. A lock on ONE site reopens
+  // the site (the activateProfile rule — landing on the list would let the child simply
+  // not tap it). The break's end used to be a way out of both.
+  if (containState.active && (containState.mode === 'sites' || containState.mode === 'site')) {
+    nav.reset('sites');
+    renderSitesView();
+    if (containState.mode === 'site') openLockedSite(containState.siteUrl).catch(() => {});
+    return;
+  }
   nav.reset('gallery');
 }
 
@@ -437,9 +579,22 @@ function leaveLockedScreen() {
  * the code landed the child on the gallery until the next 5s tick — a small escape hatch
  * that could be spammed. Cancel now lands back on the lock screen, like the exit door. */
 async function onLockedParentTap() {
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     title: 'קוד הורים לפתיחת הנעילה',
-    onSuccess: async () => { await clearScheduledLock(); leaveLockedScreen(); }
+    // v1.2.0 — the remote lock goes FIRST: clearScheduledLock decides whether the pin may
+    // be released, and it must not find a remote "whole tablet" lock still standing.
+    onSuccess: async () => {
+      // a remote lock opened HERE is reported as exactly that. Only one that is ON: the
+      // same door opens the profile's own break, which no phone asked for — and a lock a
+      // parent set for LATER ("ten more minutes, then we rest") is not on this screen. It
+      // used to be cancelled silently by whoever opened the break in front of it (review
+      // finding); the parent screen's "release everything" is the door for that one.
+      const hadRemote = remoteLockStarted(await loadRemoteLock(), Date.now());
+      if (hadRemote) { await setRemoteLock(null); remoteWantEnded('lock', 'released'); }
+      await clearScheduledLock();
+      leaveLockedScreen();
+      remoteStatusChanged();
+    }
   });
 }
 
@@ -451,7 +606,7 @@ async function onLockedParentTap() {
  * cancelling lands back where the tap came from (home / the lock screen).
  */
 async function pinGatedExit() {
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     title: 'קוד הורים ליציאה מהאפליקציה',
     onSuccess: async () => {
       const { unlockTask } = await import('./platform.js');
@@ -483,6 +638,7 @@ function startLockTicker() {
   lockTicker = setInterval(() => {
     tickScheduledLock().catch(() => {});
     tickContainment().catch(() => {}); // v1.0.56 — expire + re-assert the pin
+    remoteTick().catch(() => {}); // v1.2.0 — the "N more minutes" chip + a landing still owed
   }, 5000);
 }
 
@@ -501,6 +657,7 @@ const containFolderKey = (pid) => 'contain:' + pid + ':folder';
 const containUntilKey = (pid) => 'contain:' + pid + ':until';
 const containSiteKey = (pid) => 'contain:' + pid + ':site';   // v1.0.67: the locked site's url
 const containGrainKey = (pid) => 'contain:' + pid + ':sitegrain'; // v1.0.76: 'host' | 'prefix'
+const containRemoteKey = (pid) => 'contain:' + pid + ':remote';  // v1.2.0: '1' while the lock in force was set from a phone
 const CONTAIN_LAST_MIN = 'contain:lastMin'; // feature 5: the remembered default
 
 // Runtime OWNERSHIP of the OS pin, the breakPinHeld pattern (v1.0.55): the release must
@@ -522,9 +679,15 @@ async function readContainment(pid = activeProfileId) {
   } catch { return evalContainment({}); }
 }
 
-async function clearContainment(pid = activeProfileId) {
+async function clearContainment(pid = activeProfileId, ending = 'released') {
   if (!pid) return;
-  for (const k of [containModeKey(pid), containFolderKey(pid), containSiteKey(pid), containGrainKey(pid), containUntilKey(pid)]) {
+  // v1.2.0 — was the lock in force a PHONE's? Read before its stamps go; once they are
+  // gone the phone is told HOW it ended (remotelogic.WANT_ENDINGS). `ending` is null when
+  // the phone itself is the one releasing it — its new request is the answer.
+  let byPhone = false;
+  try { byPhone = !!(await prefGet(containRemoteKey(pid))); } catch { byPhone = false; }
+  for (const k of [containModeKey(pid), containFolderKey(pid), containSiteKey(pid), containGrainKey(pid),
+    containUntilKey(pid), containRemoteKey(pid)]) {
     await prefRemove(k).catch(() => {});
   }
   // Release ONLY the pin this lock took, and NEVER under the kiosk (the v1.0.36 rule:
@@ -539,6 +702,7 @@ async function clearContainment(pid = activeProfileId) {
   containPinHeld = false;
   containState = { active: false, mode: null, folderId: null, siteUrl: null, siteGrain: null, msLeft: 0 };
   refreshPipState().catch(() => {}); // v1.0.76: a released lock may re-allow PiP
+  if (byPhone && ending) remoteWantEnded('contain', ending);
 }
 
 /**
@@ -551,7 +715,7 @@ async function clearContainment(pid = activeProfileId) {
 async function applyContainment() {
   const pid = activeProfileId;
   const c = await readContainment(pid);
-  if (c.expired) { await clearContainment(pid); await refreshContainUi(); return; }
+  if (c.expired) { await clearContainment(pid, 'ended'); await refreshContainUi(); return; }
   containState = c;
   await refreshContainUi();
   if (!c.active) return;
@@ -654,7 +818,7 @@ function engageLock(scope) {
 async function onLockTap(scope) {
   if (!activeProfileId) return;
   if (containState.active) {
-    startPin((await hasPin()) ? 'verify' : 'setup', {
+    startPin(await pinGateMode(), {
       title: 'קוד הורים',
       onSuccess: async () => {
         // LEAVE THE CODE SCREEN first (startPin's default onSuccess navigates by itself, so a
@@ -688,7 +852,7 @@ async function onLockTap(scope) {
   const t = computeLockTarget(scope);
   if (!t) return;
   if (t.error) { toast('אי אפשר לנעול על הדף הזה'); return; }
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     title: titles[mode],
     onSuccess: () => { engageLock(scope); }
   });
@@ -756,6 +920,11 @@ async function commitLockSetup() {
   if (!ctx || !activeProfileId) return;
   const minutes = normalizeLockMinutes($('ls-min').value, ctx.minutes);
   const pid = activeProfileId;
+  // v1.2.0 — a lock set from a phone is being REPLACED here, behind the parent code: from
+  // now on it is this parent's lock, and the phone that set the old one is told
+  let wasPhones = false;
+  try { wasPhones = !!(await prefGet(containRemoteKey(pid))); } catch { wasPhones = false; }
+  if (wasPhones) { await prefRemove(containRemoteKey(pid)).catch(() => {}); remoteWantEnded('contain', 'changed'); }
   await prefSet(containModeKey(pid), ctx.mode);
   if (ctx.mode === 'folder') await prefSet(containFolderKey(pid), ctx.folderId);
   if (ctx.mode === 'site') {
@@ -788,7 +957,7 @@ async function tickContainment() {
     if (!pid) return;
     const c = await readContainment(pid);
     if (c.expired) {
-      await clearContainment(pid);
+      await clearContainment(pid, 'ended');
       await refreshContainUi();
       toast('הנעילה הסתיימה 🔓');
       renderHome();
@@ -1014,7 +1183,7 @@ async function onProfileChip() {
   // Still fails CLOSED: a throw leaves the child where they are (v1.0.25 rule — the
   // pre-v1.0.28 unlocked branch called backToProfiles() directly, which was the escape
   // the per-profile lock had to close; now there is no unlocked branch at all).
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     title: 'קוד הורים להחלפת פרופיל',
     onSuccess: backToProfiles
   });
@@ -1550,7 +1719,7 @@ async function maybePromptUpdate(r) {
   }
   // v1.0.7 (user request): installing requires the parent PIN — a child tapping
   // "עדכון עכשיו" can't launch the installer alone.
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     title: 'קוד הורים לעדכון הגירסה',
     onSuccess: async () => {
       if (!nav.back()) nav.reset(activeProfileId ? 'gallery' : 'profiles');
@@ -1802,7 +1971,11 @@ function registerViews() {
       goGallery();
       return true;
     },
-    onLeave: () => closePreview() // never leave a player running behind another screen
+    // v1.2.0 — the remote tab holds a live view of the family (and makes every tablet
+    // publish its status) ONLY while it is on screen: coming back from a sub-screen shows
+    // it again, and leaving by ANY door lets go.
+    onEnter: () => syncRemotePanel(),
+    onLeave: () => { closePreview(); syncRemotePanel(); } // never leave a player running behind another screen
   });
   loading.registerLoadingView();
   // v1.0.31: the scheduled-lock screen swallows hardware-back — a child must not escape it.
@@ -2488,7 +2661,7 @@ async function onSiteLockTap() {
   // onDone reads it — it would reopen the site on success too. onDone(false) = the parent
   // backed out of the code, and only then is the child put back where they were browsing.
   if (wasLocked) {
-    startPin((await hasPin()) ? 'verify' : 'setup', {
+    startPin(await pinGateMode(), {
       title: 'קוד הורים',
       onSuccess: async () => {
         if (nav.isActive('pin')) nav.back();
@@ -2524,7 +2697,7 @@ async function onSiteLockTap() {
     if (hereUrl) await openLockedSiteOrPlain(hereUrl);
     return;
   }
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     title: 'קוד הורים לנעילה על האתר',
     onSuccess: async () => {
       if (nav.isActive('pin')) nav.back();
@@ -2571,7 +2744,7 @@ async function onSiteAddRequest(url) {
     await alertKid({ emoji: '🚫', title: 'כתובת לא נתמכת', text: 'האפליקציה תומכת רק בכתובות https.' });
     return;
   }
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     replace: true, title: 'קוד הורים כדי לאשר את הדף',
     onSuccess: () => { askSiteRuleGrain(url, cands).catch(() => {}); }
   });
@@ -3747,6 +3920,10 @@ function countdownThen(item, ms) {
   let left = Math.max(1, Math.ceil(ms / 1000));
   $('autoplay-count').textContent = String(left);
   autoplayTimer = setInterval(() => {
+    // v1.2.0 — a parent's card is up (a message, a recording, the siren): the count WAITS,
+    // as the video under a card does. It used to run on, and the next video opened and
+    // PLAYED under the card — under the siren, at full volume (review finding).
+    if (remoteHolds.size) return;
     left -= 1;
     if (left > 0) { $('autoplay-count').textContent = String(left); return; }
     cancelAutoplay();
@@ -4451,8 +4628,9 @@ function attachPlayer(item, startAt) {
     startAt,
     // v1.0.74 — the lock screen and the car follow the REAL state, not just the last button
     // pressed on the notification
-    onPlayState: (playing) => { republishBackgroundState(playing).catch(() => {}); refreshPipState().catch(() => {}); },
+    onPlayState: (playing) => { republishBackgroundState(playing).catch(() => {}); refreshPipState().catch(() => {}); remoteStatusChanged(); if (playing) remoteVideoStarted(); },
     onExit: (reason) => {
+      remoteVideoEnded(); // v1.2.0 — FIRST: what is over is not waiting under a parent's card any more
       // v1.0.77 — a floating mini video that ends/errs just closes; the autoplay chain and
       // its countdown belong to the full watch screen only.
       if (miniActive) { finishMini(reason); return; }
@@ -4581,7 +4759,7 @@ async function onDeleteWatch() {
   if (!item || !item.key) return;
   // Capture the item BEFORE navigating: entering the pin view tears the player
   // down (watch onLeave) and clears currentWatch.
-  startPin((await hasPin()) ? 'verify' : 'setup', {
+  startPin(await pinGateMode(), {
     replace: true,
     title: 'קוד הורים למחיקת הסרטון',
     onSuccess: () => { confirmDeleteWatch(item); }
@@ -4655,7 +4833,7 @@ function handleShareInteractive(c) {
   if (nav.isActive('pin') || isModalOpen()) return Promise.resolve(isSource ? null : 'pending');
   return new Promise((resolve) => {
     (async () => {
-      startPin((await hasPin()) ? 'verify' : 'setup', {
+      startPin(await pinGateMode(), {
         replace: nav.isActive('watch'), // never leave a torn-down player behind
         title: isPl ? 'קוד הורים להוספת רשימת ההשמעה'
           : c.kind === 'channel' ? 'קוד הורים להוספת הערוץ' : 'קוד הורים להוספת הסרטון',
@@ -4694,7 +4872,7 @@ function handleShareInteractive(c) {
 
 /* ---------------- PIN ---------------- */
 async function openParentGate() {
-  startPin((await hasPin()) ? 'verify' : 'setup');
+  startPin(await pinGateMode());
 }
 function updateDots() {
   const dots = $('pin-dots').children;
@@ -4821,6 +4999,18 @@ async function onPinForgot() {
   await refreshPinRecovery();
   await refreshRecoveryBanner();
 }
+/**
+ * v1.2.0 — the settings store could not be read (or written) under the pad: NOTHING was
+ * decided. pin.js rejects in that case instead of answering "no code" / "wrong code", and
+ * the pad says so and takes the digits back — a full buffer accepts no further key, so
+ * without this it would sit there with four filled dots and no answer.
+ */
+function pinStoreFailed(msg) {
+  pinBuffer = '';
+  if (pinMode === 'setup') { pinFirst = ''; pinStep = 1; $('pin-title').textContent = 'בחרו קוד הורים חדש'; }
+  $('pin-msg').textContent = msg;
+  updateDots();
+}
 async function onPinComplete() {
   if (pinMode === 'setup') {
     if (pinStep === 1) {
@@ -4829,7 +5019,10 @@ async function onPinComplete() {
       updateDots();
       return;
     }
-    if (pinBuffer === pinFirst) { await setPin(pinBuffer); consumePinDone(true); pinOnSuccess(); }
+    if (pinBuffer === pinFirst) {
+      try { await setPin(pinBuffer); } catch { pinStoreFailed('לא הצלחנו לשמור את הקוד — נסו שוב'); return; }
+      consumePinDone(true); pinOnSuccess();
+    }
     else {
       $('pin-msg').textContent = 'הקודים לא תואמים, נסו שוב';
       pinBuffer = ''; pinFirst = ''; pinStep = 1;
@@ -4837,7 +5030,9 @@ async function onPinComplete() {
       updateDots();
     }
   } else {
-    if (await verifyPin(pinBuffer)) { consumePinDone(true); pinOnSuccess(); }
+    let ok = false;
+    try { ok = await verifyPin(pinBuffer); } catch { pinStoreFailed('לא הצלחנו לבדוק את הקוד — נסו שוב'); return; }
+    if (ok) { consumePinDone(true); pinOnSuccess(); }
     else { $('pin-msg').textContent = 'קוד שגוי'; pinBuffer = ''; updateDots(); }
   }
 }
@@ -4927,6 +5122,7 @@ function setParentTab(name) {
     $('tab-' + t).classList.toggle('active', t === name);
     $('panel-' + t).classList.toggle('hidden', t !== name);
   }
+  syncRemotePanel(); // v1.2.0 — the remote tab watches the family only while it is the open tab
 }
 
 /**
@@ -5286,6 +5482,11 @@ async function refreshDriveStatus() {
 const PULL_THROTTLE_MS = 60 * 1000;
 let pullInFlight = null;
 let lastPullAt = 0;
+// v1.2.0 — did the last pull READ the family's backup (an empty one included)? "Nothing
+// changed" and "could not reach Drive" are both `false` from the function below, and the
+// remote-control switch must tell them apart: it may mint a family key only over a backup
+// it actually read (remotelogic.enablePlan).
+let lastPullOk = false;
 
 async function maybePullDrive({ force = false } = {}) {
   const meta = await db.getMeta('drive');
@@ -5298,8 +5499,10 @@ async function maybePullDrive({ force = false } = {}) {
       const { pullDrive } = await import('./drive.js');
       const r = await pullDrive(activeProfileId);
       lastPullAt = Date.now();
+      lastPullOk = !!(r && r.ok);
       return !!(r && r.ok) && db.dataVersion() !== before;
     } catch {
+      lastPullOk = false;
       return false;
     } finally {
       pullInFlight = null;
@@ -8985,6 +9188,10 @@ function armBootPlayNudge(key) {
       try {
         if (!nav.isActive('watch') || !currentWatch || currentWatch.key !== key) return;
         if (isModalOpen() || nav.isActive('pin')) return;
+        // v1.2.0 — a parent's card holds the video (a message, a recording, the siren at
+        // full volume): a kick now would play it UNDER the card. Whether it carries on is
+        // the card's release to decide (overlayResume), not this chain's.
+        if (remoteHolds.size) return;
         const st = playbackState();
         const act = bootPlayNudge({
           mounted: !!st,
@@ -9041,6 +9248,11 @@ async function activateProfile(id) {
   // now (it overrides the gallery), and keep the ticker running for this session.
   startLockTicker();
   await tickScheduledLock();
+  // v1.2.0 review — is the lock screen UP now (a break, or a lock from a parent's phone,
+  // that was on across this restart or profile switch)? Then the landings below are not
+  // made — leaveLockedScreen makes them when the lock ends — and the lock is put back on
+  // top of the gallery reset. See the end of the landing.
+  const resting = nav.isActive('locked');
   // v1.0.34: the idle screen-off timer runs for the whole session; a profile switch is
   // itself user input, so the fresh child never inherits the previous child's idle time.
   idleLastInputAt = Date.now();
@@ -9064,7 +9276,7 @@ async function activateProfile(id) {
   // AWAIT the home render first — `folders` is what openFolder reads the title and the
   // picture from, and navigating before it exists landed the child in a folder with a
   // BLANK header (measured in the browser).
-  if (containLanding) {
+  if (containLanding && !resting) {
     await renderHome().catch(() => {});
     await openFolder(containLanding).catch(() => {});
   }
@@ -9073,11 +9285,17 @@ async function activateProfile(id) {
   // A 'site' lock REOPENS the site (the user's decision 2026-08-31) — landing on the list
   // would let them simply not tap it and sit outside the lock; openLockedSite releases the
   // lock by itself if the parent has since deleted the site.
-  if (containState.active && (containState.mode === 'sites' || containState.mode === 'site')) {
+  if (!resting && containState.active && (containState.mode === 'sites' || containState.mode === 'site')) {
     nav.reset('sites');
     renderSitesView();
     if (containState.mode === 'site') await openLockedSite(containState.siteUrl).catch(() => {});
   }
+  // v1.2.0 review — …AND THE LOCK GOES BACK ON TOP. `nav.reset('gallery')` above is not
+  // optional (the gallery's onEnter is what starts the entry refresh), and it has just
+  // replaced the lock screen the tick at the top had shown. The 5s ticker put it back —
+  // up to five seconds later: five seconds of videos in the middle of a break, on every
+  // restart, which is the first thing a locked child tries.
+  await tickScheduledLock();
 
   // v1.0.7: shares queued before a profile was active drain AFTER the gallery is up —
   // their interactive PIN flow must not fight the activation navigation.
@@ -10085,12 +10303,1205 @@ function wire() {
       ok: 'איפוס', cancel: 'ביטול', danger: true
     });
     if (!yes) return;
-    await clearPin();
+    // (pin.js rejects when the settings could not be read — nothing was cleared, and it is said)
+    try { await clearPin(); } catch { toast('האיפוס נכשל — נסו שוב', 'err'); return; }
     goGallery();
   });
 }
 
 /* ---------------- Init ---------------- */
+/* ---------------- Remote control (v1.2.0) ----------------
+ * A parent's phone steers THIS device (docs/REMOTE_CONTROL.md). The protocol, the crypto,
+ * the replay rules and the engine live in remote*.js / rtdb.js; this section is the only
+ * place that knows what a command DOES here — and it does every one of them through the
+ * functions the child's own taps already use (openWatch, leaveWatch, goGallery,
+ * activateProfile, the break screen, the containment lock), so no command can reach a
+ * state a finger could not.
+ *
+ * THREE RULES THE WHOLE SECTION KEEPS:
+ *  - EVERYTHING IS OVERT. Nothing here captures anything — no camera, no microphone, no
+ *    location: they are not commands at all (remotelogic.COMMANDS says why) — and what a
+ *    command puts on this screen (a message, "find the tablet", a countdown) is put there
+ *    in the open, where whoever holds the tablet sees it.
+ *  - A LOCK SET FROM AFAR OPENS WITH THE PARENT CODE HERE. The remote lock rides the
+ *    break screen (פתיחה להורים), the containment lock its own padlock, and the device
+ *    levers (volume ceiling, dimming) are released from the parent screen —
+ *    remoteLocalRelease. A phone that is lost, flat or offline can never strand a tablet.
+ *  - A WANT IS APPLIED ONCE, THEN THIS DEVICE OWNS IT. Everything below writes the
+ *    tablet's OWN record (Preferences, its local clock); nothing remote "holds" a state,
+ *    so losing the network changes nothing about what is already on.
+ */
+
+// Screens a PARENT is holding — the code screen and everything behind it, and the
+// first-run screens only an adult walks through. Nothing may navigate or start a video
+// under their hands (remotelogic.commandGate).
+const REMOTE_PARENT_VIEWS = ['parent', 'pin', 'locksetup', 'pick', 'folderpick', 'connect', 'tour', 'whatsnew', 'create-profile'];
+const REMOTE_VOLPOLICY_KEY = 'remote:volpolicy'; // { max, lockKeys } — the DEVICE's, not a profile's
+const REMOTE_DIM_KEY = 'remote:dim';             // 1..100; absent = follow the system
+const REMOTE_RING_KEY = 'remote:ring';           // { back } — the level a siren still owes; absent = none sounding
+const REMOTE_DEVSTAT_TTL_MS = 4000;              // one bridge read serves this many status passes
+// "Leave the app" answers first and leaves after: the acknowledgement has to reach the
+// parent's phone, and a process that is gone cannot send it.
+const REMOTE_EXIT_DELAY_MS = 900;
+const REMOTE_GOODBYE_MAX_MS = 1500;
+const REMOTE_PROFILE_SETTLE_MS = 7000;
+
+let remoteDimPct = 0;          // the dimming this device holds now (0 = none)
+let remoteDevStat = null;      // cached platform.deviceStatus()
+let remoteDevStatAt = 0;
+let remoteRingTimer = null;
+let remoteRingRestore = null;  // the volume to put back after "find the tablet"; null = not ringing
+let remoteRingSeq = 0;         // bumped by every ring: a stop that waited on the bridge knows a new ring began
+let remoteSiteBack = null;     // { url, view, pid } — the website a card had to close, to reopen when the last card is gone
+let remoteHeldKey = null;      // the video a card (message / siren) paused, to carry on when the card is gone
+const remoteHolds = new Set(); // which cards hold it right now: 'msg' | 'ring' | 'media'
+let remoteMediaCard = null;    // the recorded message on screen now: { info, auto, phase, el, url, gone }
+let remoteMediaSeq = 0;        // bumped by every `media` command: an older recording never comes up over a newer one
+let remoteMediaPick = null;    // (the parent's side) the answer owed to the picker a parent is in
+let remoteLockEdge = null;     // one-shot timer for the exact moment a counted lock starts
+let remoteLandOwed = false;    // a folder lock was set under a dialog / a parent's hands: land the child when it clears
+let remotePanelRefresh = null; // set by the parent tab (ui/remotepanel.js) while it is mounted
+let remotePanel = null;        // { show, hide, refresh } — mounted once at boot
+
+const remoteSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Wait for `p`, but not longer than `ms` — and never throw. */
+async function settleWithin(p, ms) {
+  try { await Promise.race([Promise.resolve(p).catch(() => {}), remoteSleep(ms)]); } catch { /* total */ }
+}
+
+async function readRemotePref(key) {
+  try { const raw = await prefGet(key); return raw ? JSON.parse(raw) : null; } catch { return null; }
+}
+async function writeRemotePref(key, value) {
+  try {
+    if (value === null || value === undefined) await prefRemove(key);
+    else await prefSet(key, JSON.stringify(value));
+  } catch { /* the device still holds the state for this session */ }
+}
+
+/** The same test tileEl draws a wrapped gift by — a command must agree with the grid. */
+const remoteIsGift = (key) => { const g = giftStates.get(key); return !!(g && g.giftRank && !g.unwrappedAt); };
+
+function exitAnyFullscreen() {
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (!fsEl) return;
+  try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch { /* not fullscreen after all */ }
+}
+
+/** A parent just acted on this tablet from afar: somebody IS there, so the "עדיין
+ *  צופים?" clock starts over instead of parking the video they asked for. */
+function remoteCountsAsInput() {
+  idleLastInputAt = Date.now();
+  idleParkedAt = 0;
+  if (idlePromptAt) hideIdlePrompt();
+}
+
+/** What commandGate needs to know about the screen, read at the moment of asking. */
+async function remoteGateState() {
+  const cur = nav.current();
+  const view = cur ? cur.name : '';
+  let locked = view === 'locked';
+  if (!locked) { try { locked = (await evalActiveLock()).phase === 'locked'; } catch { locked = false; } }
+  return {
+    parentScreen: REMOTE_PARENT_VIEWS.includes(view),
+    // …and the siren's card: nothing starts a video, or changes the screen under it, while
+    // the volume is held at full — it ends by itself within a minute. (A MESSAGE is not
+    // "busy": it waits for a child who may not be there, and must not lock the phone out.)
+    busy: view === 'loading' || isModalOpen() || remoteHolds.has('ring'),
+    locked,
+    hasProfile: !!activeProfileId
+  };
+}
+
+/* ---- momentary commands ---- */
+
+/**
+ * The engine's `runCommand` hook → { ok, code }. Freshness, replay, dedup and the sender's
+ * key were all judged before this runs (remote.js); what is decided HERE is only whether
+ * the thing can be done on the screen this tablet is showing right now.
+ */
+async function runRemoteCommand(cmd) {
+  const type = cmd && cmd.t;
+  const x = cmd && cmd.x && typeof cmd.x === 'object' ? cmd.x : {};
+  const refuse = commandGate(type, await remoteGateState());
+  if (refuse) return { ok: false, code: refuse };
+  switch (type) {
+    case 'pause': return remoteTransport(false);
+    case 'resume': return remoteTransport(true);
+    case 'next': return remoteNext();
+    case 'stop': return remoteStop();
+    case 'home': return remoteHome();
+    case 'exit': return remoteExit();
+    case 'refresh': return remoteRefreshLibrary();
+    case 'play': return remotePlay(x.key);
+    case 'volume': return remoteVolume(x.pct);
+    case 'ring': return remoteRing(x.sec);
+    case 'say': return remoteSay(x.text, x.speak === true);
+    case 'media': return remoteMedia(x.file, x.auto === true);
+    case 'profile': return remoteSwitchProfile(x.id);
+    default: return { ok: false, code: 'unsupported' };
+  }
+}
+
+/** Pause / carry on. A parent's pause is a PERSON's pause (the v1.0.72 mark): the call
+ *  watcher and the boot nudge must not start again what a parent deliberately stopped. */
+function remoteTransport(wantPlaying) {
+  const st = playbackState();
+  if (!st || !currentWatch || !isPlayerLive()) return { ok: false, code: 'no-video' };
+  // what to do is transportPlan's decision (pure, remotelogic.js): a pause is ALWAYS
+  // marked — under a parent's card the video is silent already, and unmarked it started
+  // again the moment the card was dismissed — and a "carry on" never plays under a card
+  const plan = transportPlan({ wantPlaying, playing: !!st.playing, held: remoteHolds.size > 0 });
+  if (plan === 'pause') { markUserToggle(true); pauseCurrent(); }
+  else if (plan === 'resume') { remoteCountsAsInput(); markUserToggle(false); resumeCurrent(); }
+  else if (plan === 'resume-later') { remoteCountsAsInput(); markUserToggle(false); remoteHeldKey = currentWatch.key; }
+  return { ok: true };
+}
+
+/**
+ * "The next video" — the grid's own order under the player, gifts skipped, no wrap (the
+ * pipSkipTarget rule). Its own function on purpose: `pipSkip` answers only while the PiP
+ * setting or a media session is live, and a parent's command must not depend on either.
+ */
+async function remoteNext() {
+  if (!currentWatch || !isPlayerLive()) return { ok: false, code: 'no-video' };
+  const before = currentWatch.key;
+  remoteCountsAsInput();
+  if (miniActive) {
+    await miniSkip(1);
+    return currentWatch && currentWatch.key !== before ? { ok: true } : { ok: false, code: 'end' };
+  }
+  if (!pipTrack || pipTrack.scope !== watchCtx.scope || pipTrack.folderId !== watchCtx.folderId) await buildPipTrack();
+  // the build awaits: the child may have left the video meanwhile (the v1.0.57 rule)
+  if (!currentWatch || !nav.isActive('watch')) return { ok: false, code: 'no-video' };
+  if (!pipTrack) return { ok: false, code: 'end' };
+  const key = pipSkipTarget({ keys: pipTrack.keys, currentKey: currentWatch.key, dir: 1, isGift: remoteIsGift });
+  const item = key ? pipTrack.items.get(key) : null;
+  if (!item) return { ok: false, code: 'end' };
+  await openWatch(item);
+  return { ok: true };
+}
+
+/** "Stop, back to the folder": exactly what a video that ENDS does (leaveWatch) — the
+ *  child lands where they came from, and the watch view's own onLeave tears the player down. */
+function remoteStop() {
+  if (miniActive) { teardownMini(); return { ok: true }; }
+  if (!currentWatch || !nav.isActive('watch')) return { ok: false, code: 'no-video' };
+  leaveWatch();
+  return { ok: true };
+}
+
+/** "Home": the ONE funnel every in-app way home uses, so a folder / websites lock holds. */
+async function remoteHome() {
+  // the site viewer is a native view laid OVER the app — close it, or the home changes
+  // underneath a child who is still browsing (the showLockedScreen rule)
+  if (siteViewerOpen) { await closeSiteViewer(); siteViewerOpen = false; }
+  // a video left in fullscreen keeps its surface over the whole app, and the app sideways
+  // (the leaveWatch rule — goGallery ends the video, it does not leave fullscreen)
+  exitAnyFullscreen();
+  teardownMini(); // a floating video is not "home" (a no-op when nothing floats)
+  goGallery();
+  return { ok: true };
+}
+
+/**
+ * "Leave the app". The parent's own authority, sent from their phone — the same
+ * unpin-then-exit pair the code-gated exit runs, in the same order (Android refuses to
+ * finish a pinned task). Any lock that was on is still on when the app is opened again:
+ * the break and the containment lock are stamps on this device, not a running process.
+ */
+function remoteExit() {
+  setTimeout(() => {
+    (async () => {
+      // A siren still sounding ends HERE, level put back: nothing after exitApp() runs, and
+      // the tablet would be left at the full volume the siren forced (review finding).
+      if (remoteRingRestore !== null) await settleWithin(stopRemoteRing(), REMOTE_GOODBYE_MAX_MS);
+      await settleWithin(remoteForeground(false), REMOTE_GOODBYE_MAX_MS); // the last "went away" status
+      try { const { unlockTask } = await import('./platform.js'); await unlockTask(); } catch { /* browser preview */ }
+      exitApp();
+    })();
+  }, REMOTE_EXIT_DELAY_MS);
+  return { ok: true };
+}
+
+/**
+ * "Refresh the library": what the parent means is "what I just approved or removed on my
+ * phone should be on the tablet NOW". That is the Drive pull, so the pull is never
+ * skipped; the full sync rides along only while no video plays. CHAINED after the entry
+ * refresh in flight — the pull and the sync write the same records (the v1.0.25 rule) —
+ * and answered at once: the acknowledgement means "started", a sync can take minutes.
+ */
+function remoteRefreshLibrary() {
+  const id = activeProfileId;
+  entryRefreshInFlight = (entryRefreshInFlight || Promise.resolve()).then(async () => {
+    if (activeProfileId !== id) return;
+    if (isPlayerLive()) { await forcedBackupPull({ queued: true }); return; }
+    lastPullAt = 0; // the 60s pull throttle is for a child flipping screens, not for a parent who asked
+    await entryRefresh(id, { pull: true, forceSync: true });
+  }).catch(() => {});
+  return { ok: true };
+}
+
+/**
+ * "Play this video now". The refusals mirror the boot resume's (maybeBootResume), for the
+ * same reason — both open a video nobody on THIS screen tapped: a deleted or parked
+ * record, a gift still wrapped (the unwrapping is the child's), and anything outside the
+ * lock the tablet is held in.
+ */
+async function remotePlay(key) {
+  if (typeof key !== 'string' || !key) return { ok: false, code: 'bad' };
+  const scopes = [await currentLibScope(), db.profScope(activeProfileId)].filter(Boolean);
+  let rec = null;
+  try { rec = await db.findLiveByKey(key, scopes); } catch { rec = null; }
+  // …and only out of THIS child's library. findLiveByKey PREFERS these scopes and then
+  // falls back to any live record with the key — its library-id-drift rule, for keys that
+  // come out of this profile's own states. This key comes from OUTSIDE: between a parent
+  // picking a video and the command arriving, the tablet may have been handed to another
+  // child, whose library does not hold it. "Not in the active profile" is then the true
+  // answer; a sibling's video on this child's screen is not (review finding).
+  if (!rec || !scopes.includes(rec.scopeId)) return { ok: false, code: 'not-found' };
+  if (remoteIsGift(rec.key)) return { ok: false, code: 'gift' };
+  if (containState.active) {
+    if (containState.mode === 'sites' || containState.mode === 'site') return { ok: false, code: 'outside-lock' };
+    if (containState.mode === 'folder'
+        && !folderWithinLock(rec.homeFolderId || rec.folderId, containState.folderId, customFolderRows)) {
+      return { ok: false, code: 'outside-lock' };
+    }
+  }
+  // the reads above yield — judge the screen AGAIN before putting a video on it (the
+  // logoTarget rule: a late decision never paints over a screen that moved on)
+  const again = commandGate('play', await remoteGateState());
+  if (again) return { ok: false, code: again };
+  if (siteViewerOpen) { await closeSiteViewer(); siteViewerOpen = false; }
+  remoteCountsAsInput();
+  await openWatch(rec);
+  // No finger pressed play, so the engine's single play() can lose the same race the boot
+  // resume loses (v1.0.96) — the same bounded nudge follows it. The SECOND place this is
+  // armed, deliberately: each chain ends itself when the video on screen is not its own.
+  armBootPlayNudge(rec.key);
+  return { ok: true };
+}
+
+async function remoteVolume(pct) {
+  // a TV box behind a television: the call would "succeed" and move nothing — say so
+  if (fixedVolumeRefuses({ kind: 'level' }, await remoteDeviceFacts())) return { ok: false, code: 'native' };
+  const v = await setDeviceVolume(pct);
+  // the siren is sounding: what it puts back when it ends is the level a parent asked for
+  // NOW, not the one it found — or a level sent during a ring is silently undone by the
+  // ring. (Only then: with no ring on, a remembered level would BE a ring to the next one.)
+  if (v !== null && remoteRingRestore !== null) remoteRingRestore = v;
+  // …and on disk too, for a ring that never ends (remoteSettleRing)
+  if (remoteRingRestore !== null && remoteRingRestore >= 0) await writeRemotePref(REMOTE_RING_KEY, { back: remoteRingRestore });
+  remoteDevStatAt = 0; // the next status reads the level the device really has
+  return v === null ? { ok: false, code: 'native' } : { ok: true };
+}
+
+/**
+ * "Find the tablet": a siren at FULL volume, whatever the ceiling says — a tablet under a
+ * cushion at 20% is not found — and a card on the screen saying why. The level it had is
+ * put back when the siren ends (and the native side re-clamps by itself after two minutes,
+ * so a ring cut short by a crash cannot leave a limited tablet loud).
+ */
+async function remoteRing(sec) {
+  const ms = Math.min(60, Math.max(3, Number(sec) || 10)) * 1000;
+  remoteRingSeq += 1; // FIRST, before anything yields: a stop in flight must see this ring
+  clearTimeout(remoteRingTimer);
+  if (remoteRingRestore === null) { // once per ring: a second ring must not "remember" 100
+    const d = await deviceStatus();
+    remoteRingRestore = d && Number.isFinite(d.volume) ? d.volume : -1;
+    // ON DISK BEFORE THE LEVEL GOES UP. Only this page's timer puts the level back; an
+    // app closed, killed or crashed while the siren sounds never runs it, and a tablet
+    // with no ceiling stayed at 100 for good. The next launch reads this (remoteSettleRing).
+    if (remoteRingRestore >= 0) await writeRemotePref(REMOTE_RING_KEY, { back: remoteRingRestore });
+  }
+  // BEFORE the level goes to 100: a cartoon must not be the thing that blasts at full
+  // volume, and a siren fighting a soundtrack is harder to follow to the tablet
+  remoteHoldVideo('ring');
+  pauseRemoteMedia(); // …nor a parent's recorded message (its card stays; it plays again when the siren is over)
+  // the website goes the same way as the video, and for the same two reasons: its own
+  // sound must not be what plays at full volume, and the card — with the only "מצאנו"
+  // button there is — must be seen
+  await remoteCloseSiteForCard();
+  await setDeviceVolume(100, { force: true });
+  exitAnyFullscreen();
+  showRemoteOverlay('rc-ring');
+  playRing(ms);
+  remoteRingTimer = setTimeout(() => { stopRemoteRing().catch(() => {}); }, ms);
+  return { ok: true };
+}
+
+async function stopRemoteRing() {
+  const seq = remoteRingSeq;
+  clearTimeout(remoteRingTimer);
+  remoteRingTimer = null;
+  stopRing();
+  hideRemoteOverlay('rc-ring');
+  const back = remoteRingRestore;
+  if (back !== null && back >= 0) await setDeviceVolume(back); // NOT forced: the ceiling applies again
+  // A NEW ring began while the level was being put back: the card, the hold and the level
+  // to restore are ITS now. This used to forget the level before the bridge answered — the
+  // new ring then read "100" off the device as the level to put back, and left a limited
+  // tablet at full volume (review finding).
+  if (seq !== remoteRingSeq) return;
+  remoteRingRestore = null;
+  // the level is back: nothing is owed to the next launch. NOT awaited — a ring that begins
+  // during an await here would have its hold released by the lines below.
+  writeRemotePref(REMOTE_RING_KEY, null);
+  remoteReleaseVideo('ring'); // AFTER the level is back: the video must not resume at 100
+  remoteDevStatAt = 0;
+  remoteStatusChanged();
+}
+
+/**
+ * A siren that never put the level back — the app was closed or killed while it sounded —
+ * is settled by the NEXT LAUNCH: the level is put back only while the stream is still
+ * louder than it was before the ring (pure remotelogic.ringLeftover — never upward, never
+ * on a level somebody has since turned down). The record is removed either way: it is
+ * owed once.
+ */
+async function remoteSettleRing() {
+  const rec = await readRemotePref(REMOTE_RING_KEY);
+  if (!rec) return;
+  const d = await deviceStatus();
+  if (remoteRingRestore !== null) return; // a siren began meanwhile: the record is ITS now
+  await writeRemotePref(REMOTE_RING_KEY, null);
+  const back = ringLeftover(rec, d ? d.volume : null);
+  if (back !== null) await setDeviceVolume(back); // NOT forced: the ceiling applies
+  remoteDevStatAt = 0;
+}
+
+/**
+ * A card from the parent (a message, the siren) covers the screen, and the video under it
+ * WAITS. One hold shared by both cards, because they can overlap: a message read while
+ * the siren still sounds must not start the video under the siren. The pause is the
+ * APP's, never marked as a person's — and whether the video carries on afterwards is
+ * `overlayResume`'s decision (pure, remotelogic.js), not this function's.
+ */
+function remoteHoldVideo(why) {
+  const st = playbackState();
+  // EVERY card asks, not only the first (pure cardHoldPlan): a video that had started
+  // again under a card already up — a parent's "play", a headset key — was left playing
+  // when the siren came, and the siren's full volume played IT (review finding)
+  const plan = cardHoldPlan({
+    playingKey: st && st.playing && currentWatch && isPlayerLive() ? currentWatch.key : null,
+    heldKey: remoteHeldKey,
+    cardsUp: remoteHolds.size
+  });
+  remoteHeldKey = plan.heldKey;
+  if (plan.pause) pauseCurrent();
+  remoteHolds.add(why);
+}
+
+/**
+ * The video in the player has just STARTED — both engines report it here, whatever
+ * started it. ONE SOUND: a recorded message under way stops for it. And ⚠️ UNDER THE
+ * SIREN NOTHING PLAYS: the level is at 100 for the siren alone, so the video waits again
+ * and carries on when the siren is over, like the one that was playing when it began.
+ * This is the BACKSTOP behind every door that can start a video with no card in the way
+ * (a headset key, the notification's ▶, a play nudge, the countdown): the known doors are
+ * shut where they are, and this is what holds for the one nobody thought of.
+ */
+function remoteVideoStarted() {
+  pauseRemoteMedia();
+  if (!remoteHolds.has('ring') || !currentWatch || !isPlayerLive()) return;
+  remoteHeldKey = currentWatch.key;
+  pauseCurrent();
+}
+
+/**
+ * The video in the player is OVER — it ended, or it failed; both engines report it here.
+ * It is not waiting under a card any more: the count to the next video waits for a card
+ * (countdownThen), so a card can now leave while the finished player is still the current
+ * one — and its leaving pressed play on a player that was over (found in the browser).
+ * What follows an ending is the count, or the way back to the folder — never "carry on".
+ */
+function remoteVideoEnded() { remoteHeldKey = null; }
+
+/** The card is gone. Only the LAST one leaving lets the video carry on. */
+function remoteReleaseVideo(why) {
+  if (!remoteHolds.delete(why) || remoteHolds.size) return;
+  remoteSiteReturn().catch(() => {}); // the website the card closed (it yields: the video is decided first)
+  const heldKey = remoteHeldKey;
+  remoteHeldKey = null;
+  const st = playbackState();
+  if (overlayResume({
+    heldKey,
+    currentKey: currentWatch ? currentWatch.key : null,
+    live: isPlayerLive(),
+    locked: nav.isActive('locked'),
+    playing: !!(st && st.playing),
+    userPaused: !!(st && st.userPaused)
+  })) resumeCurrent();
+}
+
+/**
+ * A card must be SEEN. The site viewer is a native view laid over the whole app, so a card
+ * drawn in the app sat UNDER it: a message nobody could read, and a siren with no "מצאנו"
+ * to stop it (review finding — the showLockedScreen rule, on the cards). What was closed
+ * is remembered ONCE per run of cards, and put back when the last card is gone.
+ *
+ * Never a PARENT's viewer: one that is open over the parent screen is a parent signing in
+ * to a site or checking it, and nothing moves under a parent's hands (the commandGate
+ * rule). The card waits under it, and the siren is heard either way.
+ */
+async function remoteCloseSiteForCard() {
+  if (!siteViewerOpen) return;
+  const cur = nav.current();
+  const view = cur ? cur.name : '';
+  if (REMOTE_PARENT_VIEWS.includes(view)) return;
+  if (!remoteSiteBack) remoteSiteBack = { url: lockCandidateSiteUrl, view, pid: activeProfileId };
+  await closeSiteViewer();
+  siteViewerOpen = false;
+}
+
+/** The last card is gone: does the website it closed come back? (pure siteReturnPlan) */
+async function remoteSiteReturn() {
+  const back = remoteSiteBack;
+  if (!back) return;
+  const g = await remoteGateState();
+  // a card that came up meanwhile owns the screen again — its own release asks again
+  if (remoteHolds.size || remoteSiteBack !== back) return;
+  remoteSiteBack = null;
+  const cur = nav.current();
+  const plan = siteReturnPlan({
+    url: back.url,
+    sameView: !!cur && cur.name === back.view && activeProfileId === back.pid,
+    blocked: g.parentScreen || g.busy || g.locked || siteViewerOpen,
+    siteLock: containState.active && containState.mode === 'site'
+  });
+  if (plan === 'locked-site') await openLockedSite(containState.siteUrl);
+  else if (plan === 'reopen') await openLockedSiteOrPlain(back.url);
+  // …and a card that came up WHILE the viewer was opening must not end up under it
+  if (remoteHolds.size) await remoteCloseSiteForCard();
+}
+
+/**
+ * A message from the parent. Its OWN card, not alertKid: the app's modal is one-at-a-time
+ * and resolves `false` when another dialog is already up — a message must never be
+ * dropped because a question happened to be on screen.
+ *
+ * The video WAITS while the message is up (a child can neither read nor hear it over a
+ * cartoon) and carries on when it is dismissed (remoteHoldVideo / remoteReleaseVideo). If
+ * the child had already paused the video themselves, dismissing the message leaves it
+ * paused.
+ */
+async function remoteSay(text, speak) {
+  const t = typeof text === 'string' ? text.trim() : '';
+  if (!t) return { ok: false, code: 'bad' };
+  await remoteCloseSiteForCard();
+  exitAnyFullscreen();
+  $('rc-msg-text').textContent = t;
+  remoteHoldVideo('msg');
+  pauseRemoteMedia(); // this card covers a recorded message: it must not play on underneath, nor under the voice
+  showRemoteOverlay('rc-msg');
+  // read aloud for a child who cannot read yet — best effort, and "shown" is what the
+  // acknowledgement means: a tablet with no Hebrew voice still showed the message
+  if (speak) speakText(t).catch(() => {});
+  // …and a message that is NOT read aloud still ends the voice of the one before it: the
+  // card now shows other words, and a voice reading the old ones over them is a second,
+  // contradicting message (a spoken one needs no such call — it flushes the queue itself)
+  else stopSpeaking().catch(() => {});
+  return { ok: true };
+}
+
+function dismissRemoteMsg() {
+  hideRemoteOverlay('rc-msg');
+  stopSpeaking().catch(() => {});
+  remoteReleaseVideo('msg');
+}
+
+/* ---- a recorded message from the parent (medialogic.js decides, drivemedia.js fetches) ---- */
+
+/**
+ * The family's Drive, for recorded messages only — the ONE instance.
+ * ⚠️ `interactive: false`, always. This runs on the CHILD's tablet when a `media` command
+ * arrives, and a Google consent screen must never come up there because a parent sent a
+ * video: a device that is not signed in answers "not connected to Drive" instead.
+ */
+const driveMedia = makeDriveMedia({
+  fetchFn: (...a) => window.fetch(...a),
+  getToken: () => getAccessToken({ interactive: false }),
+  dropToken: () => invalidateToken('http-401'),
+  // the family's backup, under the id this device last saw it by. A read that fails THROWS
+  // (db.getMeta) — and the sweep then removes nothing at all.
+  protectedIds: async () => { const m = await db.getMeta('drive'); return m && m.dbFileId ? [m.dbFileId] : []; }
+});
+
+/**
+ * A recording the parent made: a card, like a written message, with the video (or the
+ * voice) on it. NOTHING HERE RECORDS — the tablet's half only PLAYS, and only a file the
+ * family's own Drive says is a recording (driveMedia.info): a command can name a file this
+ * app itself put there, never an address.
+ *
+ * The answer to the phone is the true one when the recording arrives quickly — "shown"
+ * once it is known to play, or why not. One that is still on its way after
+ * MEDIA_ANSWER_WAIT_MS gets its card anyway ("the message is on its way") and the card
+ * says what became of it; waiting longer would be reported as a slow TABLET.
+ *
+ * THE THREE CARDS STACK IN ONE ORDER — recorded message, written message, siren (their
+ * order in index.html) — and the last one up is the top: the remote's arrows live in it
+ * (ui/dpad.js), BACK closes it (remoteOverlayBack), and a recording plays only while its
+ * card is the top one (remoteMediaCovered).
+ */
+async function remoteMedia(file, auto) {
+  const seq = ++remoteMediaSeq; // FIRST, before anything yields: a later recording must be seen as later
+  const got = await driveMedia.info(file);
+  const refuse = mediaRefusal(got.state);
+  if (refuse) return { ok: false, code: refuse };
+  const m = { info: got.info, auto: auto === true, phase: 'loading', el: null, url: null, gone: false, stop: new AbortController() };
+  const loaded = loadRemoteMedia(m);
+  const first = await Promise.race([loaded, remoteSleep(MEDIA_ANSWER_WAIT_MS).then(() => 'loading')]);
+  const failed = mediaFirstAnswer(first);
+  if (failed) { releaseRemoteMedia(m); return { ok: false, code: failed }; }
+  await remoteCloseSiteForCard();
+  // A NEWER recording was asked for while this one was on its way — which happens only when
+  // this handler outlived its time and the engine moved on. The newer one owns the card:
+  // an older recording must not come up over it.
+  if (seq !== remoteMediaSeq) { releaseRemoteMedia(m); return { ok: false, code: 'expired' }; }
+  exitAnyFullscreen();
+  // From here to the answer nothing yields: the card on screen and the record of it change
+  // together, so a second recording arriving now cannot be painted with the first one's player.
+  const before = remoteMediaCard;
+  remoteMediaCard = m;
+  if (before) releaseRemoteMedia(before);
+  remoteHoldVideo('media');
+  $('rc-media').classList.remove('hidden'); // not showRemoteOverlay: the focus is paintRemoteMedia's, and only on top
+  settleRemoteMedia(m, first);
+  if (first === 'loading') loaded.then((late) => settleRemoteMedia(m, late));
+  return { ok: true };
+}
+
+/** Fetch the recording and hand it to a player that is not on screen yet
+ *  → 'ready' | 'fetch' (it did not arrive) | 'play' (this device cannot play it). Total. */
+async function loadRemoteMedia(m) {
+  try {
+    const got = await driveMedia.download(m.info, { signal: m.stop.signal });
+    // released while the bytes were on their way: nothing is built for a card that is gone
+    // (a player made now would hold the whole recording in memory with nobody to let it go)
+    if (!got.ok || m.gone) return 'fetch';
+    const el = document.createElement(m.info.kind === 'video' ? 'video' : 'audio');
+    el.preload = 'auto';
+    el.setAttribute('playsinline', '');
+    for (const ev of ['playing', 'pause', 'ended', 'error']) el.addEventListener(ev, () => onRemoteMediaEvent(m, ev));
+    // a picture that became known LATE (the player stayed silent past MEDIA_DECODE_WAIT_MS,
+    // so the card was offered as a voice message): the card is painted again as what it is
+    el.addEventListener('loadedmetadata', () => { if (remoteMediaCard === m && m.phase !== 'loading') paintRemoteMedia(); });
+    m.url = URL.createObjectURL(got.blob);
+    m.el = el;
+    return await new Promise((resolve) => {
+      el.addEventListener('loadedmetadata', () => resolve('ready'), { once: true });
+      el.addEventListener('error', () => resolve('play'), { once: true });
+      // a player that says NOTHING is offered anyway — its own events speak from there on
+      remoteSleep(MEDIA_DECODE_WAIT_MS).then(() => resolve('ready'));
+      el.src = m.url;
+    });
+  } catch { return 'play'; }
+}
+
+/** The recording arrived (or did not): the card says so — if it is still that recording's card. */
+function settleRemoteMedia(m, how) {
+  if (remoteMediaCard !== m) return;
+  m.phase = mediaLoadedPhase(how);
+  paintRemoteMedia();
+  if (m.phase === 'ready' && m.auto) playRemoteMedia();
+}
+
+/** The player's own events move the card (pure mediaPhaseOn). Before the recording is known
+ *  to play, what became of it is loadRemoteMedia's to say. */
+function onRemoteMediaEvent(m, ev) {
+  if (remoteMediaCard !== m || m.phase === 'loading') return;
+  const next = mediaPhaseOn(ev);
+  if (!next) return;
+  m.phase = next;
+  paintRemoteMedia();
+}
+
+function paintRemoteMedia() {
+  const m = remoteMediaCard;
+  if (!m) return;
+  // what the recording is ON THIS DEVICE: a clip whose picture cannot be decoded here is
+  // shown as the voice message it is, never as a black frame (pure mediaShownKind)
+  const kind = mediaShownKind({ kind: m.info.kind, phase: m.phase, videoWidth: m.el ? m.el.videoWidth : 0 });
+  const v = mediaCardView({ kind, phase: m.phase });
+  $('rc-media-emoji').textContent = v.emoji;
+  $('rc-media-text').textContent = v.text;
+  const play = $('rc-media-play');
+  const close = $('rc-media-close');
+  const hadPlay = !play.classList.contains('hidden');
+  play.textContent = v.play || '';
+  play.classList.toggle('hidden', !v.play);
+  const slot = $('rc-media-slot');
+  slot.classList.toggle('hidden', !v.showPlayer);
+  if (m.el && m.el.parentNode !== slot) slot.replaceChildren(m.el);
+  // A TV remote's OK must land on this card — on ▶ the moment it appears, else on "close"
+  // — unless a card above it owns the screen: that card's own button keeps the focus.
+  if (remoteMediaCovered()) return;
+  const active = document.activeElement;
+  const to = mediaCardFocus({ play: !!v.play, hadPlay, active: active === play ? 'play' : active === close ? 'close' : null });
+  if (to) { try { (to === 'play' ? play : close).focus({ preventScroll: true }); } catch { /* not on screen yet */ } }
+}
+
+/** A recording plays only while its card can be SEEN, on top: under the siren the level is
+ *  at 100, for the siren alone; under a written message nobody would see it play; and in
+ *  the system's floating window the window shows the player alone — the card is under it,
+ *  with a "close" nobody could press (review finding). */
+const remoteMediaCovered = () => remoteHolds.has('ring') || remoteHolds.has('msg') || inPipMode;
+
+/** Play the message — from the start again once it ended — unless a card covers it (it
+ *  then waits there with its button, and plays when a child asks). */
+function playRemoteMedia() {
+  const m = remoteMediaCard;
+  if (!m || !m.el || remoteMediaCovered()) return;
+  // ONE SOUND: a video that started again under the card (a parent's "play", a headset
+  // key) waits for the message, exactly like the one that was playing when the card came up
+  const st = playbackState();
+  if (st && st.playing && currentWatch && isPlayerLive()) { remoteHeldKey = currentWatch.key; pauseCurrent(); }
+  try {
+    if (m.el.ended) m.el.currentTime = 0;
+    const p = m.el.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {}); // refused: the card keeps its button
+  } catch { /* the card keeps its button */ }
+}
+
+/** The app is leaving the screen, a card is about to cover this one, or the video under
+ *  it started again: the message must not play on. Its card stays — the player's own
+ *  "pause" brings the button back. */
+function pauseRemoteMedia() {
+  const m = remoteMediaCard;
+  if (m && m.el) { try { m.el.pause(); } catch { /* not playing */ } }
+}
+
+/** Let the player go, and the bytes behind it — a recording is up to 64 MB of memory. */
+function releaseRemoteMedia(m) {
+  m.gone = true;
+  // …and a recording still on its way stops coming: closed by the child, replaced by a
+  // newer one or refused, its card is gone — the rest of up to 64 MB would be fetched for
+  // nobody, on a child's connection
+  m.stop.abort();
+  const el = m.el;
+  m.el = null;
+  if (el) {
+    try { el.pause(); el.removeAttribute('src'); el.load(); } catch { /* already empty */ }
+    el.remove();
+  }
+  if (m.url) { try { URL.revokeObjectURL(m.url); } catch { /* already revoked */ } }
+  m.url = null;
+}
+
+function dismissRemoteMedia() {
+  const m = remoteMediaCard;
+  remoteMediaCard = null;
+  if (m) releaseRemoteMedia(m);
+  hideRemoteOverlay('rc-media');
+  remoteReleaseVideo('media');
+}
+
+/**
+ * (The parent's side.) The tab asked for a recording: the system's file picker, or the
+ * phone's own CAMERA APP → the File it hands back, or null. The app itself records
+ * nothing and holds no camera permission — it is given a finished file. A picker nobody
+ * answered simply never resolves, until the next one replaces it.
+ */
+function remotePickMedia(source) {
+  return new Promise((resolve) => {
+    if (remoteMediaPick) remoteMediaPick(null);
+    remoteMediaPick = resolve;
+    // both are deliberate departures from the app (the v1.0.95 kiosk watchdog would pull
+    // it back over the picker otherwise) — flagged exactly like the parent screen's own
+    if (source === 'camera') { allowLeave().catch(() => {}); $('rc-media-cam').click(); }
+    else { allowLeave().catch(() => {}); $('rc-media-file').click(); }
+  });
+}
+
+function onRemoteMediaPicked(e) {
+  const input = e.currentTarget;
+  const file = input.files && input.files[0] ? input.files[0] : null;
+  input.value = ''; // the same recording can be chosen again
+  const answer = remoteMediaPick;
+  remoteMediaPick = null;
+  if (answer) answer(file);
+}
+
+/** The parent's card that is on top right now — their order in index.html is their
+ *  stacking order (recorded message, written message, siren), so it is the LAST one up. */
+function topRemoteOverlay() {
+  const ups = document.querySelectorAll('.rc-overlay:not(.hidden)');
+  return ups.length ? ups[ups.length - 1] : null;
+}
+
+function showRemoteOverlay(id) {
+  const el = $(id);
+  if (!el) return;
+  el.classList.remove('hidden');
+  // it came up UNDER another card (a message during the siren): the focus stays on the card
+  // a child can see — a TV remote's OK would otherwise answer a message nobody has read
+  if (topRemoteOverlay() !== el) return;
+  const btn = el.querySelector('button');
+  if (btn) { try { btn.focus({ preventScroll: true }); } catch { /* not focusable yet */ } }
+}
+
+function hideRemoteOverlay(id) {
+  const el = $(id);
+  if (el) el.classList.add('hidden');
+  // the card underneath is the top one now: the remote's OK must land on it, not on a
+  // button that has just left the screen
+  const top = topRemoteOverlay();
+  if (!top || top.contains(document.activeElement)) return;
+  const btn = top.querySelector('button:not(.hidden)');
+  if (btn) { try { btn.focus({ preventScroll: true }); } catch { /* not focusable yet */ } }
+}
+
+/** BACK closes the top remote overlay first → true when it consumed the press. */
+function remoteOverlayBack() {
+  const up = (id) => { const el = $(id); return !!el && !el.classList.contains('hidden'); };
+  if (up('rc-ring')) { stopRemoteRing().catch(() => {}); return true; }
+  if (up('rc-msg')) { dismissRemoteMsg(); return true; }
+  if (up('rc-media')) { dismissRemoteMedia(); return true; }
+  return false;
+}
+
+/**
+ * "Switch to this child". Refused under a containment lock: that lock is stamped PER
+ * PROFILE, so a switch would walk out of it (and leave its pin held by nobody).
+ */
+async function remoteSwitchProfile(id) {
+  if (typeof id !== 'string' || !id) return { ok: false, code: 'bad' };
+  if (containState.active) return { ok: false, code: 'locked' };
+  let list = profiles;
+  try { list = await getProfiles(); } catch { /* the cached list answers */ }
+  if (!Array.isArray(list) || !list.some((p) => p && p.id === id)) return { ok: false, code: 'no-such-profile' };
+  if (id === activeProfileId && !nav.isActive('profiles')) return { ok: true }; // already this child's session
+  // the read above yields — judge the screen AGAIN before taking it (the remotePlay rule):
+  // a parent may have opened the parent screen, or a break begun, in the meantime
+  const again = commandGate('profile', await remoteGateState());
+  if (again) return { ok: false, code: again };
+  profiles = list;
+  if (siteViewerOpen) { await closeSiteViewer(); siteViewerOpen = false; }
+  exitAnyFullscreen(); // the video on screen ends with the switch; its fullscreen must not outlive it
+  // the activation ends in a network-bound refresh; the answer does not wait for all of it
+  await settleWithin(activateProfile(id), REMOTE_PROFILE_SETTLE_MS);
+  // …but "done" is not said for a switch that never happened (a storage error on the way in)
+  return activeProfileId === id ? { ok: true } : { ok: false, code: 'error' };
+}
+
+/* ---- desired state (wants) ---- */
+
+/**
+ * The engine's `applyWant` hook → { ok, code }. Called ONCE per stamp, with a plan the
+ * pure layer already resolved against the server clock (lockPlan / containPlan): what is
+ * left here is to write this device's own record and let its own mechanism hold it.
+ */
+async function applyRemoteWant(name, plan) {
+  if (!plan || typeof plan !== 'object') return { ok: false, code: 'bad' };
+  if (name === 'lock') return applyRemoteLockWant(plan);
+  if (name === 'contain') return applyRemoteContainWant(plan);
+  if (name === 'volmax') return applyRemoteVolumePolicy(plan);
+  if (name === 'dim') return applyRemoteDim(plan);
+  return { ok: false, code: 'unsupported' };
+}
+
+async function applyRemoteLockWant(plan) {
+  if (plan.kind === 'clear') {
+    await setRemoteLock(null);
+    // "release" from the phone opens the tablet, exactly as פתיחה להורים does here — so a
+    // break the profile's own timer started goes with it. ONLY a break that is ON: the
+    // armed countdown toward the next one is the child's accumulated screen time, and a
+    // release pressed when nothing is locked must not quietly reset it.
+    const e = await evalActiveLock();
+    if (e.phase === 'locked') await clearScheduledLock(e.pid);
+  } else {
+    const rec = remoteLockRecord(plan, Date.now());
+    if (!rec) return { ok: false, code: 'bad' };
+    await setRemoteLock(rec);
+  }
+  startLockTicker();
+  await tickScheduledLock();
+  await paintRemoteCountdown();
+  return { ok: true };
+}
+
+/**
+ * Hold the child in the app, or in one folder — by writing the SAME stamps the padlock's
+ * own dialog writes (commitLockSetup) for the profile that is active now, so everything
+ * that already enforces that lock (openFolder, goGallery, the 5s tick, a restart) holds
+ * this one too, and the padlock + parent code release it here.
+ */
+async function applyRemoteContainWant(plan) {
+  const pid = activeProfileId;
+  if (!pid) return { ok: false, code: 'no-profile' };
+  // A viewer opened UNDER a one-site lock is locked natively (its own close button is
+  // gone) — whatever replaces or releases that lock must close it, or the child is left
+  // inside a viewer whose lock no longer exists anywhere.
+  const wasSiteLock = containState.active && containState.mode === 'site';
+  if (plan.kind === 'clear') {
+    const was = containState.active;
+    if (wasSiteLock && siteViewerOpen) { await closeSiteViewer(); siteViewerOpen = false; }
+    remoteLandOwed = false;
+    await clearContainment(pid, null); // the phone's own release: its new request is the answer
+    await refreshContainUi();
+    if (was) toast('הנעילה שוחררה 🔓');
+    if (nav.isActive('gallery')) renderHome();
+    return { ok: true };
+  }
+  const mode = plan.mode === 'folder' ? 'folder' : 'app';
+  const fid = mode === 'folder' && typeof plan.folderId === 'string' ? plan.folderId : null;
+  if (mode === 'folder'
+      && !(fid && (folders.some((f) => f.id === fid) || customFolderRows.some((r) => r && r.folderId === fid)))) {
+    return { ok: false, code: 'no-folder' };
+  }
+  // …and a website reaches outside a folder entirely, so a folder lock closes any viewer
+  // (an app lock leaves an ordinary visit alone: the websites are part of the app)
+  if (siteViewerOpen && (mode === 'folder' || wasSiteLock)) { await closeSiteViewer(); siteViewerOpen = false; }
+  await prefSet(containModeKey(pid), mode);
+  if (mode === 'folder') await prefSet(containFolderKey(pid), fid);
+  await prefSet(containUntilKey(pid), String(plan.forever ? 0 : Date.now() + Math.max(0, Number(plan.remainingMs) || 0)));
+  // whose lock this is: read when it ends, so the phone hears how (clearContainment)
+  await prefSet(containRemoteKey(pid), '1');
+  await applyContainment();
+  refreshPipState().catch(() => {}); // a containment lock refuses PiP — push it now (v1.0.76)
+  // Land the child where the lock holds them — unless a parent is holding the tablet, a
+  // dialog is up or a break is on. The lock stands either way; the landing is OWED and the
+  // 5s tick pays it the moment the screen is the child's again (remoteTick).
+  remoteLandOwed = false;
+  const g = await remoteGateState();
+  if (g.parentScreen || g.busy || g.locked) {
+    remoteLandOwed = mode === 'folder';
+    return { ok: true };
+  }
+  if (mode === 'folder' && !(nav.isActive('folder') && folderId === fid)) {
+    // nav.reset, never a push: the stack under a playing video can hold ANOTHER folder or
+    // the search, and BACK would walk straight out of the lock that was just set. (It ends
+    // the video on screen — exactly what the padlock's own dialog does.)
+    exitAnyFullscreen(); // …and that video may be fullscreen: its surface must not outlive it
+    teardownMini();
+    folderId = fid;
+    nav.reset('folder');
+    await renderFolderView();
+  } else if (nav.isActive('gallery')) renderHome();
+  toast(mode === 'folder' ? 'ההורים נעלו את האפליקציה על התיקיה הזו 🔒' : 'ההורים נעלו את האפליקציה 🔒');
+  return { ok: true };
+}
+
+/**
+ * Pay a landing that could not happen when a folder lock was set (a dialog was up, a
+ * profile was loading, a parent held the tablet). Nothing to do when the child already
+ * stands inside the lock — the parent screen and the break both leave through goGallery /
+ * leaveLockedScreen, which land there by themselves; otherwise goGallery is the funnel.
+ */
+async function settleRemoteLanding() {
+  if (!remoteLandOwed) return;
+  if (!containState.active || containState.mode !== 'folder' || !containState.folderId) { remoteLandOwed = false; return; }
+  const g = await remoteGateState();
+  if (g.parentScreen || g.busy || g.locked) return; // not the child's screen yet
+  remoteLandOwed = false;
+  const lock = containState.folderId;
+  const inside = (nav.isActive('folder') && folderWithinLock(folderId, lock, customFolderRows))
+    || (nav.isActive('watch') && !!currentWatch
+        && folderWithinLock(currentWatch.homeFolderId || currentWatch.folderId, lock, customFolderRows));
+  if (inside) return;
+  exitAnyFullscreen(); // a video outside the lock ends here — not its fullscreen, by itself
+  teardownMini();
+  goGallery();
+}
+
+/** The remote half of the 5s lock tick. */
+async function remoteTick() {
+  await paintRemoteCountdown();
+  await settleRemoteLanding();
+}
+
+async function applyRemoteVolumePolicy(plan) {
+  const max = Number.isFinite(Number(plan.max)) ? Math.min(100, Math.max(0, Math.round(Number(plan.max)))) : 100;
+  const policy = { max, lockKeys: plan.lockKeys === true };
+  // asked BEFORE anything is stored: a ceiling or a button lock this device cannot hold
+  // must not be remembered, re-pushed at every boot and shown on the phone as "limited to 40%"
+  if (fixedVolumeRefuses({ kind: 'policy', max: policy.max, lockKeys: policy.lockKeys }, await remoteDeviceFacts())) return { ok: false, code: 'native' };
+  if (!(await setVolumePolicy(policy))) return { ok: false, code: 'native' };
+  // kept so EVERY boot pushes it again (applyRemoteDevicePolicy): the native side holds
+  // the policy in statics, which a process death forgets
+  await writeRemotePref(REMOTE_VOLPOLICY_KEY, policy.max >= 100 && !policy.lockKeys ? null : policy);
+  remoteDevStatAt = 0;
+  return { ok: true };
+}
+
+async function applyRemoteDim(plan) {
+  // 0 = follow the system; anything else is at least the floor the native side applies —
+  // asked for less, the window would get the floor and the bridge would answer "not as asked"
+  const pct = dimLevel(plan.pct);
+  if (!(await setScreenBrightness(pct > 0 ? pct : -1))) return { ok: false, code: 'native' };
+  remoteDimPct = pct;
+  await writeRemotePref(REMOTE_DIM_KEY, pct > 0 ? pct : null);
+  remoteDevStatAt = 0;
+  return { ok: true };
+}
+
+/**
+ * Put the device levers back the way this tablet last held them. On EVERY boot, "no
+ * policy" included: the volume ceiling lives in native statics that outlive a page reload
+ * (so a stale one must be cleared) and die with the process (so a live one must be
+ * re-sent); the dimming is the WINDOW's, and a new window starts on the system's.
+ */
+async function applyRemoteDevicePolicy() {
+  const pol = await readRemotePref(REMOTE_VOLPOLICY_KEY);
+  const policy = pol && typeof pol === 'object'
+    ? { max: pol.max, lockKeys: pol.lockKeys === true } : { max: 100, lockKeys: false };
+  await setVolumePolicy(policy);
+  remoteDimPct = dimLevel(await readRemotePref(REMOTE_DIM_KEY));
+  if (remoteDimPct > 0) await setScreenBrightness(remoteDimPct);
+}
+
+/** What a remote parent left ON on this device — for the parent screen here. */
+async function remoteLocalRestrictions() {
+  const out = [];
+  try { if ((await remoteLockNow()).phase !== 'off') out.push('lock'); } catch { /* none */ }
+  const pol = await readRemotePref(REMOTE_VOLPOLICY_KEY);
+  if (pol && typeof pol === 'object' && (Number(pol.max) < 100 || pol.lockKeys === true)) out.push('volume');
+  if (remoteDimPct > 0) out.push('dim');
+  return out;
+}
+
+/**
+ * THE HARD PROMISE, for the levers that have no screen of their own: everything a phone
+ * set on this device is released HERE, behind the parent code (the parent screen calls
+ * this). The break screen and the padlock already release theirs.
+ */
+async function remoteLocalRelease() {
+  // what was actually on — each one released here is reported to the phone that set it
+  const held = await remoteLocalRestrictions();
+  await setRemoteLock(null);
+  await tickScheduledLock().catch(() => {});
+  await setVolumePolicy({ max: 100, lockKeys: false });
+  await writeRemotePref(REMOTE_VOLPOLICY_KEY, null);
+  await setScreenBrightness(-1);
+  await writeRemotePref(REMOTE_DIM_KEY, null);
+  remoteDimPct = 0;
+  remoteDevStatAt = 0;
+  await paintRemoteCountdown();
+  if (held.includes('lock')) remoteWantEnded('lock', 'released');
+  if (held.includes('volume')) remoteWantEnded('volmax', 'released');
+  if (held.includes('dim')) remoteWantEnded('dim', 'released');
+  remoteStatusChanged();
+}
+
+/* ---- "N more minutes, then we rest" ---- */
+
+/**
+ * The chip a child sees while a remote lock is COUNTING toward its start. Painted from
+ * the device's own record on the 5s lock tick; a one-shot timer lands the lock on its
+ * exact second rather than up to a tick late.
+ */
+async function paintRemoteCountdown() {
+  let text = '';
+  let msLeft = 0;
+  try {
+    const rl = await remoteLockNow();
+    if (rl.phase === 'counting') { msLeft = rl.msLeft; text = countdownText(msLeft); }
+  } catch { text = ''; }
+  for (const id of ['rc-countdown', 'rc-countdown-fs']) {
+    const el = $(id);
+    if (!el) continue;
+    el.textContent = text;
+    el.classList.toggle('hidden', !text);
+  }
+  clearTimeout(remoteLockEdge);
+  remoteLockEdge = null;
+  if (text && msLeft > 0 && msLeft < 6 * 60 * 60 * 1000) {
+    remoteLockEdge = setTimeout(() => {
+      remoteLockEdge = null;
+      tickScheduledLock().catch(() => {});
+      paintRemoteCountdown().catch(() => {});
+    }, msLeft + 40);
+  }
+}
+
+/* ---- status: what a watching parent sees ---- */
+
+async function remoteDeviceFacts() {
+  if (remoteDevStat && Date.now() - remoteDevStatAt < REMOTE_DEVSTAT_TTL_MS) return remoteDevStat;
+  remoteDevStat = await deviceStatus();
+  remoteDevStatAt = Date.now();
+  return remoteDevStat;
+}
+
+/**
+ * The engine's `appStatus` hook. Called every couple of seconds — but ONLY while a parent
+ * screen is watching this device (a tablet nobody looks at builds no status at all), so
+ * it reads what is already in memory and keeps the bridge reads to one cached call.
+ * Times that the parent's screen counts down are converted to the SERVER's clock
+ * (`ctx.toServer`), so neither device's own clock can skew them. Nothing here is more
+ * than display text and flags: remotelogic.makeStatus clips and types every field.
+ */
+async function remoteAppStatus(ctx) {
+  const toServer = ctx && typeof ctx.toServer === 'function' ? ctx.toServer : (ms) => ms;
+  const now = Date.now();
+  const cur = nav.current();
+  const out = { view: cur ? cur.name : '', kiosk: kioskCached === true };
+  const p = activeProfileId ? profiles.find((x) => x && x.id === activeProfileId) : null;
+  if (p) out.profile = { id: p.id, name: p.name || '' };
+  // the folder the child is IN: its own screen, or the one the grid under the video pages
+  const fid = nav.isActive('folder') ? folderId : (currentWatch && isPlayerLive() ? watchCtx.folderId : null);
+  if (fid) {
+    const f = folders.find((x) => x.id === fid);
+    const row = f ? null : customFolderRows.find((r) => r && r.folderId === fid);
+    out.folder = { id: String(fid), title: (f && f.title) || (row && row.title) || '' };
+  }
+  if (currentWatch && isPlayerLive()) {
+    const st = playbackState();
+    out.play = {
+      key: currentWatch.key,
+      title: currentWatch.title || '',
+      pos: st ? Math.max(0, Math.floor(Number(st.time) || 0)) : 0,
+      dur: st ? Math.max(0, Math.floor(Number(st.duration) || 0)) : 0,
+      paused: !(st && st.playing)
+    };
+  }
+  const d = await remoteDeviceFacts();
+  if (d) {
+    // -1 = the stream could not be read. Passed on, it would be clamped into "0%" — a
+    // muted tablet on the parent's screen that is not muted at all
+    if (typeof d.volume === 'number' && d.volume >= 0) out.vol = d.volume;
+    out.volMax = d.volumeMax;
+    out.keys = d.volumeKeysLocked === true;
+    out.dim = Number(d.brightness) >= 1 ? d.brightness : 0;
+    if (Number(d.battery) >= 0) out.batt = d.battery;
+    out.chg = d.charging === true;
+  }
+  try {
+    const rec = await loadRemoteLock();
+    const rl = evalRemoteLock(rec, now);
+    if (rec && rl.phase !== 'off') {
+      const until = Number(rec.until) || 0;
+      out.lock = {
+        remote: true, tablet: rl.tablet, forever: until === 0,
+        until: until > 0 ? toServer(until) : 0,
+        startsAt: rl.phase === 'counting' ? toServer(Number(rec.startAt)) : 0
+      };
+    } else if (nav.isActive('locked')) {
+      // the profile's own scheduled break — only asked while its screen is up
+      const e = await evalActiveLock();
+      if (e.phase === 'locked') out.lock = { remote: false, tablet: false, forever: false, until: toServer(now + Math.max(0, e.msLeft)), startsAt: 0 };
+    }
+  } catch { /* no lock line */ }
+  if (containState.active) {
+    const c = containState;
+    let title = '';
+    if (c.mode === 'folder') {
+      const f = folders.find((x) => x.id === c.folderId);
+      const row = f ? null : customFolderRows.find((r) => r && r.folderId === c.folderId);
+      title = (f && f.title) || (row && row.title) || '';
+    } else if (c.mode === 'site' && c.siteUrl) title = siteHostLabel(c.siteUrl);
+    let until = 0;
+    try { until = Number(await prefGet(containUntilKey(activeProfileId))) || 0; } catch { until = 0; }
+    out.contain = { mode: c.mode, title, until: until > 0 ? toServer(until) : 0 };
+  }
+  return out;
+}
+
+/* ---- the family's backup, for the on/off switch ---- */
+
+/**
+ * A FORCED pull that also says whether the backup was READ — the remote-control switch
+ * needs both ("is another device's key already there?" cannot be answered from a cache).
+ * → { on, ok }: `on` = backup is enabled on this device, `ok` = the document was read
+ * (an empty backup counts). Waits for an entry refresh in flight first — a pull beside a
+ * running sync is the v1.0.25 race — unless it is already running INSIDE that chain.
+ */
+async function forcedBackupPull({ queued = false } = {}) {
+  let meta = null;
+  try { meta = await db.getMeta('drive'); } catch { meta = null; }
+  if (!meta || !meta.enabled) return { on: false, ok: false };
+  if (!queued) { try { await entryRefreshInFlight; } catch { /* its own failure is its own */ } }
+  lastPullOk = false;
+  let changed = false;
+  try { changed = await maybePullDrive({ force: true }); } catch { changed = false; }
+  if (changed) {
+    try { await loadGiftStates(); await renderAfterRemoteChange(); } catch { /* the next entry repaints */ }
+  }
+  return { on: true, ok: lastPullOk };
+}
+
+/** Upload the settings NOW (the debounced push waits a minute — too long for a key the
+ *  parent is about to look for on the other device). → did it reach Drive? */
+async function remotePushBackup() {
+  try {
+    const meta = await db.getMeta('drive');
+    if (!meta || !meta.enabled) return false;
+    const { pushDrive } = await import('./drive.js');
+    const r = await pushDrive(profiles);
+    return !!(r && r.ok);
+  } catch { return false; }
+}
+
+/* ---- the parent's tab ---- */
+
+/**
+ * The remote tab is LIVE only while it is the tab on screen. Showing it opens the family
+ * view and tells every tablet "a parent is watching" (which is what makes them publish a
+ * status); hiding it lets go of both. Called from the three places the answer can change:
+ * a tab switch, entering the parent screen, and leaving it.
+ */
+function syncRemotePanel() {
+  if (!remotePanel) return;
+  try {
+    if (nav.isActive('parent') && parentTab === 'remote') remotePanel.show().catch(() => {});
+    else remotePanel.hide();
+  } catch { /* the tab is a view of the feature, never a reason for a screen to fail */ }
+}
+
+/* ---- wiring ---- */
+
+/** Boot. Never awaited by init(), and total: remote control failing to start must leave
+ *  the app exactly as it was before the feature existed. */
+function initRemote() {
+  try {
+    configureRemote({
+      appStatus: remoteAppStatus,
+      runCommand: runRemoteCommand,
+      applyWant: applyRemoteWant,
+      pullBackup: () => forcedBackupPull(),
+      pushBackup: remotePushBackup,
+      onChange: (kind) => { if (typeof remotePanelRefresh === 'function') { try { remotePanelRefresh(kind); } catch { /* a repaint */ } } }
+    });
+    // In its OWN try: the tab is a view of the feature. If it cannot be built, this device
+    // must still obey a lock and still show a message — everything below this block.
+    try {
+      remotePanel = mountRemotePanel($('rc-root'), {
+        profiles: () => profiles,
+        localRestrictions: remoteLocalRestrictions,
+        localRelease: remoteLocalRelease,
+        media: { pick: remotePickMedia, upload: (file) => driveMedia.upload(file), sweep: (at) => driveMedia.sweep(at) }
+      });
+      remotePanelRefresh = remotePanel.refresh;
+    } catch { remotePanel = null; remotePanelRefresh = null; }
+    $('rc-msg-ok').addEventListener('click', dismissRemoteMsg);
+    $('rc-ring-ok').addEventListener('click', () => { stopRemoteRing().catch(() => {}); });
+    $('rc-media-play').addEventListener('click', playRemoteMedia);
+    $('rc-media-close').addEventListener('click', dismissRemoteMedia);
+    $('rc-media-file').addEventListener('change', onRemoteMediaPicked);
+    $('rc-media-cam').addEventListener('change', onRemoteMediaPicked);
+    // A REMOTE LOCK IS THE DEVICE'S: it must hold on the profile picker too, where the
+    // ticker never ran (it used to start with the first profile). Started here, and
+    // asked once as the splash fades — a child who force-closed the app to escape a lock
+    // meets the lock again, not the picker.
+    startLockTicker();
+    setTimeout(() => { tickScheduledLock().catch(() => {}); paintRemoteCountdown().catch(() => {}); }, 1500);
+    applyRemoteDevicePolicy().catch(() => {});
+    remoteSettleRing().catch(() => {}); // a siren the last launch never finished
+    // init() runs once per launch, and a launch is the app coming to the front
+    remoteForeground(true);
+  } catch { /* the app runs without remote control */ }
+}
+
+/** Back in the foreground: reconnect, re-read the key, put the dimming back. */
+function remoteResumed() {
+  try {
+    remoteForeground(true);
+    remoteRefresh().catch(() => {});
+    if (remoteDimPct > 0) setScreenBrightness(remoteDimPct).catch(() => {});
+    paintRemoteCountdown().catch(() => {});
+  } catch { /* total */ }
+}
+
 async function init() {
   // v1.0.31: the cold-start splash. init() runs once per process, so this fires only on a
   // real launch, never on resume. The app boots behind it; ~1.3s later it fades away.
@@ -10099,7 +11510,10 @@ async function init() {
   mountModal();
   registerViews();
   wire();
-  onBackButton(nav.handleBack);
+  // v1.2.0 — a remote-control overlay (a parent's message, "find the tablet") is the top
+  // of the stack while it is up, so BACK closes IT first; otherwise the press would walk
+  // the screen underneath a card the child is still looking at.
+  onBackButton(() => (remoteOverlayBack() ? true : nav.handleBack()));
 
   /* v1.0.45 — the site viewer's events. Two of these close real holes:
      - `webActivity`: a tap inside a NATIVE WebView never reaches this window, so the
@@ -10160,6 +11574,10 @@ async function init() {
     const bg = backgroundPlayDecision({ enabled: bgPlayEnabled && bgPlayLive, playing: !!(st && st.playing), item: currentWatch });
     if (!bg.play) pauseCurrent();
     if (st && st.playing) checkCallResume().catch(() => {});
+    pauseRemoteMedia(); // a parent's recorded message does not play on with nobody looking
+    // v1.2.0 — the floating window is gone and the activity already paused when it began,
+    // so this is the remote engine's "left the foreground" edge for a PiP session.
+    remoteForeground(false);
   });
 
   // v1.0.11: re-arm the exit lock on every launch (pinning does not survive restarts).
@@ -10212,6 +11630,14 @@ async function init() {
     // WebView pauses its own media regardless of our service, so an early return above this
     // line would leave a background-playing video stopped for good once the call ended.
     if (st && st.playing) checkCallResume().catch(() => {});
+    // a parent's recorded message is a second player, which the pause above does not reach:
+    // it must not play on behind a dark screen either (the v1.0.32 rule)
+    pauseRemoteMedia();
+    // v1.2.0 — remote control is FOREGROUND ONLY in this phase: close its connections and
+    // say one goodbye. LAST, and after the PiP gate at the top of this handler: a video in a
+    // floating window is still on screen and must stay controllable, and nothing above this
+    // line may wait on it (the playhead is read and the pause decided synchronously).
+    remoteForeground(false);
   });
 
   // v1.0.63 — ⏮/⏯/⏭ on the notification. Registered once, at boot, like every other native
@@ -10252,6 +11678,10 @@ async function init() {
     } catch {}
     // v1.0.31: a scheduled lock may have matured while backgrounded — check before anything.
     await tickScheduledLock().catch(() => {});
+    // v1.2.0 — back in the foreground: the remote engine reconnects (and reads whatever was
+    // left for this device meanwhile). After the lock check, so a lock that matured in the
+    // background is on screen before a waiting command is judged against it.
+    remoteResumed();
     // v1.0.57 — the call is over and the child is back: carry on with the video. AFTER the
     // scheduled-lock check on purpose, and that ORDER is the invariant: a break that matured
     // during the call resets nav to the lock screen, and planCallResume then answers 'disarm'
@@ -10356,6 +11786,10 @@ async function init() {
   });
   await loadActiveId();
   profiles = await getProfiles();
+
+  // v1.2.0 — remote control. Never awaited: a tablet with no network, no Firebase address
+  // or the feature switched off must boot exactly as it always has.
+  initRemote();
 
   // Boot order (v1.0.8): onboarding tour (once per install) → Google-connect offer
   // (once) → profiles. The tour never blocks a returning user.

@@ -1,7 +1,7 @@
 // pin.js — parent gate. Stores a hash of the 4-digit PIN (not the plaintext).
 // Threat model is a 4-year-old, not an attacker — hashing is just to avoid casual shoulder-surfing.
 import { prefGet, prefRemove } from './platform.js';
-import { getAllSettings, putSetting, ACCOUNT } from './settings.js';
+import { getAllSettingsStrict, putSetting, ACCOUNT } from './settings.js';
 
 const K_PIN = 'pin';
 
@@ -43,7 +43,13 @@ async function storedHash() {
   // read as "already migrated", and the legacy lift below never ran. Caught in the
   // browser on an install that had a real PIN: the parent gate would have opened for
   // anyone after the update.
-  const all = await getAllSettings();
+  //
+  // …and the STRICT read (v1.2.0): a store that could not be READ is not "no code was ever
+  // set". Every door in the app asks hasPin() and offers SETUP when the answer is no — so
+  // one failed read handed whoever was holding the tablet the chance to choose the parent
+  // code, and the gate then opened for them. A failed read rejects: the door stays shut,
+  // and the next tap asks again.
+  const all = await getAllSettingsStrict();
   const entry = all.account[K_PIN];
   if (entry && 'v' in entry) return String(entry.v || '');
   const legacy = await prefGet(K_PIN);
@@ -66,6 +72,17 @@ async function writeHash(value) {
 
 export async function hasPin() {
   return !!(await storedHash());
+}
+
+/**
+ * v1.2.0 — which pad a door opens. 'setup' ONLY when the store ANSWERED that no parent code
+ * exists; a store that could not be read opens the VERIFY pad — the door asks for the code,
+ * and the pad's own check reads again. Every door in the app goes through this and none
+ * asks hasPin() itself: "could not read" taken for "no code" is what offered whoever was
+ * holding the tablet the chance to choose the family's parent code.
+ */
+export async function pinGateMode() {
+  try { return (await hasPin()) ? 'verify' : 'setup'; } catch { return 'verify'; }
 }
 
 export async function setPin(pin) {

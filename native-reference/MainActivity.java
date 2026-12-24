@@ -106,6 +106,11 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         KidsWebPlugin.onActivityResume();
         KidsNativePlugin.onPipActivityResumed(); // v1.0.76: an EXPAND is not a dismissal
+        // v1.2.0 — the parent's volume policy is re-asserted on the way back in: the level
+        // may have moved while nothing of ours was looking (another output's own level
+        // after a headphone switch, a forced ring whose timer slept with the tablet).
+        // Two volatile reads and out when there is no policy.
+        KidsNativePlugin.enforceVolumePolicy(this);
     }
 
     /* ---------------- picture-in-picture (v1.0.76) ----------------
@@ -137,6 +142,17 @@ public class MainActivity extends BridgeActivity {
      */
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        // v1.2.0 — the parent's remote VOLUME policy, asked FIRST: with the buttons locked
+        // all three volume keys are consumed, and under a ceiling VOLUME_UP is consumed
+        // once the stream sits at the cap (the rule and its statics live in
+        // KidsNativePlugin.volumeKeyBlocked — one file, both copies). Ahead of the kiosk
+        // guard because that guard's whitelist hands volume keys to the SYSTEM by design,
+        // and the system is exactly where a locked key must not arrive; the guard below is
+        // untouched. Foreground-only by nature: a backgrounded app receives no keys at all,
+        // so the KEY rule holds only while the child is IN the app — the volume-changed
+        // receiver is what covers everything else (the system's own slider, a headset, a
+        // floating video), for a ceiling and for a locked level alike.
+        if (KidsNativePlugin.volumeKeyBlocked(this, event)) return true;
         if (KidsNativePlugin.keyGuardArmed(this)
                 && !KidsNativePlugin.keyAllowedUnderGuard(event)) {
             return true; // swallowed — a locked child's shortcut key does nothing

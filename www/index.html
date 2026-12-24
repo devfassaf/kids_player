@@ -368,7 +368,7 @@
           <div class="locked-tablet">📱<span class="locked-zzz">💤</span></div>
         </div>
         <h1 class="locked-title">הגיע הזמן לעשות משהו אחר 😴</h1>
-        <p class="locked-sub">הטאבלט נח עכשיו. נחזור עוד:</p>
+        <p class="locked-sub" id="locked-sub">הטאבלט נח עכשיו. נחזור עוד:</p>
         <div id="locked-countdown" class="locked-countdown">0:00</div>
         <button id="locked-exit" class="btn locked-exit hidden" type="button">🚪 יציאה מהאפליקציה</button>
         <button id="locked-parent" class="text-btn locked-parent" type="button">פתיחה להורים</button>
@@ -480,6 +480,7 @@
         <button id="tab-sources" class="mode-btn" type="button">מקורות</button>
         <button id="tab-sites" class="mode-btn" type="button">אתרים</button>
         <button id="tab-settings" class="mode-btn" type="button">הגדרות</button>
+        <button id="tab-remote" class="mode-btn" type="button">שליטה מרחוק</button>
       </div>
 
       <!-- v1.0.14: the ONE-TIME gentle reminder (after a month of use, dismissible forever) -->
@@ -930,6 +931,13 @@
         </div>
       </div>
 
+      <!-- Remote control (v1.2.0): steer the family's other devices from this one. The whole
+           tab is BUILT by ui/remotepanel.js into #rc-root — its device cards come and go with
+           the family, so there is no static markup here to keep in step with them. -->
+      <div id="panel-remote" class="panel hidden">
+        <div id="rc-root" class="rc-panel"></div>
+      </div>
+
       <!-- About (v1.0.8): what the app is + version/update + contact + tour replay -->
       <!-- v1.0.14: About is the landing tab, so it starts VISIBLE — the initial markup
            must match PARENT_TABS[0] or the screen flashes with no panel at all -->
@@ -1060,6 +1068,12 @@
             <button id="idle-yes" class="btn idle-yes" type="button">כן! ממשיכים ▶</button>
           </div>
         </div>
+        <!-- v1.2.0 remote control — "N more minutes, then we rest". INSIDE player-wrap for
+             the autoplay-next reason: a fullscreen video hides everything outside it, and
+             a countdown the child cannot see is not a warning. Its twin for every other
+             screen is #rc-countdown at the end of the document; the CSS shows this one
+             only while the player IS the fullscreen element. -->
+        <div id="rc-countdown-fs" class="rc-countdown rc-countdown-fs hidden" aria-hidden="true"></div>
         <div class="player-hud">
           <div class="player-controls">
             <button id="ctl-fs" class="ctl-btn" type="button" aria-label="מסך מלא">⛶</button>
@@ -1108,11 +1122,58 @@
     </div>
   </div>
 
+  <!-- ===================== REMOTE CONTROL (v1.2.0) =====================
+       What a parent's phone puts on THIS screen. All of it is OVERT by design and anyone
+       holding the tablet can dismiss it: a written message, a RECORDED one (a video or a
+       voice note the parent made on their own phone — this screen only plays it), and
+       "find the tablet". Nothing here records, photographs or locates anything
+       (docs/REMOTE_CONTROL.md).
+       THEIR ORDER HERE IS THEIR STACKING ORDER — recorded message, written message, siren:
+       the last one up is on top, which is the one the remote's arrows (ui/dpad.js) and
+       BACK (app.js remoteOverlayBack) act on. -->
+  <div id="rc-media" class="rc-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="rc-media-title">
+    <div class="rc-card">
+      <div id="rc-media-emoji" class="rc-emoji" aria-hidden="true">🎬</div>
+      <h2 id="rc-media-title" class="rc-title">הודעה מההורים</h2>
+      <div id="rc-media-slot" class="rc-media-slot hidden"></div>
+      <p id="rc-media-text" class="rc-text rc-media-text" role="status"></p>
+      <div class="rc-media-btns">
+        <button id="rc-media-play" class="btn btn-primary rc-ok hidden" type="button"></button>
+        <button id="rc-media-close" class="btn rc-ok" type="button">סגירה</button>
+      </div>
+    </div>
+  </div>
+  <div id="rc-msg" class="rc-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="rc-msg-title">
+    <div class="rc-card">
+      <div class="rc-emoji" aria-hidden="true">💌</div>
+      <h2 id="rc-msg-title" class="rc-title">הודעה מההורים</h2>
+      <p id="rc-msg-text" class="rc-text"></p>
+      <button id="rc-msg-ok" class="btn btn-primary rc-ok" type="button">קראתי 👍</button>
+    </div>
+  </div>
+  <div id="rc-ring" class="rc-overlay rc-overlay-ring hidden" role="alertdialog" aria-modal="true" aria-labelledby="rc-ring-title">
+    <div class="rc-card">
+      <div class="rc-emoji rc-emoji-ring" aria-hidden="true">📍</div>
+      <h2 id="rc-ring-title" class="rc-title">הטאבלט כאן!</h2>
+      <p class="rc-text">ההורים מחפשים את הטאבלט</p>
+      <button id="rc-ring-ok" class="btn btn-primary rc-ok" type="button">מצאנו 👍</button>
+    </div>
+  </div>
+  <div id="rc-countdown" class="rc-countdown hidden" role="status" aria-live="polite"></div>
+
   <!-- hidden file input for import -->
   <input id="import-file" type="file" accept="application/json,.json" class="hidden" />
   <!-- v1.0.38: the links file. `.txt,.csv` plus text/plain — a file the parent may have
        saved out of a spreadsheet arrives as CSV, and the importer reads both. -->
   <input id="links-file" type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" />
+  <!-- v1.2.0: a recorded message from the parent (the remote tab). A video or a voice note
+       the parent already has on the phone — the app is handed a finished file. -->
+  <input id="rc-media-file" type="file" accept="video/*,audio/*" class="hidden" />
+  <!-- …or one made right now, with the PHONE'S OWN CAMERA APP (`capture`): the system opens
+       its camera, the person holding the phone presses record, and the app is handed the
+       finished clip. The app holds no camera permission and never sees the lens — which is
+       why this is the ONE capture input the suite admits (test/remote-wiring.test.mjs). -->
+  <input id="rc-media-cam" type="file" accept="video/*" capture="user" class="hidden" />
 
   <script type="module" src="js/app.js"></script>
     <!-- v1.0.26: the app's only non-blocking feedback channel — see ui/toast.js -->

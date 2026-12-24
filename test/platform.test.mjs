@@ -122,3 +122,260 @@ test('shareText under the kiosk lock COPIES instead of announcing a window that 
   withPlugins({ KidsNative: { shareText: async () => {} } });
   assert.equal(await plat.shareText('הודעה'), 'native');
 });
+
+/* ---------------- remote control: device levers (v1.2.0) ---------------- */
+// The six wrappers over KidsNativePlugin's v1.2.0 block. A remote command lands on a
+// child's tablet with no adult in front of it, so every one of them is pinned on the same
+// four things: the SANITIZED argument that crosses the bridge, a missing bridge answering
+// the status quo, a throwing bridge answering the status quo, and junk input.
+//
+// `kids(spy)` builds a KidsNative stub whose methods record their argument — the tests
+// assert on WHAT CROSSED THE BRIDGE, because Capacitor's getInt() answers its default for
+// anything that is not a whole number and the native side would silently do something else.
+const boom = () => { throw new Error('bridge down'); };          // a SYNCHRONOUS throw
+const reject = async () => { throw new Error('bridge rejected'); }; // a rejected promise
+/** Everything that is not a number: each of these coerces to 0 or NaN under Number(). */
+const NOT_A_NUMBER = [null, undefined, '', '   ', 'abc', NaN, Infinity, -Infinity, true, false, {}, [], [7]];
+
+test('deviceStatus hands back the native status object, and null for everything else (v1.2.0)', async () => {
+  const status = {
+    volume: 40, volumeMax: 60, volumeKeysLocked: true, volumeFixed: false, brightness: -1,
+    battery: 81, charging: true, model: 'SM-T290', manufacturer: 'samsung', sdk: 30
+  };
+  let calls = 0;
+  withPlugins({ KidsNative: { getDeviceStatus: async () => { calls += 1; return status; } } });
+  assert.deepEqual(await plat.deviceStatus(), status);
+  assert.equal(calls, 1);
+  // an answer that is not an object is not a status — never hand the caller a string to index
+  for (const junk of [null, undefined, 'ok', 7, true, [status]]) {
+    withPlugins({ KidsNative: { getDeviceStatus: async () => junk } });
+    assert.equal(await plat.deviceStatus(), null, `a ${JSON.stringify(junk)} answer read as a status`);
+  }
+  // a bridge that throws or rejects, an APK built before the method, and no bridge at all
+  for (const bad of [boom, reject]) {
+    withPlugins({ KidsNative: { getDeviceStatus: bad } });
+    assert.equal(await plat.deviceStatus(), null);
+  }
+  withPlugins({ KidsNative: {} });
+  assert.equal(await plat.deviceStatus(), null);
+  withPlugins({});
+  assert.equal(await plat.deviceStatus(), null);
+  delete globalThis.window;
+  assert.equal(await plat.deviceStatus(), null);
+});
+
+test('setDeviceVolume sends a whole 0..100 percent and answers the volume the device reports (v1.2.0)', async () => {
+  const sent = [];
+  withPlugins({ KidsNative: { setVolume: async (o) => { sent.push(o); return { volume: 47 }; } } });
+  // the device's answer is what comes back — under a ceiling it differs from what was asked
+  assert.equal(await plat.setDeviceVolume(80), 47);
+  assert.equal(await plat.setDeviceVolume(42.6), 47);   // rounded: getInt() refuses a fraction
+  assert.equal(await plat.setDeviceVolume('55'), 47);   // a numeric string is a number
+  assert.equal(await plat.setDeviceVolume(140), 47);    // clamped, not refused
+  assert.equal(await plat.setDeviceVolume(-5), 47);
+  assert.equal(await plat.setDeviceVolume(0), 47);      // a real zero IS a request for silence
+  assert.deepEqual(sent, [
+    { percent: 80, force: false }, { percent: 43, force: false }, { percent: 55, force: false },
+    { percent: 100, force: false }, { percent: 0, force: false }, { percent: 0, force: false }
+  ]);
+  // zero is a legitimate answer from the device too — it must not be read as "no answer"
+  withPlugins({ KidsNative: { setVolume: async () => ({ volume: 0 }) } });
+  assert.equal(await plat.setDeviceVolume(0), 0);
+});
+
+test('setDeviceVolume forces only on a literal true — the ceiling override is never an accident (v1.2.0)', async () => {
+  const sent = [];
+  withPlugins({ KidsNative: { setVolume: async (o) => { sent.push(o.force); return { volume: 100 }; } } });
+  await plat.setDeviceVolume(100, { force: true });
+  for (const notTrue of [{ force: 1 }, { force: 'true' }, { force: {} }, {}, undefined, null, 'force', 1]) {
+    // null and non-objects must not REJECT either (a destructured parameter would)
+    assert.equal(await plat.setDeviceVolume(100, notTrue), 100);
+  }
+  assert.deepEqual(sent, [true, false, false, false, false, false, false, false, false]);
+});
+
+test('setDeviceVolume changes NOTHING for junk, and never throws (v1.2.0)', async () => {
+  let calls = 0;
+  withPlugins({ KidsNative: { setVolume: async () => { calls += 1; return { volume: 0 }; } } });
+  for (const junk of NOT_A_NUMBER) {
+    // Number(null) === 0: read naively, a missing percent would MUTE the child's tablet
+    assert.equal(await plat.setDeviceVolume(junk), null, `${String(junk)} was read as a volume`);
+  }
+  assert.equal(calls, 0, 'a junk percent reached the bridge');
+  // the bridge fails, or answers something that is not a volume
+  for (const bad of [boom, reject, async () => null, async () => ({}), async () => ({ volume: '40' }),
+    async () => ({ volume: NaN })]) {
+    withPlugins({ KidsNative: { setVolume: bad } });
+    assert.equal(await plat.setDeviceVolume(50), null);
+  }
+  withPlugins({ KidsNative: {} });
+  assert.equal(await plat.setDeviceVolume(50), null);
+  delete globalThis.window;
+  assert.equal(await plat.setDeviceVolume(50), null);
+});
+
+test('setVolumePolicy: junk and missing fields mean NO policy — never a mute, never a lock (v1.2.0)', async () => {
+  const sent = [];
+  const echo = async (o) => { sent.push(o); return { volume: 30, volumeMax: o.max, volumeKeysLocked: o.lockKeys }; };
+  withPlugins({ KidsNative: { setVolumePolicy: echo } });
+  // a real policy crosses whole and comes back as the device holds it
+  assert.deepEqual(await plat.setVolumePolicy({ max: 40.4, lockKeys: true }),
+    { volume: 30, volumeMax: 40, volumeKeysLocked: true });
+  assert.deepEqual(sent.pop(), { max: 40, lockKeys: true });
+  // 0 is a real ceiling (the parent's "mute"), and a finite overshoot is clamped
+  await plat.setVolumePolicy({ max: 0 });
+  assert.deepEqual(sent.pop(), { max: 0, lockKeys: false });
+  await plat.setVolumePolicy({ max: 250 });
+  assert.deepEqual(sent.pop(), { max: 100, lockKeys: false });
+  await plat.setVolumePolicy({ max: '60', lockKeys: false });
+  assert.deepEqual(sent.pop(), { max: 60, lockKeys: false });
+  // the buttons can be locked with no ceiling at all
+  await plat.setVolumePolicy({ lockKeys: true });
+  assert.deepEqual(sent.pop(), { max: 100, lockKeys: true });
+  // every junk ceiling is NO ceiling (100) — a corrupted call must not silence a tablet
+  for (const junk of NOT_A_NUMBER) {
+    await plat.setVolumePolicy({ max: junk });
+    assert.deepEqual(sent.pop(), { max: 100, lockKeys: false }, `a ${String(junk)} ceiling limited the tablet`);
+  }
+  // only a literal true locks the buttons
+  for (const notTrue of [1, 'true', 'yes', {}, [], null, undefined]) {
+    await plat.setVolumePolicy({ max: 50, lockKeys: notTrue });
+    assert.deepEqual(sent.pop(), { max: 50, lockKeys: false }, `lockKeys ${String(notTrue)} locked the buttons`);
+  }
+  // null and a non-object are "no policy" — and none of them rejects
+  for (const nothing of [null, 'policy', 7, []]) {
+    await plat.setVolumePolicy(nothing);
+    assert.deepEqual(sent.pop(), { max: 100, lockKeys: false }, `${JSON.stringify(nothing)} was read as a policy`);
+  }
+  // …and so is no argument at all (the parameter's own default must be "no policy" too)
+  await plat.setVolumePolicy();
+  assert.deepEqual(sent.pop(), { max: 100, lockKeys: false }, 'a bare call set a policy');
+});
+
+test('setVolumePolicy answers null when the device did not take it, and never throws (v1.2.0)', async () => {
+  for (const bad of [boom, reject, async () => null, async () => 'ok']) {
+    withPlugins({ KidsNative: { setVolumePolicy: bad } });
+    assert.equal(await plat.setVolumePolicy({ max: 40 }), null);
+  }
+  // a partial answer is not padded with invented numbers: unknown stays unknown, and the
+  // lock is true only when the device says exactly that
+  withPlugins({ KidsNative: { setVolumePolicy: async () => ({ volumeMax: '40', volumeKeysLocked: 1 }) } });
+  assert.deepEqual(await plat.setVolumePolicy({ max: 40, lockKeys: true }),
+    { volume: null, volumeMax: null, volumeKeysLocked: false });
+  withPlugins({ KidsNative: {} });
+  assert.equal(await plat.setVolumePolicy({ max: 40 }), null);
+  delete globalThis.window;
+  assert.equal(await plat.setVolumePolicy({ max: 40 }), null);
+});
+
+test('setScreenBrightness dims to a whole 1..100, and everything else hands the screen back (v1.2.0)', async () => {
+  const sent = [];
+  withPlugins({ KidsNative: { setBrightness: async (o) => { sent.push(o); return { brightness: o.percent }; } } });
+  assert.equal(await plat.setScreenBrightness(35.4), true);
+  assert.equal(await plat.setScreenBrightness(1), true);
+  assert.equal(await plat.setScreenBrightness(0.6), true);   // rounds UP into the range
+  assert.equal(await plat.setScreenBrightness(250), true);   // clamped to full
+  assert.equal(await plat.setScreenBrightness('20'), true);
+  assert.deepEqual(sent.splice(0), [{ percent: 35 }, { percent: 1 }, { percent: 1 }, { percent: 100 }, { percent: 20 }]);
+  // -1 is the documented "follow the system"; 0 and every negative mean the same — "dim to
+  // zero" must never be a black screen in a child's hands
+  for (const off of [-1, 0, 0.4, -20, '-1', '0']) {
+    assert.equal(await plat.setScreenBrightness(off), true);
+    assert.deepEqual(sent.pop(), { percent: -1 }, `${String(off)} did not hand the screen back`);
+  }
+  // …and so does junk: the one unsafe reading of a bad value is a screen left dark
+  for (const junk of NOT_A_NUMBER) {
+    assert.equal(await plat.setScreenBrightness(junk), true);
+    assert.deepEqual(sent.pop(), { percent: -1 }, `${String(junk)} was read as a brightness`);
+  }
+});
+
+test('setScreenBrightness says true only when the device applied what was asked (v1.2.0)', async () => {
+  // the device echoes what it applied; a different value, or none, is not "applied"
+  for (const bad of [boom, reject, async () => null, async () => ({}), async () => ({ brightness: 50 }),
+    async () => ({ brightness: '35' })]) {
+    withPlugins({ KidsNative: { setBrightness: bad } });
+    assert.equal(await plat.setScreenBrightness(35), false);
+  }
+  withPlugins({ KidsNative: {} });
+  assert.equal(await plat.setScreenBrightness(35), false);
+  delete globalThis.window;
+  assert.equal(await plat.setScreenBrightness(35), false);
+});
+
+test('speakText is true ONLY when the engine accepted the message (v1.2.0)', async () => {
+  const sent = [];
+  withPlugins({ KidsNative: { speak: async (o) => { sent.push(o); return { ok: true }; } } });
+  assert.equal(await plat.speakText('  בואי לאכול  '), true);
+  assert.deepEqual(sent.splice(0), [{ text: 'בואי לאכול' }]);
+  // "said" on the parent's phone must never mean "probably said": every native refusal —
+  // and every answer that merely LOOKS truthy — is false
+  for (const answer of [{ ok: false, reason: 'no-voice' }, { ok: false, reason: 'no-engine' }, { ok: 'true' },
+    { ok: 1 }, {}, null, undefined, 'ok']) {
+    withPlugins({ KidsNative: { speak: async () => answer } });
+    assert.equal(await plat.speakText('שלום'), false, `${JSON.stringify(answer)} read as spoken`);
+  }
+  for (const bad of [boom, reject]) {
+    withPlugins({ KidsNative: { speak: bad } });
+    assert.equal(await plat.speakText('שלום'), false);
+  }
+  withPlugins({ KidsNative: {} });
+  assert.equal(await plat.speakText('שלום'), false);
+  delete globalThis.window;
+  assert.equal(await plat.speakText('שלום'), false);
+});
+
+test('speakText sends nothing for an empty message, and caps a long one without splitting a character (v1.2.0)', async () => {
+  const sent = [];
+  withPlugins({ KidsNative: { speak: async (o) => { sent.push(o.text); return { ok: true }; } } });
+  for (const empty of ['', '   ', '\n\t', null, undefined, 42, {}, ['שלום']]) {
+    assert.equal(await plat.speakText(empty), false, `${JSON.stringify(empty)} was spoken`);
+  }
+  assert.deepEqual(sent, [], 'an empty message reached the bridge');
+  // the cap (500, the native SPEAK_MAX_CHARS). A message exactly AT it is whole…
+  await plat.speakText('ב'.repeat(500));
+  assert.equal(sent.pop().length, 500, 'a message exactly at the cap was cut');
+  // …and a megabyte must not cross the bridge
+  await plat.speakText('א'.repeat(1200));
+  assert.equal(sent.pop(), 'א'.repeat(500), 'a long message was not cut to the cap');
+  // a surrogate pair straddling the cut is dropped WHOLE — half of one is read out as a
+  // replacement character (and is not valid text to hand an engine at all)
+  await plat.speakText('ג'.repeat(499) + '😀' + 'ד'.repeat(50));
+  const cut = sent.pop();
+  assert.doesNotMatch(cut, /[\ud800-\udbff]$/, 'the cut left half a surrogate pair');
+  assert.equal(cut, 'ג'.repeat(499), 'the cut dropped more than the one straddling pair');
+  // …while a pair that ENDS exactly at the cap is whole and stays
+  await plat.speakText('ה'.repeat(498) + '😀' + 'ו'.repeat(50));
+  assert.equal(sent.pop(), 'ה'.repeat(498) + '😀');
+});
+
+test('stopSpeaking reaches the engine and never throws, with or without a bridge (v1.2.0)', async () => {
+  let stops = 0;
+  withPlugins({ KidsNative: { stopSpeaking: async () => { stops += 1; } } });
+  assert.equal(await plat.stopSpeaking(), undefined);
+  assert.equal(stops, 1);
+  for (const bad of [boom, reject]) {
+    withPlugins({ KidsNative: { stopSpeaking: bad } });
+    assert.equal(await plat.stopSpeaking(), undefined);
+  }
+  withPlugins({ KidsNative: {} });
+  assert.equal(await plat.stopSpeaking(), undefined);
+  delete globalThis.window;
+  assert.equal(await plat.stopSpeaking(), undefined);
+});
+
+test('the device levers resolve the bridge on EVERY call — a plugin that appears later is seen (v1.2.0)', async () => {
+  // platform.js is imported once, long before Capacitor finishes registering plugins; a
+  // wrapper that cached "no bridge" at import would be dead for the whole session.
+  delete globalThis.window;
+  assert.equal(await plat.deviceStatus(), null);
+  assert.equal(await plat.setScreenBrightness(40), false);
+  withPlugins({
+    KidsNative: {
+      getDeviceStatus: async () => ({ volume: 10 }),
+      setBrightness: async (o) => ({ brightness: o.percent })
+    }
+  });
+  assert.deepEqual(await plat.deviceStatus(), { volume: 10 });
+  assert.equal(await plat.setScreenBrightness(40), true);
+});

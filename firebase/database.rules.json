@@ -1,0 +1,130 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "f": {
+      "$fid": {
+        ".read": "$fid.length === 64 && $fid.matches(/^[0-9a-f]+$/)",
+        ".write": "$fid.length === 64 && $fid.matches(/^[0-9a-f]+$/)",
+        "pub": {
+          "dev": {
+            "$dev": {
+              ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && newData.hasChildren(['n', 'c'])",
+              "n": {
+                ".validate": "newData.isString() && newData.val().length === 16"
+              },
+              "c": {
+                ".validate": "newData.isString() && newData.val().length <= 6000"
+              },
+              "$other": {
+                ".validate": false
+              }
+            }
+          },
+          "stat": {
+            "$dev": {
+              ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && newData.hasChildren(['n', 'c'])",
+              "n": {
+                ".validate": "newData.isString() && newData.val().length === 16"
+              },
+              "c": {
+                ".validate": "newData.isString() && newData.val().length <= 6000"
+              },
+              "$other": {
+                ".validate": false
+              }
+            }
+          },
+          "ack": {
+            "$dev": {
+              "$cmd": {
+                ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && $cmd.length === 21 && $cmd.matches(/^c[0-9a-z]+$/) && newData.hasChildren(['n', 'c'])",
+                "n": {
+                  ".validate": "newData.isString() && newData.val().length === 16"
+                },
+                "c": {
+                  ".validate": "newData.isString() && newData.val().length <= 6000"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              }
+            }
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "to": {
+          "$dev": {
+            "cmd": {
+              "$cmd": {
+                ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && $cmd.length === 21 && $cmd.matches(/^c[0-9a-z]+$/) && newData.hasChildren(['n', 'c'])",
+                "n": {
+                  ".validate": "newData.isString() && newData.val().length === 16"
+                },
+                "c": {
+                  ".validate": "newData.isString() && newData.val().length <= 6000"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              }
+            },
+            "want": {
+              "$name": {
+                ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && ($name === 'lock' || $name === 'contain' || $name === 'volmax' || $name === 'dim') && newData.hasChildren(['n', 'c'])",
+                "n": {
+                  ".validate": "newData.isString() && newData.val().length === 16"
+                },
+                "c": {
+                  ".validate": "newData.isString() && newData.val().length <= 6000"
+                },
+                "$other": {
+                  ".validate": false
+                }
+              }
+            },
+            "watch": {
+              ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && newData.hasChildren(['n', 'c'])",
+              "n": {
+                ".validate": "newData.isString() && newData.val().length === 16"
+              },
+              "c": {
+                ".validate": "newData.isString() && newData.val().length <= 6000"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "clk": {
+              ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && newData.isNumber() && newData.val() > now - 5000 && newData.val() < now + 5000"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "sig": {
+          "$session": {
+            "$k": {
+              ".validate": "$session.length === 20 && $session.matches(/^s[0-9a-z]+$/) && $k.length >= 8 && $k.length <= 40 && $k.matches(/^[a-z][0-9a-z]+$/) && newData.hasChildren(['n', 'c'])",
+              "n": {
+                ".validate": "newData.isString() && newData.val().length === 16"
+              },
+              "c": {
+                ".validate": "newData.isString() && newData.val().length <= 24000"
+              },
+              "$other": {
+                ".validate": false
+              }
+            }
+          }
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

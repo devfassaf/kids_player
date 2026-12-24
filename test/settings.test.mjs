@@ -16,7 +16,8 @@ globalThis.localStorage = {
 };
 
 const {
-  getSetting, getSettings, putSetting, getAllSettings, putAllSettings, mergeSettings, mergeSettingEntry, ACCOUNT
+  getSetting, getSettingStrict, getSettings, putSetting, getAllSettings, getAllSettingsStrict, putAllSettings, mergeSettings, mergeSettingEntry,
+  onSettingsWritten, ACCOUNT
 } = await import('../www/js/settings.js');
 
 const e = (v, at) => ({ v, at });
@@ -68,6 +69,150 @@ test('a corrupt or absent document reads as empty rather than throwing', async (
   assert.equal(await getSetting('p1', 'exitLock', false), false);
   store.set('settings', 'null');
   assert.deepEqual(await getAllSettings(), { account: {}, profiles: {} });
+});
+
+test('getSettingStrict: getSetting\'s answer — except that a store which could not be READ rejects (v1.2.0)', async () => {
+  store.clear();
+  await putSetting(ACCOUNT, 'remoteKey', 'k1');
+  await putSetting('p1', 'exitLock', false);
+  assert.equal(await getSettingStrict(ACCOUNT, 'remoteKey', ''), 'k1');
+  assert.equal(await getSettingStrict('p1', 'exitLock', true), false, 'an explicit false is an answer');
+  assert.equal(await getSettingStrict(ACCOUNT, 'never', 'fb'), 'fb');
+  assert.equal(await getSettingStrict('p9', 'exitLock', 'fb'), 'fb', 'a scope that never wrote anything');
+  assert.equal(await getSettingStrict(ACCOUNT, 'never'), null);
+  // a corrupt DOCUMENT was read, and is empty: that is knowledge, not a failure
+  store.set('settings', '{not json');
+  assert.equal(await getSettingStrict(ACCOUNT, 'remoteKey', ''), '');
+  store.set('settings', 'null');
+  assert.equal(await getSettingStrict(ACCOUNT, 'remoteKey', ''), '');
+  store.clear();
+  assert.equal(await getSettingStrict(ACCOUNT, 'remoteKey', ''), '', 'never written at all');
+  // a junk ENTRY reads as the fallback, never a throw
+  store.set('settings', JSON.stringify({ account: { remoteKey: 'junk', pin: null, x: 5 }, profiles: {} }));
+  for (const name of ['remoteKey', 'pin', 'x']) assert.equal(await getSettingStrict(ACCOUNT, name, 'fb'), 'fb', name);
+
+  // ⚠️ THE STORE ITSELF COULD NOT BE READ. getSetting answers "the fallback" — and for the
+  // remote control's family key that answer is a lie that tears a session down. The strict
+  // reader refuses to answer.
+  store.set('settings', JSON.stringify({ account: { remoteKey: { v: 'k1', at: 5 } }, profiles: {} }));
+  globalThis.window = { Capacitor: { Plugins: { Preferences: {
+    get: async () => { throw new Error('bridge gone'); }, set: async () => {}
+  } } } };
+  try {
+    await assert.rejects(() => getSettingStrict(ACCOUNT, 'remoteKey', ''), /bridge gone/);
+    assert.equal(await getSetting(ACCOUNT, 'remoteKey', 'fb'), 'fb', 'the kind reader still answers');
+    assert.deepEqual(await getAllSettings(), { account: {}, profiles: {} });
+  } finally { delete globalThis.window; }
+  assert.equal(await getSettingStrict(ACCOUNT, 'remoteKey', ''), 'k1', 'and the store is read again once it answers');
+});
+
+test('getAllSettingsStrict: the whole document — and a store that could not be READ rejects, where getAllSettings answers "empty" (v1.2.0)', async () => {
+  // For whoever ACTS on the whole document: the Drive push builds the backup from it, the
+  // Drive apply merges a peer's into it, the parent gate asks it whether a code exists.
+  store.clear();
+  await putSetting(ACCOUNT, 'pin', 'hash');
+  await putSetting('p1', 'exitLock', true);
+  assert.deepEqual(await getAllSettingsStrict(), await getAllSettings());
+  assert.equal((await getAllSettingsStrict()).account.pin.v, 'hash');
+  assert.equal((await getAllSettingsStrict()).profiles.p1.exitLock.v, true);
+  // a document that was READ and is not JSON is empty: that is knowledge, not a failure
+  store.set('settings', '{not json');
+  assert.deepEqual(await getAllSettingsStrict(), { account: {}, profiles: {} });
+  store.set('settings', 'null');
+  assert.deepEqual(await getAllSettingsStrict(), { account: {}, profiles: {} });
+  store.clear();
+  assert.deepEqual(await getAllSettingsStrict(), { account: {}, profiles: {} }, 'never written at all');
+  // the store itself could not be read
+  store.set('settings', JSON.stringify({ account: { pin: { v: 'hash', at: 5 } }, profiles: {} }));
+  globalThis.window = { Capacitor: { Plugins: { Preferences: {
+    get: async () => { throw new Error('bridge gone'); }, set: async () => {}
+  } } } };
+  try {
+    await assert.rejects(() => getAllSettingsStrict(), /bridge gone/);
+    assert.deepEqual(await getAllSettings(), { account: {}, profiles: {} }, 'the kind reader still answers');
+  } finally { delete globalThis.window; }
+  assert.equal((await getAllSettingsStrict()).account.pin.v, 'hash', 'and it is read again once the store answers');
+});
+
+test('a write over a store that could not be READ is refused — it never replaces every setting with one (v1.2.0)', async () => {
+  // putSetting reads the whole document, changes one entry and writes the whole document
+  // back. Read through the forgiving reader, a store that THREW came back as "no settings"
+  // — and the write that followed left exactly one entry: the parent code and the family
+  // key were gone, on the say-so of a bridge that was not ready.
+  store.clear();
+  const doc = JSON.stringify({
+    account: { remoteKey: { v: 'k1', at: 5 }, pin: { v: 'hash', at: 6 } },
+    profiles: { p1: { exitLock: { v: true, at: 7 } } }
+  });
+  store.set('settings', doc);
+  const written = [];
+  globalThis.window = { Capacitor: { Plugins: { Preferences: {
+    get: async () => { throw new Error('bridge gone'); },
+    set: async ({ key, value }) => { written.push(key); store.set(key, value); }
+  } } } };
+  try {
+    await assert.rejects(() => putSetting('p1', 'autoplay', true), /bridge gone/);
+    await assert.rejects(() => putSetting(ACCOUNT, 'remoteKey', ''), /bridge gone/);
+    assert.deepEqual(written, [], 'nothing was written');
+  } finally { delete globalThis.window; }
+  assert.equal(store.get('settings'), doc, 'the stored document is untouched');
+  // …and once the store answers, the same write is one entry more — not one entry
+  await putSetting('p1', 'autoplay', true);
+  const all = await getAllSettings();
+  assert.equal(all.account.remoteKey.v, 'k1');
+  assert.equal(all.account.pin.v, 'hash');
+  assert.equal(all.profiles.p1.exitLock.v, true);
+  assert.equal(all.profiles.p1.autoplay.v, true);
+  // a document that was READ and is not JSON is still replaced: it is gone either way
+  store.set('settings', '{not json');
+  await putSetting(ACCOUNT, 'pin', 'h2');
+  assert.deepEqual(Object.keys((await getAllSettings()).account), ['pin']);
+});
+
+test('a write is stamped LATER than the entry it replaces, whatever this device\'s clock says (v1.2.0)', async () => {
+  // A peer whose clock was a day ahead wrote the entry. Last-writer-wins by `at` then made
+  // every honest write here lose to it — for the family key, a "reset pairing" that the next
+  // backup pull silently undid.
+  store.clear();
+  const future = Date.now() + 86400000;
+  store.set('settings', JSON.stringify({
+    account: { remoteKey: { v: 'old', at: future } }, profiles: { p1: { exitLock: { v: true, at: future } } }
+  }));
+  await putSetting(ACCOUNT, 'remoteKey', 'new');
+  await putSetting('p1', 'exitLock', false);
+  const all = await getAllSettings();
+  assert.deepEqual(all.account.remoteKey, { v: 'new', at: future + 1 });
+  assert.deepEqual(all.profiles.p1.exitLock, { v: false, at: future + 1 });
+  // …so the merge every device runs keeps the NEW value against the stale future one, both ways
+  assert.equal(mergeSettingEntry('remoteKey', all.account.remoteKey, e('old', future)).v, 'new');
+  assert.equal(mergeSettingEntry('remoteKey', e('old', future), all.account.remoteKey).v, 'new');
+
+  // an ordinary write — the old entry is in the past — is stamped by the clock, as ever…
+  store.clear();
+  const before = Date.now();
+  await putSetting(ACCOUNT, 'pin', 'a');
+  const first = (await getAllSettings()).account.pin.at;
+  assert.ok(first >= before && first <= Date.now());
+  // …and two writes inside one millisecond still ORDER
+  await putSetting(ACCOUNT, 'pin', 'b');
+  const second = (await getAllSettings()).account.pin.at;
+  assert.ok(second > first && second <= Date.now() + 1, first + ' → ' + second);
+
+  // a junk stamp on the old entry is not a time, and a junk entry is not an entry
+  for (const at of ['soon', null, {}, [], true]) {
+    store.set('settings', JSON.stringify({ account: { pin: { v: 'x', at } }, profiles: {} }));
+    const t0 = Date.now();
+    await putSetting(ACCOUNT, 'pin', 'y');
+    const got = (await getAllSettings()).account.pin.at;
+    assert.ok(got >= t0 && got <= Date.now() + 1, JSON.stringify(at) + ' → ' + got);
+  }
+  store.set('settings', JSON.stringify({ account: { pin: 'junk' }, profiles: {} }));
+  await putSetting(ACCOUNT, 'pin', 'z');
+  assert.equal((await getAllSettings()).account.pin.v, 'z');
+  // a first write into a profile that has no bag yet
+  store.clear();
+  await putSetting('p7', 'bgPlay', true);
+  assert.equal((await getAllSettings()).profiles.p7.bgPlay.v, true);
 });
 
 /* ---------------- merge ---------------- */
@@ -257,4 +402,105 @@ test('getSettings: several names, one storage read, getSetting semantics per nam
   // empty/missing name lists are harmless
   assert.deepEqual(await getSettings('p1', [], false), {});
   assert.deepEqual(await getSettings('p1', undefined, false), {});
+});
+
+/* ---------------- "the settings were just written" (v1.2.0) ---------------- */
+// The remote control's family key is one of these settings, and a NEW key can arrive with
+// any write — a toggle here, a Drive pull applying another device's document. The engine
+// is told through this one notification; before these tests nothing ever ran it.
+
+test('onSettingsWritten: told once per write, by EITHER writer, with nothing — and only after the store holds the new value', async () => {
+  store.clear();
+  const seen = [];
+  const off = onSettingsWritten((...args) => { seen.push({ args: args.length, stored: store.get('settings') }); });
+  try {
+    await putSetting('p1', 'exitLock', true);
+    assert.equal(seen.length, 1, 'one write, one notification');
+    assert.equal(seen[0].args, 0, 'a listener is handed the document — and with it the family key');
+    assert.equal(JSON.parse(seen[0].stored).profiles.p1.exitLock.v, true, 'the listener was told BEFORE the store held the value: what it reads back is the old one');
+
+    // the other writer: a whole document, the way a Drive pull applies one
+    await putAllSettings({ account: { remoteKey: { v: 'k', at: 5 } }, profiles: {} });
+    assert.equal(seen.length, 2, 'a pulled document is a write nobody was told about');
+    assert.equal(JSON.parse(seen[1].stored).account.remoteKey.v, 'k');
+
+    // reads tell nobody
+    await getSetting('p1', 'exitLock', false);
+    await getAllSettings();
+    await getAllSettingsStrict();
+    assert.equal(seen.length, 2, 'a read was announced as a write');
+  } finally { off(); }
+});
+
+test('onSettingsWritten: a listener can neither FAIL a write, nor DELAY it, nor silence the listeners after it', async () => {
+  store.clear();
+  let after = 0;
+  const offs = [
+    onSettingsWritten(() => { throw new Error('a listener\'s own trouble'); }),
+    onSettingsWritten(() => new Promise(() => {})), // never settles: a write must not wait for it
+    onSettingsWritten(() => { after += 1; })
+  ];
+  try {
+    await putSetting(ACCOUNT, 'pin', 'hash-1');
+    assert.equal(await getSetting(ACCOUNT, 'pin', ''), 'hash-1', 'a throwing listener cost the write');
+    assert.equal(after, 1, 'the listener after the one that threw was never told');
+    await putAllSettings({ account: {}, profiles: {} });
+    assert.equal(after, 2);
+  } finally { offs.forEach((off) => off()); }
+});
+
+test('onSettingsWritten: the returned function unsubscribes THAT listener; a non-function subscribes nothing; one added mid-notification waits for the next write', async () => {
+  store.clear();
+  let a = 0;
+  let b = 0;
+  let late = 0;
+  const offA = onSettingsWritten(() => { a += 1; });
+  const offB = onSettingsWritten(() => { b += 1; });
+  for (const junk of [null, undefined, 'fn', 7, {}]) {
+    const off = onSettingsWritten(junk);
+    assert.equal(typeof off, 'function', 'a caller that unsubscribes what it never subscribed must not throw');
+    off();
+  }
+  await putSetting('p1', 'autoplay', true); // (a non-function in the list would have thrown inside — and been swallowed — so count instead)
+  assert.deepEqual([a, b], [1, 1]);
+
+  offA();
+  offA(); // twice is once
+  await putSetting('p1', 'autoplay', false);
+  assert.deepEqual([a, b], [1, 2], 'unsubscribing one listener silenced another — or none');
+
+  // a listener that subscribes another: the new one hears the NEXT write, not this one
+  // (walking the live list would call it now — and a listener that adds one each time
+  // would never let the write return)
+  const offs = [];
+  const offAdder = onSettingsWritten(() => { offs.push(onSettingsWritten(() => { late += 1; })); });
+  await putSetting('p1', 'autoplay', true);
+  assert.equal(late, 0, 'a listener added during a notification was told about the write that added it');
+  offAdder();
+  await putSetting('p1', 'autoplay', false);
+  assert.equal(late, 1);
+  offB();
+  offs.forEach((off) => off());
+  await putSetting('p1', 'autoplay', true);
+  assert.deepEqual([a, b, late], [1, 4, 1], 'somebody is still listening after everyone left');
+});
+
+test('onSettingsWritten: a write that did NOT happen tells nobody', async () => {
+  store.clear();
+  await putSetting(ACCOUNT, 'pin', 'hash-1');
+  let told = 0;
+  const off = onSettingsWritten(() => { told += 1; });
+  // the store cannot be read: putSetting refuses (it would replace every setting with one)
+  globalThis.window = { Capacitor: { Plugins: { Preferences: {
+    get: async () => { throw new Error('bridge gone'); },
+    set: async () => { throw new Error('must not be reached'); }
+  } } } };
+  try {
+    await assert.rejects(putSetting(ACCOUNT, 'pin', 'hash-2'));
+    assert.equal(told, 0, 'a refused write was announced: the engine would re-read a key that did not change — or tear a session down over a store it cannot read');
+    // …and a store that refuses the WRITE itself: the document did not change either
+    globalThis.window.Capacitor.Plugins.Preferences.get = async () => ({ value: null });
+    await assert.rejects(putAllSettings({ account: {}, profiles: {} }));
+    assert.equal(told, 0, 'a failed write was announced as written');
+  } finally { delete globalThis.window; off(); }
 });

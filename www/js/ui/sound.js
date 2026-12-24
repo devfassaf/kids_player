@@ -1,4 +1,5 @@
-// ui/sound.js — the gift-unwrap jingle (F9). Web Audio SYNTHESIS, not a bundled file:
+// ui/sound.js — the gift-unwrap jingle (F9) and, since v1.2.0, the "find the tablet"
+// siren. Web Audio SYNTHESIS, not a bundled file:
 // the project deliberately ships zero binary assets, and file decode via the
 // https://localhost scheme has real failure modes for a decorative sound.
 // The AudioContext is created lazily INSIDE the tap handler (autoplay policy) and
@@ -60,4 +61,50 @@ export function playUnwrap() {
     noise.connect(hp).connect(ng).connect(master);
     noise.start(t0 + 0.05);
   } catch { /* decorative */ }
+}
+
+/* ---------------- "find the tablet" (v1.2.0) ---------------- */
+// A parent's phone asks this tablet to make itself heard (remote control, the `ring`
+// command). A two-tone siren rather than a pleasant chime, on purpose: it has to be found
+// under a cushion, in another room, over a cartoon.
+//
+// THE WHOLE SOUND IS SCHEDULED UP FRONT on the audio clock — every tone change and the stop —
+// so it keeps time and ENDS BY ITSELF even if this page's timers are throttled or the code
+// that started it never runs again. A siren that needs a second call to fall silent is a
+// siren that can get stuck on.
+let ring = null; // { osc, gain } of the siren sounding now
+
+/** Sound the siren for `ms` (bounded 1..60 s). → true when a tone was actually started. */
+export function playRing(ms = 10000) {
+  stopRing();
+  try {
+    const c = ensureCtx();
+    if (!c) return false;
+    const total = Math.min(60, Math.max(1, (Number(ms) || 0) / 1000));
+    const gain = c.createGain();
+    gain.gain.value = 0.85;
+    gain.connect(c.destination);
+    const osc = c.createOscillator();
+    osc.type = 'square';
+    const t0 = c.currentTime;
+    for (let t = 0, i = 0; t < total; t += 0.45, i++) osc.frequency.setValueAtTime(i % 2 ? 660 : 990, t0 + t);
+    osc.connect(gain);
+    osc.onended = () => {
+      try { gain.disconnect(); } catch {}
+      if (ring && ring.osc === osc) ring = null;
+    };
+    osc.start(t0);
+    osc.stop(t0 + total);
+    ring = { osc, gain };
+    return true;
+  } catch { ring = null; return false; }
+}
+
+/** Silence the siren now. Safe to call when nothing sounds. */
+export function stopRing() {
+  const r = ring;
+  ring = null;
+  if (!r) return;
+  try { r.osc.stop(); } catch {}
+  try { r.gain.disconnect(); } catch {}
 }

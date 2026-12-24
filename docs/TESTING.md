@@ -1,6 +1,6 @@
 # How this app is tested — and what the tests cannot see
 
-`npm test` is ~402 node tests and it is the fastest, cheapest signal in the project. It is
+`npm test` is ~1150 node tests and it is the fastest, cheapest signal in the project. It is
 also **not sufficient**, and this file exists because that gap has bitten repeatedly: in the
 v1.0.25/v1.0.26 work, **four real bugs shipped past a fully green suite** and were caught by
 driving the app in a browser.
@@ -17,9 +17,13 @@ Read this before adding a feature, and before believing a green run.
 | Parsers | `classify.js`, `csv.js`, `ytrss.js`, `sync2.parseSourceRows` | Fed the exact strings the field produces. |
 | CRDT merges | `drive.js`, `settings.js` | Commutativity **and** idempotence, always. |
 | Wiring | `invariants.test.mjs` | Source-level pins: the tested core is the LIVE one. |
+| Remote control (v1.2.0) | `remotelogic.js`, `remotecrypto.js`, `rtdb.js`, `remote.js`, `medialogic.js`, `drivemedia.js` | The one feature whose whole PIPELINE runs in node — two real engines against an emulator, and the recorded message's Drive door against an in-memory Drive. See below. |
 
 **No DOM. No IndexedDB. No network.** There is no jsdom and no `fake-indexeddb`, deliberately
-— the suite stays fast and dependency-free. The cost is section 2.
+— the suite stays fast and dependency-free. The cost is section 2. (One deliberate exception:
+a single loopback socket in `rtdb.test.mjs`, which proves that the database emulator's HTTP
+face — the one `npm run serve` mounts — keeps streaming after its first event and releases
+a client that dropped.)
 
 ### The two rules for a new test
 
@@ -43,6 +47,145 @@ assert.match(fn, /planAutoplay\(/, 'app.js re-implements the decision inline');
 
 Match **call shapes**, never prose — several of these tests describe the bug they prevent in
 a comment that names the very function or endpoint being banned.
+
+### Remote control (v1.2.0) — the one feature whose whole pipeline runs in node
+
+Everything `remote.js` touches is injected, so the suite can do here what it can do nowhere
+else: run **two real engines** (a phone and a tablet) with the **real transport** (`rtdb.js`)
+and the **real cipher** (`remotecrypto.js`) against an in-process database emulator
+([tools/fake-rtdb.mjs](../tools/fake-rtdb.mjs)) that enforces the shipped rules file.
+The recorded message's Drive door (`drivemedia.js`) is built the same way — `fetch`, the
+token, the clock and the timers are handed in — so every request it can make runs against
+an in-memory Drive inside its own test file.
+
+| File | What it proves |
+|---|---|
+| `remotelogic.test.mjs` | every pure rule: ids and paths (a hostile id can never steer a path), the readers re-normalizing every value, `commandVerdict` (life, future tolerance, handled ids, the replay floor), wants (last-writer-wins, stale, future), the lock/containment plans, `commandGate`, the catalogs, the texts — and the small decisions the app's handlers are built on: `transportPlan` (a parent's pause under a card), `remoteLockStarted` / `armedAfterRest` (the tablet rested), `siteReturnPlan` (the website a card closed), `failureCode` (a handler's word is not an answer), `fixedVolumeRefuses`, `dimLevel`, `linkText`, `urlResultText` (an address saved OR removed that the backup did not take says so — the other devices were not told), `ringLeftover` (the level a siren that never ended still owes — put back only downward) — and for the parent's cards `cardHoldPlan` / `overlayResume` (EVERY card silences a playing video; a dismissed card restarts only the video the cards paused, never a person's pause) and the `media` command's value (one Drive file id and nothing that could steer a URL) |
+| `remotecrypto.test.mjs` | the cipher's properties, each stated as the attack it stops: an envelope opens only at its own node, one flipped bit is rejected, junk is "not from the family" and never a throw; every receipt, standing request and ordinary command seals to ONE size (the padding buckets) |
+| `rtdb.test.mjs` | the transport (timeouts, the POST-override fallback — for a refused write and for one that timed out, a non-JSON 200, a body read only up to its ceiling, SSE and every way a stream ends), what a TYPED database address asks for (`typedDbUrl`: a blank field — also one holding only spaces — is "back to the build's own", anything else must be a usable address) **and that the shipped `database.rules.json` and the emulator describe the same tree**, key-shape rules included: one schema is derived from the rules file, one from the emulator, and they must be equal — the emulator is evidence about Firebase only as long as that test holds |
+| `remote.test.mjs` | the pipeline, phone → tablet → phone: sent / executed / receipt; late commands; freshness on the server's clock; the same press twice; **everything a stranger who knows the address can try** (noise, replay, a command moved to another device, a planted clock, an old card or status put back — also after junk, a delete, the tab left or the app in the background — a standing request rolled back, a registry filled with junk); two families on one database; switched off = silent; a restart; leases and the 20s heartbeat — a tab opened and closed in one breath is not watched, and "I am watching" is said again the moment the clock is measured; the background; the polling fallback; a flooded inbox and its recovery; **the clock**: nothing judged, answered or announced before THIS session measured it, a wall clock set back and forward under a running session, the retry pace; **receipts**: owed until written, across a dead network, a dead session and a restart, and never written twice; standing requests one write at a time, a look before a late write, "sent but not confirmed"; an unreadable store is not an empty one; `diagnose()` green on the shipped rules and red on an open database or on rules that do not enforce names |
+| `remotehost.test.mjs` | the family key's ONE home, **run** (until the third review it was pinned as text only): a key is minted only with a backup that was read and a store that could be — never beside a key that is there; enabling again adopts; a key that arrives with a settings write reaches the running engine with no call site involved, and a store that cannot be read is not "the feature was switched off"; a reset mints a new key and empties the mailbox the family leaves, a stranger's leftovers included; switching off removes the key for everyone; an address that is not one changes nothing; a CHANGED address is a new engine — in place when the write answers — the same address is not, and one that arrives with a settings write builds its engine by itself (which is what tells an open tab to read its address form again). One module, one engine: the file's tests are a sequence |
+| `medialogic.test.mjs` | the recorded message's pure rules: what may be sent (a video or a sound recording, not empty, at most 64 MB) and what a file is taken for — its TYPE first, its extension only when the type says nothing; the name and the ONE tag a recording carries (never the backup's); the two text ends of a one-request upload (no header can be forged through a file name); which address may be sent the bytes (Drive's own upload endpoint, nothing else); every way Drive answers an upload — "full" told apart from a rate limit; what the tablet accepts as "a recording this app made"; what the phone is told; the card in every phase, a clip shown as a voice message where its picture cannot be decoded, where a TV remote's OK lands; a transfer's wait growing with its size; **and the retention plan** — a file is named for deletion only if EVERY condition holds (the tag, the name prefix, none of the backup's tags, older than the cutoff by Drive's own stamp, not the backup's id), checked in the plan itself and never left to the search |
+| `drivemedia.test.mjs` | the Drive door against an in-memory Drive that records every request: one request up to 5 MB, a session above it — a session Drive did not open is never sent to, an address that is not Drive's never gets the bytes, an unreadable address costs a slower upload and not the feature, a failed session is not a second upload; what may not be sent is refused before anything leaves the device; the type that was judged and the tag that was promised; **every wait is bounded** — a token that never arrives, a call that never answers, a body that stalls half-way, and `info`'s ONE deadline for the token and the question together; `download` — only a `200` is the file, the whole of it, under the type Drive holds, and a transfer the caller gave up ends at once; the round trip (what one device uploads is what another plays); and **the sweep** — old recordings go, the backup, the young and the untagged stay; a list that NAMES the backup still cannot make it delete the backup; NOTHING is removed when the backup's id could not be read, when there is no clock to measure from, when the list could not be read or after a dead line; only a real removal is counted |
+| `remote-wiring.test.mjs` | the DOM/app wiring node cannot run, pinned at source level (25 guards): the handlers, the gates, the foreground rule, the release-on-device promise, the cards (fullscreen left, the website viewer closed and returned, the siren's level put back exactly once — also when the app is closed from the phone mid-siren, and at the next launch when it died under one; **every** card pauses the video, the count to the next video and the play nudge wait under one, a video that ended is not held, nothing plays under the siren, a written message ends the voice of the one before it), the three cards' ONE stacking order and what the TV remote, BACK and the focus do with it, the lock (drawn over nothing, re-asserted after a launch, stamped as a rest where it is written), the parent tab's texts, the recorded message from end to end (the tablet only PLAYS a file the family's own Drive vouches for; ONE Drive door, never a consent screen on a child's tablet, only the phone uploads or deletes; the picker opened by a person's press, the send refused BEFORE anything is uploaded, the sweep only after the upload arrived, a download given up with its card), the tab's two fields for the family's ONE database address (one `saveUrl`, one answer on screen; the advanced forms read again once per visit and the address form with every engine the host builds — never over text being typed, and a field that was only tapped is not one; answers gone with the tab, with a section that left the screen and with the address they were given for) — **and that nothing under `www/js` can capture a camera, a microphone, a location or the screen**: the page's single `capture` input (the door to the phone's own camera app) is pinned whole, and so is the list of the page's four file pickers |
+| `remote-native.test.mjs`, `platform.test.mjs` | the native half as text (both java copies) and the `platform.js` wrappers |
+
+**Every guard was proven red on a planted regression** — 2010 plants on the JS side:
+681 for the wiring guards, 189 for the rest, and eight MUTATION SWEEPS — 74 mutants of the
+security rules themselves (each freshness, replay, binding and cipher rule removed or
+loosened in turn), 29 of the transport, the rules file and the emulator, and — after the
+independent review — 220 of the ENGINE (every statement the review's fixes added or
+moved), 149 of the fixes outside it (the settings store, the parent gate, the Drive
+document, the key-shape rules) and 129 of the tablet-side handlers and their pure helpers;
+then, for the recorded message, 315 of its pure rules (`medialogic.js`), 164 of its Drive
+door (`drivemedia.js`) and 60 of what it added to `remotelogic.js`; plus 750 on the
+native side (650 for the java, the manifest and the bridge as text, 100 for the
+`platform.js` wrappers). The sweeps earned their keep. In the first two **the
+product code was right in all 18 mutants that first survived, and the TESTS were not** — a
+desired state a sibling tablet could have opened, noise that would have been answered with
+a receipt, a command judged before the clock was measured: each would have stayed green on
+the day it broke. The engine sweep was worse news and better value: **74 of its first 205
+mutants survived** — whole rules the review had just added (the clock gate on a receipt,
+the owed-receipt store, the flood recovery) could be deleted with every test green. Each
+survivor became a test that fails on it, or a line that was deleted because nothing could
+tell it was there. The sweep outside the engine left 10 of 148 standing: eight rules a test
+only walked past (a flooded answer's connection never let go; a stream that had only
+breathed counted as open; a node literally named `$dev` admitted by the emulator) and two
+EQUIVALENT mutants — a check repeated one call above the check that already refuses, a
+guard on a value that is only ever copied to nothing — which were deleted.
+
+The recorded message was swept the same way, module by module, and the pattern held:
+**55 of the first 322 mutants of its pure rules survived, and 26 of the 168 of its Drive
+door.** Most were rules a test only walked past — a download that would have taken a
+`403`'s body for the recording when it happened to be the right length, the sweep's
+question going on the wire unencoded, a timer that was never cleared, an upload answering
+without the stamp the sweep measures from. Each became a test. The others were
+conditions nothing could tell were there (a refusal for "no kind" beside the refusal for
+"no type", when the two readers refuse together), and those were **deleted, not
+pinned**: an equivalent mutant is a line of code that does nothing. Of the 60 mutants of
+what the feature added to `remotelogic.js` nine survived, and two of those were neither a
+weak test nor dead code but **a number nobody could ever observe**: the `media`
+command's same-press window (5 s) could never join two sends — every send uploads a NEW
+file, so no two carry the same value — while the parent's list of windows promised one.
+It is 0 now, and a test says why. ⚠️ And one mutant was red for the wrong reason: it
+**did not parse**. A mutant that is a syntax error fails every test and proves nothing
+about the rule it was meant to break — so every mutated JavaScript source of every suite
+is now parsed before it counts (1,989 of them). That pass found three more, among the
+oldest wiring plants — an `await` in a function that is not `async`, a second top-level
+declaration of one name; a source-level guard reads text and never noticed — and each
+was rewritten as a mutant that parses and stops on the same guard. None is a syntax
+error now. (The native plants mutate the java and the manifest as TEXT, for guards that
+read text; nothing compiles them.)
+
+**A third review, once the feature was complete, added 20 tests and 134 plants** — and
+its first finding was a hole in a rule the suite already "covered". A status or a card
+only moves forward, and every test of that rule put the old envelope back over the NEW
+one. Junk first, a delete first, the tab closed first, the app in the background first —
+and the same replay was news, because each of them emptied what the rule compared
+against. **A rule is tested when its test comes at it through every door that empties
+what the rule remembers**, not through the one door the rule was written with in mind.
+The same review found the one module nothing had ever RUN: `remotehost.js`, the family
+key's only writer, was pinned as text by the wiring guards and simply absent from
+`node --test --experimental-test-coverage` — which lists the files the suite LOADED, so
+a file missing from it has no executed test at all. Read that report for what is absent,
+not only for low percentages. Its plants deleted two equivalent conditions, and one
+survivor taught the third lesson: the reset's own engine refresh could be removed with
+the suite green, because its test WAITED for the new mailbox — and a settings write
+brings the engine there by itself 50 ms later. **A test that waits for an outcome cannot
+tell which of two layers produced it**; that one now looks at the moment the call
+answers.
+
+⚠️ **"Equivalent" is a claim about the caller's world — measure that world before deleting
+the line.** A third surviving mutant was the trim in `writeRemoteDbUrl`, and it was
+deleted as equivalent: both callers are `type=url` inputs, `normalizeDbUrl` trims again,
+and the HTML standard says such an input strips its value. It does — a value set by
+SCRIPT. What a person TYPED keeps its spaces (probed in Chromium: `execCommand
+('insertText')` into the field, read back before and after blur), so a field cleared
+down to one stray space would have been answered "not a usable address" instead of
+going back to the build's own database. No test could have said so: the only test that
+shows it clears the family's address, and the host then runs on the BUILD's database —
+a real one, named in a gitignored file no test may depend on. When a line is unkillable
+because its test would leave the sandbox, the answer is neither "delete it" nor "leave
+it unpinned": move the decision into a pure rule (`rtdb.typedDbUrl`) that node can ask
+directly, and pin by source that the host only obeys it.
+
+⚠️ **Run a new test side by side with itself before trusting it.** Two of that review's
+tests were flaky: each asserted AT ONCE something the cipher finishes a moment later —
+WebCrypto works off the main thread, so "the snapshot arrived" is not yet "its cards are
+open", and "the phone wrote the lease" is not yet "the tablet read it". One failed once
+in six runs. The other was green in forty runs alone and red once in 72 with twelve
+copies running together (`for i in 1..12; node --test test/x.test.mjs &`) — and once in
+five runs of the whole `npm test`. Both now WAIT for the thing they assert (120 parallel
+runs of the two files and twelve parallel runs of the whole suite: green). A positive
+assertion that follows an `until(...)` on a different fact is the shape to look for. And
+the same last pass found that a FIX had quietly broken four older plants — an `else`
+added after a statement turned every plant that inserted a line there into a syntax
+error, still red on the right guard because a guard reads text — which is why the parse
+pass over every suite (2,123 mutated sources now) is run again after the last change,
+not only when plants are written.
+
+A last audit asked the opposite question of the wiring guards: not "is every plant caught"
+but **"has every assertion ever been the one that failed?"** 41 had not. 40 plants now stop
+on exactly those lines, and one lookup that could not fail (the match above it pinned the
+same text) stopped pretending to be a guard. The guards written after that audit (the
+recorded message, the cards) were planted the strict way from the start — every plant
+names the assertion it must stop on — and the audit was run again over all of them. It
+found one more: a guard that stood BELOW an anchored match of the same function's whole
+body (the siren's pause is never marked as the child's own) could not be the assertion
+that fails — the match above it refused first. It moved above the match, the order the
+hold function's two guards already had, and no assertion is left that has never been
+the one that failed. When you add a rule to this feature, mutate
+the rule before you trust its test — and when a mutant survives, first ask whether the rule
+is real.
+
+⚠️ **What this suite still cannot see**, on top of section 2: the REAL Firebase endpoint
+(the emulator is our reading of the documentation — the in-app self-check is what proves a
+real project), the WebView's own streaming `fetch`, the REAL Drive as that `fetch` meets
+it (cross-origin from `https://localhost`: the upload session's `Location`, the redirect
+behind `alt=media` — the in-memory Drive is our reading of Google's documentation), what a
+device can decode and whether it may start a sound by itself, and everything native
+(volume, brightness, speech, screen pinning, the phone's camera app). Those are the
+device checklist's.
 
 ---
 
@@ -96,6 +239,138 @@ for anything destructive, and purge it afterwards.
 - Modules are live: `await import('/js/plan.js')` gives you the same instance the app uses,
   so you can call pure helpers against real data.
 - Leave the sandbox as you found it. Record the counts before you start.
+
+### Remote control in the browser (v1.2.0) — two origins are two devices
+
+`npm run serve` also mounts the database emulator at `/__rtdb` (in memory — a restart forgets
+everything — and it enforces the shipped rules). A "device" is one origin's storage, so a
+phone and a tablet are two ports:
+
+```bash
+npm run serve                 # window A → http://localhost:5173  (and it hosts the emulator)
+PORT=5174 npm run serve       # window B → http://localhost:5174
+```
+
+1. In BOTH: parent screen → שליטה מרחוק → paste `http://localhost:5173/__rtdb` (the SAME
+   emulator — B's own `/__rtdb` is a different database) → "שמירת הכתובת". Plain `http` is
+   accepted for loopback only.
+2. The family key normally travels in the Drive backup. With no Drive, pair the two by hand
+   — **dev only, with a throwaway key**:
+   ```js
+   (await import('/js/remotecrypto.js')).newFamilyKey()        // once, in A — copy the result
+   // then in BOTH windows:
+   const s = await import('/js/settings.js'); await s.putSetting(s.ACCOUNT, 'remoteKey', '<the key>')
+   ```
+   The engine re-reads the key when the setting is written. (The switch-on / adopt /
+   reset-pairing flows themselves need a Drive — a real one, or one stubbed at `fetch`.)
+3. Mark A "זה מכשיר של הורה", keep its remote tab open, and drive B from it.
+
+- **A hidden tab IS a backgrounded app** — the engine closes its stream on
+  `visibilitychange` — so the "tablet" must stay visible: two windows side by side, never two
+  tabs of one window.
+- `KidsNative` does not exist in a browser: volume, brightness and speech answer `native`
+  ("לא בוצע — …") unless the bridge is stubbed. `exit` reloads the page.
+- What the browser run of v1.2.0 covered, end to end through the real tab: naming and the
+  parent switch, forget, reset pairing, off/on, every command, the countdown lock and its
+  release on the device with the code, app/folder containment, the play picker, the volume
+  ceiling / ring / message / dimming against a stubbed bridge, the local release, the
+  self-check (12 rows), the activity log, and the same-press window.
+- **The recorded message in the browser** needs two things a browser does not have: a
+  Drive and a token. The run used a throwaway in-memory stand-in for Drive on a third
+  port — ONE "account" for both windows (the backup file, one-request and session
+  uploads, `alt=media`, removal, and switches for each failure and delay) — with each
+  page's `fetch` pointed at it in place of `https://www.googleapis.com`, a stubbed bridge
+  that hands out a token (or none, or never answers), and a synthetic clip and voice
+  note made in the TEST PAGE (never a real camera or microphone, and never under
+  `www/js` — the suite fails on a capture API there). The stand-in is not kept in the
+  repo; `drivemedia.test.mjs` carries its own for node. What that run covered, through
+  the real tab and the real cards: choose → upload → card → ▶ → "🔁 שוב", and "play at
+  once"; a voice note; a clip degraded to sound only; the camera button reaching the
+  `capture` input; every card pausing the video and the last one releasing it; the siren
+  over a playing video and the backstop for one started under it; the count to the next
+  video standing still under a card, and a video that ended not being "carried on" by a
+  card's dismissal; the three cards stacked (BACK three times, ▶ inert under the siren);
+  one sound, both ways; a file chosen during an upload staying chosen; a second
+  recording replacing the first; the sweep removing a 30-hour-old recording after the
+  next upload and leaving the backup; an upload over 5 MB through a session and through
+  the one-request fallback; a full Drive, a `500` and a rate-limit `403` each under its
+  own sentence, then a retry that succeeds; a tablet that is not connected (nothing is
+  uploaded); no Drive sign-in on the tablet or on the phone (asked non-interactively
+  only) and a sign-in that never answers; a slow Drive (the question cut at 3.5 s, a slow
+  download answered "the message is on its way" and then ▶, a card closed mid-download
+  building no player); a TV remote under a card. After the last changes to the text
+  (two comments, one guard moved, one invariant added) the first of these was run once
+  more, on a frozen copy of the final code: a voice note from the phone's tab → upload
+  → the sweep (one old recording removed, the three files that are not recordings
+  left alone) → "נשלח ✓" → "בוצע ✓✓" → the card on the tablet → ▶ → "🔁 שוב" → closed,
+  with no error in either console.
+- **After the third review** the two-origin rig was run on the final code for what that
+  review changed: a siren, then "close the app" from the phone while it sounded → the
+  level was put back (60) and the record struck off BEFORE the exit, and the phone read
+  "בוצע ✓✓"; the app launched over a leftover record with the stream at 100 → put back
+  to 20 and the record gone (a stream already lower, junk in the record, no record:
+  nothing moved); a spoken message followed by a written one → the voice was stopped; a
+  card closed while its recording was held half-way → the request was aborted within a
+  millisecond, and the next recording played; a level sent from the phone, the tab left
+  and entered again → the status followed, the watch ended and resumed. (The launch
+  needs the native stub BEFORE the app boots, which a page script cannot arrange for
+  its own page: the app was booted in a same-origin frame whose window carried the stub.)
+  And one probe of the BROWSER rather than the app, on a bare page: a `type=url` input
+  hands back the spaces a person typed (only a value set by script is stripped) — which
+  is why "a blank address field" is decided by `rtdb.typedDbUrl` and not by the field.
+  Then the tab's two address fields, on the final code, typed into the way a person
+  types (`execCommand('insertText')`, never `.value =`): the advanced field cleared down
+  to ONE SPACE → accepted as "remove the address": the setting empty, the engine
+  `unconfigured`, and — the frozen copy ships no database — the tab back at its setup
+  box under "לא הוגדרה כתובת למסד הנתונים"; the setup field
+  holding "not an address" → refused with its own sentence, nothing stored; the
+  emulator's address with spaces around it and a trailing slash → stored as the address
+  it is, "מחובר ✓".
+  ⚠️ **That run found a defect no reading had**: after the address was cleared in the
+  advanced field and a new one saved in the setup box, "הכתובת נמחקה" was still on
+  screen beside "הכתובת נשמרה", and the advanced field still said "none defined" — each
+  of the tab's two address fields answered on its own line and knew nothing of the
+  other. Fixed (`saveUrl`, `reloadForms`) and driven again with real focus moves (a tap
+  puts the focus on the button; a script's `.click()` does not, and the form's reload
+  skips a field that still has it): clear in the advanced field → save in the setup box
+  → ONE answer, the advanced field and its hint showing the stored address; the other
+  direction → the notice line empty; and across a visit — an answer on each advanced
+  line, the tab left, the stored address and one window changed through the host's own
+  writers (what a backup pull does), the tab entered again → both lines empty, both
+  open forms showing the new values. **Drive a form the way a person does, in the order
+  a person might, before calling a tab verified**: every flow here had been run — from
+  one field at a time.
+  ⚠️ **And the fix was then driven like a feature** — the tab left OPEN while the
+  stored address changed under it through the host's own writers (what a backup pull
+  does, with no button pressed), on the frozen copy and then, **for the first time, on
+  a copy that ships a database** (a scratch `keys.local.js` naming the emulator; every
+  earlier pass ran on a copy that ships none, where a removed address hides the whole
+  section). Four more defects came out, each fixed and driven again with real focus
+  moves:
+  - the open address form followed an address another device stored in ~120 ms
+    (before: it went on showing, and offering to save, the old one until the next
+    visit); a field being TYPED in kept its text while the hint beside it followed; a
+    typed, unsaved edit in an unfocused field survived three seconds of repaints
+    (nothing reads the form on a timer); and a field that was only TAPPED followed
+    (before: it kept the old address — focus alone had been taken for an edit);
+  - the address removed in the advanced field → the section leaves the screen, and
+    when the address arrives again from another device it comes back with BOTH answer
+    lines empty (before: "נשמר ✓" and "הכתובת נמחקה" were waiting there);
+  - on the copy with a built-in database: the field empty under "ריק = מסד הנתונים
+    שמגיע עם האפליקציה"; a removal with the fake Drive DOWN → "הכתובת נמחקה במכשיר
+    הזה. כדי ששאר המכשירים יחזרו גם הם למסד הנתונים שמגיע עם האפליקציה צריך גיבוי
+    פעיל ל-Google Drive" (before: a plain success, while a save in the same state
+    warned); with it UP → "הכתובת נמחקה — חוזרים למסד הנתונים שמגיע עם האפליקציה";
+    then an own address arriving from another device → field and hint follow and the
+    removal's answer is GONE (before: it stayed beside the new address);
+  - and the line that makes that last one safe, proven the way a guard is: with
+    `urlEngine = remoteNow()` taken out of `saveUrl` in the served copy, the answer
+    to a removal and to a save each appeared and was gone ~100 ms later; with it, the
+    same answers stood through four seconds of repaints (and the setup box's answer
+    through three).
+  **A fix is driven in every state the screen can be in, not only in the one that
+  showed the defect** — two of these four cannot be seen on the copy every earlier
+  pass had used.
 
 ---
 
@@ -643,3 +918,233 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
       buttons work again immediately (no relaunch); ON → blocked again.
 - [ ] **A tablet is untouched**: with exit lock ON on a touch tablet with a Bluetooth
       keyboard, typing into the parent's fields still works — the guard is TV-only.
+
+### Remote control (v1.2.0 — node proved the pipeline against an emulator and the browser
+### proved the tab; a REAL database, a REAL Drive, a real WebView and everything native are
+### proven here)
+- [x] **`npm run apk` builds.** The new plugin methods were only type-checked with `javac`
+      against stubs where they were written (no Android SDK there). This is the compile gate.
+      *Passed 2026-12-24 on the release machine. Also read off the packed APK with
+      `aapt2 dump badging`: its permission set is v1.1.1's, unchanged — run that diff again
+      for the SIGNED build before it is published.*
+- [ ] **A real Firebase project** set up by [REMOTE_SETUP.md](REMOTE_SETUP.md), then on a
+      DEVICE: שליטה מרחוק → הגדרות מתקדמות → בדיקה עצמית → **every row ✅**. This is the only
+      proof of the real endpoint: the rules deny what they must, the server-timestamp probe,
+      streaming inside the WebView, and whether the network needed the POST route.
+- [ ] **The address field under a real keyboard** (מסד נתונים משלנו): PASTE the address
+      (most keyboards add a space after a paste) → saved and "מחובר ✓"; then delete it,
+      leave one space behind and save → never "זו לא כתובת". A build that ships its own
+      database answers "הכתובת נמחקה — חוזרים למסד הנתונים שמגיע עם האפליקציה" when the
+      Drive backup took the change, and "הכתובת נמחקה במכשיר הזה. כדי ששאר המכשירים
+      יחזרו גם הם…" when it did not (the other devices were not told); one that
+      ships none goes back to the setup box ("לא הוגדרה כתובת למסד הנתונים") — paste the
+      address THERE → one answer on screen ("נשמרה", no "נמחקה" beside it), and "מסד
+      נתונים משלנו" shows that address. (A typed field keeps its spaces; the browser
+      proved the rule, only a device proves what its keyboard really leaves in the field.)
+- [ ] **The address follows the family** (two devices, the Drive backup on in both):
+      leave "מסד נתונים משלנו" OPEN on the tablet; change the address on the phone; send
+      the tablet's app to the background and bring it back (the pull runs on resume, at
+      most once a minute) → the open field and its hint show the phone's address
+      without leaving the tab, and no older answer ("נשמרה" / "נמחקה") is left on the
+      line. Again while TYPING in the tablet's field → the typed text stays and the
+      hint beside it follows. (The browser drove the host's own writers; only two
+      devices show a real pull landing under an open tab.)
+- [ ] **Pairing with no codes**: switch on on the phone → open the app on the tablet → it
+      joins by itself (same Google account, Drive backup on both). The phone's list shows it.
+- [ ] **A device left on the previous version** (a family's usual state for some hours
+      after a release): switch on on the updated phone; use the NOT-yet-updated tablet for
+      a while (add or approve something so that it pushes a backup; close and reopen it);
+      then update it → it joins by itself, and the phone's pairing was neither reset nor
+      asked for again. (v1.1.1 carries the family key without understanding it: settings
+      travel whole, are merged by the union of their names, and a merged push is applied
+      locally — read off its `drive.js`, never run on a device.)
+- [ ] **Seconds, not minutes**: pause / resume / next / stop / home each land within a few
+      seconds and the phone reads "בוצע ✓".
+- [ ] **Play a chosen video** from the phone's picker; a wrapped 🎁 and a video outside a
+      folder lock are REFUSED with their own sentence.
+- [ ] **A command to a tablet whose app is in the background** reads "אין תשובה" — and does
+      NOT run when the app is opened a minute later.
+- [ ] **Rest lock**: "in 2 minutes, for 5" → the countdown chip shows on the tablet (in
+      fullscreen too) → the rest screen → it ends by itself. Then again, and release it **on
+      the tablet with the parent code** → the phone stops reading "נעול".
+- [ ] **The lock survives**: force-close the app while locked → it reopens locked; it holds
+      on the profile picker as well.
+- [ ] **"Lock the whole tablet"** pins the screen on the family's tablet (best effort — note
+      what the device does; a reboot is expected to free it).
+- [ ] **Containment** (app / the open folder) from the phone → the padlock chrome on the
+      tablet; released from the phone, and from the tablet with the code; a profile switch
+      from the phone is refused meanwhile.
+- [ ] **Volume ceiling**: set 40% → the hardware volume-up key stops at the cap; the system's
+      own slider is pulled back down; with "lock the buttons" all three keys do nothing.
+      Repeat with a **Bluetooth speaker** connected (absolute volume) and note the result.
+- [ ] **The ceiling outside the app**: HOME, raise the volume in the system, return → the
+      cap is re-applied.
+- [ ] **A TV box / fixed-volume device** (Android reports the stream as fixed): a volume
+      level, a ceiling **or a button lock** sent to it reads "לא בוצע — לא נתמך במכשיר הזה"
+      on the phone — never "בוצע ✓" over a volume that did not move or keys the system
+      handles itself. REMOVING a limit must still be accepted there. Note whether the box
+      reports `volumeFixed` at all, and what its remote's volume keys do under a button
+      lock (over HDMI-CEC the expectation from AOSP is that the level still changes).
+- [ ] **Button lock with no ceiling, away from the app's own window**: in PiP; with
+      background playback and the screen off; the system slider after an edge swipe; a
+      Bluetooth headset's own buttons. Record whether the level moves — the lock holds the
+      level where it was, so a change made elsewhere should be pulled back.
+- [ ] **A new audio output under a ceiling**: ceiling 30%, then plug in wired headphones
+      and pair a Bluetooth speaker whose stored level is above 30%. Does playback start
+      above the cap, and when is it pulled back?
+- [ ] **A ceiling smaller than one step** (5% on a 15-step device): the tablet is quiet,
+      not silent, and a spoken message is heard; the phone shows 5%, not 7%.
+- [ ] **Dragging the system slider above a ceiling**: no visible fight or flicker; repeat
+      with Bluetooth absolute volume (AVRCP headphones).
+- [ ] **Holding VOLUME_UP into the cap**: it stops exactly at the cap and the next key
+      press behaves normally (no stuck long-press, no missing click — under a ceiling a
+      key's DOWN can pass and its UP be consumed).
+- [ ] **Ring**: with the tablet's volume at 0 and under a ceiling → a siren at FULL volume,
+      the video held; "מצאנו" stops it and the previous level returns. It ends by itself
+      after about 10 seconds. While it rings, "play" / "next" / "home" / a profile switch
+      from the phone read "לא בוצע — חלון פתוח במכשיר", and "stop" still obeys.
+- [ ] **Ring, then the app dies** (the third review's fix — no browser kills an app):
+      volume at 30%, no ceiling. (a) Ring, and while it sounds send "יציאה מהאפליקציה"
+      from the phone → the app closes and the system volume is back at 30%. (b) Ring, and
+      swipe the app away from recents (or force-stop it) → the volume stays at 100 until
+      the app is opened, and returns to 30% as it opens. (c) The same, but turn the volume
+      DOWN to 10% by hand before reopening → it stays at 10%: a leftover never raises it.
+- [ ] **Ring, the hard cases**: with wired headphones in an EU/safe-volume region (does the
+      safe-volume dialog appear over the app?); kill the app mid-siren → the ceiling is back
+      after relaunch; screen off mid-siren and wake after more than two minutes → when is
+      the ceiling restored? A second ring sent while the first is ending keeps its card and
+      its volume.
+- [ ] **Message**: the card covers the video, which waits; with "read aloud" it is SPOKEN in
+      Hebrew (needs a Hebrew voice installed — without one the card still shows).
+- [ ] **Speech, the hard cases**: Google TTS with no Hebrew voice (`no-voice`); airplane
+      mode with a network-only voice (accepted, then silent); a device with no engine on
+      Android 11+ (`no-engine`, not a hang); the first message right after a cold start; two
+      messages sent quickly; dismissing during speech stops it; under a 30% ceiling the
+      voice is capped too; after the TTS engine app was updated while the app runs. Watch
+      for a stutter in the video when a message arrives (the voice is selected on the main
+      thread).
+- [ ] **A recorded message, end to end**: both devices connected to the Drive backup, on
+      the same account. On the phone "🎥 צילום סרטון" → the phone's OWN camera app opens
+      (not a viewfinder inside this app) → record ~10 seconds → back in the app the line
+      reads "סרטון · … — מוכן לשליחה" → "שליחת ההקלטה" → the tablet shows the card
+      seconds after the upload ends, ▶ plays it WITH SOUND, "🔁 שוב" after it ended, and
+      the video under the card waits and carries on when the card is closed. Again with
+      "play at once" (it must start by itself, with sound — whether the WebView lets a
+      sound start with no touch is a device fact), and with "📂 בחירת קובץ" and a voice
+      note recorded in another app.
+- [ ] **No permission is asked for, anywhere**: neither device ever shows a camera or a
+      microphone prompt, and Settings → Apps → the app → Permissions lists neither.
+- [ ] **The WebView reaches Drive by itself** — the one thing about the recorded message
+      no test here could prove. The upload and the download are the WebView's own `fetch`
+      from `https://localhost` with a bearer token. If Drive refused that cross-origin,
+      EVERY send would read "אין חיבור — ההקלטה לא עלתה" on the phone, or "המכשיר
+      לא הצליח לקרוא מ-Drive — נסו שוב" from the tablet.
+- [ ] **A recording over 5 MB** (any clip longer than a few seconds): it goes up through
+      an upload session. Note whether the session's `Location` header was readable (if
+      not, the one-request fallback ran — slower, still correct), and that the tablet's
+      download followed the redirect behind `alt=media`.
+- [ ] **A full-size recording on a slow line**: close to 64 MB over a weak mobile uplink →
+      it arrives (the wait grows with the size, about 19 minutes at the limit), and the
+      phone's screen may sleep meanwhile — note whether the upload survives that. Over
+      64 MB is refused before anything is uploaded.
+- [ ] **Retention**: send a recording, wait more than a day, send another → the first is
+      gone from Drive (and not in its trash), the second is there, and
+      `kids-player-db.json` is untouched. Drive must have answered the removal `204`.
+- [ ] **The phone's codec**: a clip from the phone's default camera settings (often
+      HEVC) on the OLDEST tablet → it plays with its picture, or — where the tablet
+      cannot decode the picture — as a voice message with its sound, never a black
+      frame and never "cannot play" for a clip whose sound it can play.
+- [ ] **The camera, the hard cases**: on a phone low on memory record a long clip → if
+      Android reclaimed the app while the camera was in front, the app starts again and
+      the clip is in the gallery ("📂 בחירת קובץ" picks it). Cancel the camera, and cancel
+      the picker → both buttons still work. On a PINNED device (kiosk on) — does the
+      camera app or the picker open at all? Record what the device does.
+- [ ] **A tablet with no Drive sign-in** → "לא בוצע — המכשיר לא מחובר ל-Drive של המשפחה"
+      on the phone, and NO Google screen on the tablet. A tablet on another Google
+      account → "ההקלטה לא נמצאה ב-Drive של המשפחה".
+- [ ] **The cards together**: a recorded message, then a written one, then the siren →
+      the siren is on top and nothing else sounds; "מצאנו" → the written message; close
+      it → the recording, which waits for ▶; close it → the video carries on. With a TV
+      remote: OK always lands on a button of the TOP card, BACK closes the top card.
+- [ ] **Nothing plays under the siren**: with a video waiting under a message card, press
+      a Bluetooth headset's ⏯ (the video starts), then ring → the video is silent under
+      the siren and carries on after "מצאנו". Then start a video with the headset key
+      WHILE the siren sounds → how much of it is heard at full volume before it is
+      paused again? (The backstop acts when the player reports "playing"; YouTube
+      reports it a moment late.)
+- [ ] **The count to the next video under a card**: let a video end with autoplay on and
+      send a message during the countdown → the count stands still, in fullscreen too,
+      and goes on when the card is closed.
+- [ ] **The background and the floating window**: with a recorded message playing, HOME →
+      it goes silent, and back in the app it waits for ▶. With the app floating (a video
+      in PiP), send a recording with "play at once" → nothing of it is heard while the
+      window floats (note what the floating video does); back in the app the card is up
+      and waits for ▶.
+- [ ] **Over a rest lock**: a recorded message sent to a resting tablet shows — and with
+      "play at once" plays — over the rest screen, and closing it leaves the rest screen
+      exactly as it was.
+- [ ] **A parent's pause under a message card**: send a message (the video waits), then
+      "pause", then dismiss the card on the tablet → the video stays paused. Send "resume"
+      while a card is up → the video carries on only when the card is dismissed.
+- [ ] **A card over a website**: with a site open in the kids' viewer, send a message and
+      then the siren → each card is VISIBLE (the site closes under it) and the same site
+      comes back when the card is dismissed; under a single-site lock it comes back locked.
+      With a site a PARENT opened from the parent screen, the site is not closed.
+- [ ] **A lock from the phone in the middle of a fullscreen video**: the rest screen shows
+      at once, upright, with nothing of the video's fullscreen left over it. The same for
+      "home", a profile switch and a folder lock sent during a fullscreen video.
+- [ ] **The tablet rested**: with the profile's own screen-time break configured, lock from
+      the phone in the middle of its countdown and let the lock end (and, separately,
+      release it from the phone) → the tablet is really usable, and the profile's break
+      counts from the next video — not straight into a second rest.
+- [ ] **The code on the break screen with a remote lock still counting**: the profile's own
+      break is on, a lock from the phone is set for ten minutes ahead → typing the code
+      opens the break, and the phone's lock still starts on time.
+- [ ] **Launching into a lock**: force-close while locked, on a profile held in a folder or
+      websites lock → the rest screen is on top at once (no five seconds of the folder),
+      and when it ends the child is in the locked folder / site. A break that ends under a
+      websites lock returns to the websites screen, never to the videos.
+- [ ] **Play after the tablet changed hands**: pick a video on the phone, switch the
+      tablet to another child, then send → "לא בוצע — הסרטון לא נמצא בפרופיל הפעיל".
+- [ ] **Dimming**: applies to the app window, in fullscreen video too; 100% = off; leaving
+      the app returns the system's own brightness. At the 5% floor the parent-code screen
+      is still readable, indoors and outdoors (on an OLED too). In PiP: does the launcher
+      stay dimmed under the floating window?
+- [ ] **Battery** on a TV box or an emulator reads "unknown" (never 0%), and the charging
+      flag is right on a device that is plugged in and full.
+- [ ] **The ceiling in other apps**: on Android 14/15 with the app cached in the
+      background, does a volume change made in another app still get clamped? Record it —
+      the policy lives with the process, by design.
+- [ ] **Everything set from afar is released on the tablet**: with a ceiling and dimming on,
+      parent screen → שליטה מרחוק → "שחרור כל ההגבלות במכשיר הזה" (behind the code) clears
+      both, and the phone shows them gone.
+- [ ] **Background and back**: HOME on the tablet → the phone shows it left; reopen → it is
+      "connected" again within seconds.
+- [ ] **A dropped network**: airplane mode on the tablet for two minutes, then back → it
+      reconnects by itself, within seconds (the WebView's `online` event is a shortcut, not
+      a dependency — note whether the device fires it). A lock set on a phone with no
+      network is sent when it returns — unless its time has already passed, or a newer
+      request for the same thing was sent meanwhile from another phone ("הוחלף בבקשה חדשה
+      יותר").
+- [ ] **A command that ran while the network died**: "pause" lands, the tablet goes to
+      airplane mode before it answers → after the network returns the phone still gets its
+      "בוצע ✓" (or "אין תשובה" if its time has passed), and the command does not run twice.
+- [ ] **Launching before the Wi-Fi is up**: cold-start the app straight after waking the
+      tablet → the phone shows the device within seconds of the network arriving, and the
+      tab on the tablet reads "ממתין לשעון השרת" only briefly.
+- [ ] **A network that blocks streaming** (a guest / filtered Wi-Fi if you have one): the
+      self-check reads "מצב גיבוי" and commands still land within ~5s.
+- [ ] **A wrong clock**: set the tablet's clock an hour ahead, then an hour back → commands
+      still run (everything is judged on the server's clock). Do it once with the app OPEN
+      and once with it in the background: after a clock set BACK the tablet must keep
+      answering — polls, leases and the clock check are timed on a clock nobody can set.
+      (A lock already applied follows the device's own clock: forward ends it early, back
+      stretches it — the code opens it either way.)
+- [ ] **Reset pairing**: the other devices reconnect after their next launch; a device
+      signed out of the Google account stays out. **Switch off**: every device goes quiet,
+      and a lock already applied stays until released with the code.
+- [ ] **The parent's device**: with "זה מכשיר של הורה" on, no command can be sent to it and
+      it reports nothing about what it plays.
+- [ ] **Exit**: the tablet says goodbye and closes (and unpins first under a kiosk); a lock
+      that was on is still on at the next launch.
+- [ ] TV: the tab and every control in a device card are reachable with the D-pad.

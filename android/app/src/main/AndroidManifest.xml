@@ -5,6 +5,31 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <!-- v1.2.0 — NOT a permission (the count at the bottom of this file stays SIX): a
+         package-VISIBILITY declaration. Since API 30 an app cannot even SEE another
+         package's services unless it names what it means to look for, and TextToSpeech
+         works by binding to the speech engine's service. Without this entry the bind finds
+         nothing and the engine's init answers ERROR on every device running Android 11+ —
+         the parent's spoken message to the child would silently never be said. It grants
+         nothing, prompts nothing, and adds no line to the install screen.
+
+         VIDEO_CAPTURE, for the same reason: "צילום סרטון" in the remote tab hands the PARENT
+         the phone's own camera app (a file input with `capture`), and the WebView opens it
+         only if it can SEE an app that answers this action - without the entry the button
+         quietly opens the file picker instead. The app holds NO camera permission and
+         never sees the lens: the camera app records, the person holding the phone presses
+         the button, and the app is handed the finished clip. If a CAMERA permission is ever
+         declared in this file, that same button starts demanding the grant first (the
+         WebView then refuses to open the camera app without it). -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.VIDEO_CAPTURE" />
+        </intent>
+    </queries>
+
     <!-- allowBackup=false: Auto Backup can't restore a sideloaded app anyway (adb install /
          tapped APK never restores), and false blocks adb-backup extraction of the PIN hash.
          The full-state export in the parent screen is the real backup mechanism. -->

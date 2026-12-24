@@ -31,6 +31,7 @@
 - **נגן מותאם ילדים** — בר התקדמות אדום עם גרירה, לחיצה כפולה לדילוג, מסך מלא אמיתי.
 - **שני סוגי תוכן** — סרטוני YouTube וקבצי וידאו ישירים (למשל `.mp4` מגוגל דרייב, עם הורדה ושמירה מקומית כשההזרמה נכשלת).
 - **גיבוי וסנכרון** — חיבור אופציונלי לחשבון Google שומר את הספרייה, הפרופילים והקוד בדרייב **הפרטי** שלכם, ומסנכרן אותם בין הטלפון, הטאבלט והטלוויזיה. ולהעברה או הוספה בכמות: קובץ לינקים שאפשר לייצא ולייבא.
+- **שליטה מרחוק** — מהטלפון של ההורים, באותה אפליקציה: השהיה והמשך, ניגון סרטון מסוים, נעילת מנוחה, נעילה לאפליקציה או לתיקייה, תקרת עוצמת שמע, הודעה לילד — כתובה, מוקראת או **מוקלטת** (סרטון או הקלטת קול מהטלפון) — ואיתור הטאבלט. מוצפן מקצה לקצה ובלי קודי צימוד — המכשירים מזהים זה את זה דרך הגיבוי בדרייב, וכל נעילה משתחררת במכשיר עצמו עם קוד ההורים. כבוי כברירת מחדל; הקמה חד־פעמית וחינמית: [docs/REMOTE_SETUP.md](docs/REMOTE_SETUP.md).
 
 ## 🗺️ בפיתוח (Roadmap)
 
@@ -130,9 +131,13 @@ www/                    the entire app (vanilla JS, ES modules, no bundler)
     media.js            stream → download+cache fallback for direct files
     platform.js         Capacitor shim with browser fallbacks
     pin.js              hashed parent PIN
+    remote*.js, rtdb.js remote control: pure rules, cipher, transport, engine (docs/REMOTE_CONTROL.md)
+    medialogic.js, drivemedia.js  a recorded message from the parent: pure rules + the Drive door
+firebase/               database.rules.json — the remote-control mailbox's security rules
+tools/fake-rtdb.mjs     in-memory stand-in for that database (tests + the dev server)
 test/                   node:test unit tests
 native-reference/       canonical native tweaks (MainActivity.java)
-dev-server.mjs          local dev server (no-store + CORS proxy)
+dev-server.mjs          local dev server (no-store + CORS proxy + the database stand-in)
 capacitor.config.json
 ```
 

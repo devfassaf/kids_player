@@ -28,11 +28,51 @@ export const ACCOUNT = 'account';
 
 const empty = () => ({ account: {}, profiles: {} });
 
+/**
+ * The stored document. One that is not JSON reads as EMPTY (it is gone either way, and the
+ * next write replaces it) — but a store that could not be READ rejects, and only the strict
+ * reader below lets that out.
+ */
+async function loadSettingsDoc() {
+  const text = await prefGet(K);
+  let raw = null;
+  try { raw = JSON.parse(text || '{}'); } catch { raw = null; }
+  return { account: (raw && raw.account) || {}, profiles: (raw && raw.profiles) || {} };
+}
+
 export async function getAllSettings() {
-  try {
-    const raw = JSON.parse((await prefGet(K)) || '{}');
-    return { account: raw.account || {}, profiles: raw.profiles || {} };
-  } catch { return empty(); }
+  try { return await loadSettingsDoc(); } catch { return empty(); }
+}
+
+/**
+ * v1.2.0 — the whole document for a caller that ACTS on the strength of it: the Drive push
+ * builds the family's backup from it, the Drive apply merges a peer's document into it, and
+ * the parent gate asks it whether a code exists. REJECTS when the store could not be read —
+ * an unreadable store is not an empty one. Taken for empty, a push uploaded a backup with
+ * no parent code and no family key in it; a pull put a peer's OLDER answers over this
+ * device's newer ones; and the gate, told "no code is set", offered whoever was holding the
+ * tablet the chance to choose one.
+ */
+export async function getAllSettingsStrict() {
+  return loadSettingsDoc();
+}
+
+/**
+ * v1.2.0 — "the settings document was just written": by a toggle on this device, or by a
+ * Drive pull applying another device's. The remote-control engine listens, because its
+ * family key is one of these settings and a NEW key can arrive with any pull (launch,
+ * resume, a home entry, the parent's refresh) — hooking each of those call sites would
+ * leave the next one somebody adds silently deaf.
+ *
+ * A NOTIFICATION, NOT A HOOK: a listener gets no arguments and its failure is swallowed —
+ * nothing a listener does may ever fail (or delay) a settings write. Returns the
+ * unsubscribe function.
+ */
+const writeListeners = new Set();
+export function onSettingsWritten(fn) {
+  if (typeof fn !== 'function') return () => {};
+  writeListeners.add(fn);
+  return () => { writeListeners.delete(fn); };
 }
 
 /** Whole-document write. Used by the Drive apply path, which carries real stamps already. */
@@ -41,17 +81,26 @@ export async function putAllSettings(next) {
     account: (next && next.account) || {},
     profiles: (next && next.profiles) || {}
   }));
+  for (const fn of [...writeListeners]) { try { fn(); } catch { /* a listener never fails a write */ } }
 }
 
 /** @param scope ACCOUNT for an account-wide setting, otherwise a profileId. */
 export async function putSetting(scope, name, value) {
-  const all = await getAllSettings();
-  const entry = { v: value, at: Date.now() };
-  if (scope === ACCOUNT) all.account[name] = entry;
-  else {
-    if (!all.profiles[scope]) all.profiles[scope] = {};
-    all.profiles[scope][name] = entry;
-  }
+  // ⚠️ THE STRICT READ (v1.2.0): this is a read-modify-WRITE of the whole document. Through
+  // the forgiving reader a store that could not be READ came back as "no settings", and the
+  // write that followed replaced every setting — the parent code, the family key — with the
+  // one entry being written. A failed read fails the write; nothing is stored.
+  const all = await loadSettingsDoc();
+  if (scope !== ACCOUNT && !all.profiles[scope]) all.profiles[scope] = {};
+  const bag = scope === ACCOUNT ? all.account : all.profiles[scope];
+  // ⚠️ LATER THAN THE ENTRY IT REPLACES, WHATEVER THIS DEVICE'S CLOCK SAYS (v1.2.0). The
+  // merge is last-writer-wins by `at`, so an entry a peer once stamped in the future — its
+  // clock was a day ahead — beat every honest write after it: the parent changed the value
+  // here, saw it change, and the next backup pull put the old one back. For the remote
+  // control's family key that meant a "reset pairing" that silently did not happen.
+  const prev = bag[name];
+  const prevAt = prev && typeof prev === 'object' && Number.isFinite(Number(prev.at)) ? Number(prev.at) : 0;
+  bag[name] = { v: value, at: Math.max(Date.now(), prevAt + 1) };
   await putAllSettings(all);
 }
 
@@ -65,6 +114,23 @@ export async function getSetting(scope, name, fallback = null) {
   const bag = scope === ACCOUNT ? all.account : (all.profiles[scope] || {});
   const entry = bag[name];
   return entry && 'v' in entry ? entry.v : fallback;
+}
+
+/**
+ * v1.2.0 — the STRICT read of one setting: getSetting's answer, except that a store which
+ * could not be READ rejects instead of answering `fallback`.
+ *
+ * getSetting cannot tell "never written" from "the read failed" — both come back as the
+ * fallback — and for most settings that is the kind answer. For the remote control's
+ * family key it is not: "could not read" would be taken for "switched off", and a device
+ * that believes that tears its session down and removes its own mailbox, pending lock
+ * included. Unknown must stay unknown; the caller keeps what it had and asks again.
+ */
+export async function getSettingStrict(scope, name, fallback = null) {
+  const all = await loadSettingsDoc();
+  const bag = scope === ACCOUNT ? all.account : (all.profiles[scope] || {});
+  const entry = bag[name];
+  return entry && typeof entry === 'object' && 'v' in entry ? entry.v : fallback;
 }
 
 /**
