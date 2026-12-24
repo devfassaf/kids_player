@@ -1566,8 +1566,69 @@ test('siteReturnPlan: the website a card closed comes back only onto a screen th
   }
 });
 
+test('cardLeaves: only a WHOLE list can say a device left — a list still being read keeps every card', () => {
+  // the field report on v1.2.0: recording a message is a trip to the background (the camera
+  // app), the registry is read again from nothing on the way back, and the card dropped
+  // with that empty list took the recording with it — "send" then said none was chosen
+  assert.equal(L.cardLeaves({ listed: false, whole: true }), true, 'a device missing from a WHOLE list has left the family');
+  assert.equal(L.cardLeaves({ listed: false, whole: false }), false,
+    'a list that is still being read is not a list the device is missing from — its card (and the recording chosen in it) must stay');
+  assert.equal(L.cardLeaves({ listed: true, whole: true }), false, 'a listed device keeps its card');
+  assert.equal(L.cardLeaves({ listed: true, whole: false }), false);
+  // every doubt KEEPS the card: a card kept too long says "reconnecting", one dropped too
+  // early loses what the parent chose or typed in it
+  for (const junk of [undefined, null, 0, 1, '', 'true', 'false', {}, []]) {
+    assert.equal(L.cardLeaves({ listed: false, whole: junk }), false, `whole=${JSON.stringify(junk)} is not "the list is whole"`);
+    assert.equal(L.cardLeaves({ listed: junk, whole: true }), false, `listed=${JSON.stringify(junk)} is not "the device is missing"`);
+  }
+  assert.equal(L.cardLeaves(), false);
+  assert.equal(L.cardLeaves({}), false);
+});
+
 test('the refusals a parent reads name what is true: "outside the lock" is not only about folders', () => {
   // the same code answers under a folder lock AND under a websites lock (remotePlay)
   assert.ok(!/תיקי/.test(ACK_CODES['outside-lock']), 'the "outside the lock" refusal still names a folder');
   assert.ok(ACK_CODES['outside-lock'].includes('נעילה'));
+});
+
+test('contain: a SITE lock names an approved site by its id — and a site lock with no id is refused, never read as "off"', () => {
+  const rd = (x) => { const w = makeWant('contain', x, { at: T0, from: DEV }); return w && w.x; };
+  // the id is the tablet's own shortcut id: 'sc:' + 8 hex digits
+  assert.deepEqual(rd({ mode: 'site', siteId: 'sc:0a1b2c3d', durationMs: 600000 }),
+    { mode: 'site', folderId: null, siteId: 'sc:0a1b2c3d', durationMs: 600000 });
+  assert.deepEqual(rd({ mode: 'site', siteId: '  sc:0a1b2c3d  ' }).siteId, 'sc:0a1b2c3d', 'a stray space is trimmed');
+  // refused: a missing id (a site lock with nothing to lock is not a lock), an address, a rule id, junk
+  for (const bad of [undefined, null, '', 'https://example.com', 'rl:0a1b2c3d', 'sc:0A1B2C3D', 'sc:0a1b2c3', 'sc:0a1b2c3d4', 5, {}]) {
+    assert.equal(rd({ mode: 'site', siteId: bad }), null, `siteId ${JSON.stringify(bad)} is refused`);
+  }
+  assert.equal(rd({ mode: 'site' }), null, 'a site lock without an id is refused');
+  // app and folder keep their exact shapes (no siteId key at all)
+  assert.deepEqual(rd({ mode: 'app', siteId: 'sc:0a1b2c3d' }), { mode: 'app', folderId: null, durationMs: 0 });
+  assert.deepEqual(rd({ mode: 'folder', folderId: 'cf:1' }), { mode: 'folder', folderId: 'cf:1', durationMs: 0 });
+});
+
+test('containPlan: a site lock is a lock with the site it names, and it ends and is released like the others', () => {
+  const want = (x) => readWant('contain', makeWant('contain', x, { at: T0, from: DEV }));
+  assert.deepEqual(containPlan(want({ mode: 'site', siteId: 'sc:0a1b2c3d', durationMs: 600000 }), T0 + 60000),
+    { kind: 'set', mode: 'site', folderId: null, remainingMs: 540000, forever: false, siteId: 'sc:0a1b2c3d' });
+  assert.deepEqual(containPlan(want({ mode: 'site', siteId: 'sc:0a1b2c3d' }), T0 + 9e9),
+    { kind: 'set', mode: 'site', folderId: null, remainingMs: 0, forever: true, siteId: 'sc:0a1b2c3d' }, 'until released');
+  assert.deepEqual(containPlan(want({ mode: 'site', siteId: 'sc:0a1b2c3d', durationMs: 600000 }), T0 + 600000), { kind: 'expired' });
+  assert.deepEqual(containPlan(want({ mode: 'off' }), T0), { kind: 'clear' }, 'a release still clears a site lock');
+});
+
+test('siteLockSupported: only an app that knows the site mode gets one — anything older or unknown is refused', () => {
+  assert.equal(L.SITE_LOCK_FROM, '1.2.1');
+  for (const v of ['1.2.1', '1.2.2', '1.3.0', '1.9.9', '2.0.0', '1.10.0', '1.2.1-dev', '1.2.1+7']) {
+    assert.equal(L.siteLockSupported(v), true, `${v} knows the site mode`);
+  }
+  // 1.2.0 is the released build that reads an unknown mode as a release — the very case refused
+  for (const v of ['1.2.0', '1.2.0-dev', '1.1.1', '1.0.99', '0.9.0', '', ' ', 'latest', '1.2', null, undefined, 3, {}]) {
+    assert.equal(L.siteLockSupported(v), false, `${JSON.stringify(v)} does not`);
+  }
+});
+
+test('the site-lock refusal has its own sentence, reported under its own word', () => {
+  assert.equal(L.failureCode('no-site'), 'no-site');
+  assert.match(ACK_CODES['no-site'], /ברשימה המאושרת/);
 });

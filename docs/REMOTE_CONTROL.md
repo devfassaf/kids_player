@@ -630,7 +630,7 @@ request): the rest of up to 64 MB is not fetched for nobody.
 | Want | Value | On the tablet |
 |---|---|---|
 | `lock` | `on`, `afterMs` (0–12 h), `durationMs` (0 = until released), `tablet` | "N more minutes, then rest": a countdown chip, then the app's own rest screen. `tablet: true` also asks Android to pin the screen (best effort) |
-| `contain` | `mode: app \| folder \| off`, `folderId`, `durationMs` | the app's own padlock: held in the app, or in one folder |
+| `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs` | the app's own padlock: held in the app, in one folder, or on one approved website (v1.2.1, §8.1) |
 | `volmax` | `max` 0–100, `lockKeys` | a ceiling on the media volume; optionally the volume buttons do nothing (the level is held where it is). A percent maps DOWN to the device's own steps and a positive one never to silence; what the phone is shown never reads above the ceiling. On a fixed-volume device (a TV box behind a television) a real ceiling **and a button lock** are refused ("not supported") rather than stored — the system handles those keys there; removing a limit always works |
 | `dim` | `pct` 0–100 (0 = off) | the app window's brightness, never below 5% — below that a tablet looks switched off, and a child who cannot see the screen cannot be shown why |
 
@@ -685,6 +685,67 @@ request): the rest of up to 64 MB is not fetched for nobody.
   the locked folder or website is opened when the lock ends. A break that ends under a
   *websites* lock returns to the websites screen — and reopens a locked site — never to
   the videos.
+
+### 8.1 The website lock (v1.2.1)
+
+A parent locks the child to ONE approved website for a set time. It is the same `contain` want as
+the app and folder locks, with `mode: 'site'`. Four decisions, taken with the user while this was designed:
+
+- **By id, from the profile's own list, never a typed address.** The phone shows a picker of the
+  profile's approved sites (its own copy of the shortcut rows) and sends the row's id: `sc:` plus
+  8 hex digits of the address. A typed address would be a second way onto the child's websites
+  that skips the approval the list already records. The tablet resolves the id against its OWN
+  rows for the active profile and is the authority: a row it does not hold, a row that is not
+  `https`, or a site with no allowed rule is refused `no-site` before anything is written.
+- **The whole site, never a page.** The grain is always `host`. A page-level lock is a different
+  feature and is not built.
+- **It replaces an app or folder lock on the same profile.** One containment slot per profile, as
+  before. When the new lock is a folder or site lock, or replaces a site lock, an open viewer is closed first.
+- **Released in the same release (1.2.1), not earlier.** The tablet's own padlock releases it with
+  the parent code, like every other restriction set from afar (the hard promise above).
+
+**Version gate.** The phone reads the tablet's app version from its device record. Below
+`SITE_LOCK_FROM` (1.2.1), or when the version is unknown, the button and the picker are disabled
+and a note says why. It never sends a lock that an older tablet would ignore.
+
+**On the tablet, under the lock.** The child lands on the websites screen with the locked site
+open. A tile tap on any other site opens the locked site instead. An approval of a blocked page
+returns the child to the locked site. A break that ends under the lock lands the child there, not
+in the gallery. A video card's website return goes to the locked site too (`siteReturnPlan`).
+
+**Bounds, stated rather than hidden:**
+- A site added or removed on either device reaches the other with the next Drive sync, because the
+  rows travel in the Drive document. Until it arrives, a press for a site the tablet does not hold is
+  refused `no-site`, and nothing starts.
+- A device without the native website viewer (a TV box, a browser) refuses `native`.
+- A site whose allowed rules were all removed is refused with the same `no-site` answer. Its
+  sentence says the site is not on the profile's approved list, which is the nearest true statement;
+  the phone cannot tell the two cases apart.
+- An approval during a site lock keeps the child on the locked site, by design: an approval must
+  never be a way out of a lock.
+- Within the locked site, the viewer's host rules decide what opens, as for any locked site.
+- The containment commands name no profile, for app, folder and site locks alike. A lock applies to the
+  tablet's ACTIVE profile when it arrives. If the child switched profile between the phone's picker and
+  the press, the site is looked up in the new profile: it is refused `no-site` unless that profile
+  approved the same site. A profile field in the want is the fix; it is not made in 1.2.1, because it
+  changes the want's shape on both devices.
+
+**Pre-release review (1.2.1).** One independent reviewer read the diff without writing it and reported
+six findings. Each was checked against the source before any change. Fixed, each guarded by a test that
+is proven red on a planted regression:
+1. A lock that ran out while the child was inside the locked viewer left that native view open, and the
+   padlock then offered a new lock. Whatever ends a site lock now closes its viewer first (`clearContainment`).
+2. A crowded device registry (more than `MAX_DEVICES`) was reported as a whole list, so the cards it did
+   not reach were deleted. `state().listed` is false while the registry is crowded.
+3. A lock released because its site vanished was reported to the phone as released with the parent's
+   code. It is `ended` now.
+4. A site lock whose viewer would not open was announced as "on the site". The toast now says the site
+   opens when the child returns to it, and the lock still stands.
+5. A site address or page grain left by an earlier site lock was kept under an app or folder lock. Each
+   mode now clears the other modes' keys.
+
+The sixth finding is the profile bound above, recorded and not changed. The tablet-side fixes are not
+browser-verified; TESTING.md item 12 covers the first one on a device.
 
 ## 9. Transport
 
@@ -901,6 +962,14 @@ Everything in §3–§13 — the foundation, and the first of the two media feat
 recorded message from the parent to the child** (§7.1). It was built so that it needs
 **no camera or microphone permission at all**: the recording is made by the phone's own
 camera app (or picked as a file) in the parent's hands, and the tablet only plays.
+
+### 14.1a Shipped in v1.2.1
+
+The card fix (§10: a device card leaves the parent's tab only on a whole list) and the website lock
+(§8.1). No new permission, no new Google scope and no new command verb: the website lock is a value
+of the existing `contain` want. The public privacy page already names what the database operator can see, by kind: that a lock
+request exists, without its details, and when and how big it is. A site lock is that same kind of
+record; its site id stays inside the encrypted envelope. The pre-release review's findings are in §8.1.
 
 ### 14.2 Approved for Phase 1, designed, not built — needs a device
 

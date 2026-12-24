@@ -3847,6 +3847,8 @@ test('a device\'s own stamps never go back — a session that measured the clock
     phone.changes.length = 0;
     w.db.set(`${fam.P.pub}/dev`, crowd);
     await until(() => phone.engine.state().flood, 'said', 6000);
+    // …and a crowded registry is not a WHOLE list: a card the cut-off read did not reach must be held, never thrown away
+    assert.equal(phone.engine.state().listed, false, 'a crowded registry is reported as whole — the cards it did not reach would be deleted');
     assert.deepEqual(L.linkText(phone.engine.state()), { text: 'תיבת הדואר של המשפחה הוצפה — אפסו את הצימוד', kind: 'err' });
     assert.ok(phone.changes.includes('state'), 'and the screen is told to repaint');
     assert.ok(phone.opens > 0 && phone.opens <= MAX_DEVICES, `a bounded number of looks (${phone.opens})`);
@@ -3855,5 +3857,68 @@ test('a device\'s own stamps never go back — a session that measured the clock
     assert.deepEqual(await phone.engine.wipeFamily(), { ok: true });
     await until(() => !phone.engine.state().flood, 'whole again');
     assert.deepEqual(phone.engine.listDevices(), []);
+  } finally { await w.down(); }
+});
+
+test('state().listed: the registry was read THROUGH by this subscription — a card judges an absent device only then', async () => {
+  // Field report on v1.2.0: back from the camera app or the file picker the parent's list was
+  // empty for a moment while the registry read was still on its way, and a card that the empty
+  // list did not name was thrown away with the recording chosen on it. "Synced" is not that
+  // answer: the stream says synced BEFORE the pass has filled the view. `listed` is.
+  // the cipher is slowed ON PURPOSE: the gap this flag closes is the wait for one decryption, and an
+  // in-process decryption finishes between two turns of the loop below, so the gap would never be seen
+  const slow = { ...rc, open: async (...a) => { await new Promise((r) => setTimeout(r, 5)); return rc.open(...a); } };
+  const { w, tab, phone } = await pair({ phoneOpts: { cryptoApi: slow } });
+  try {
+    assert.equal(phone.engine.state().listed, true, 'a subscription that read the registry is whole');
+    assert.ok(phone.engine.listDevices().some((x) => x.id === tab.id()), 'and the tablet is in the list it reads');
+
+    // the trip to the background: the view is emptied and the subscription stops
+    await phone.engine.setForeground(false);
+    assert.equal(phone.engine.state().listed, false, 'in the background nothing is whole');
+    assert.deepEqual(phone.engine.listDevices(), [], 'and nothing is listed');
+
+    // back in front: a new subscription, read again from nothing
+    await phone.engine.setForeground(true);
+    // checked on EVERY turn of the wait, not after it: the gap this flag exists for is the moment
+    // the stream says synced and the pass has not yet filled the view, and a poll that looks only
+    // once the list is whole can step over it
+    let whole = false;
+    for (let i = 0; i < 200000 && !whole; i++) {
+      if (phone.engine.state().listed) {
+        whole = true;
+        assert.ok(phone.engine.listDevices().some((x) => x.id === tab.id()), 'whenever the list says it is whole, it holds the tablet');
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(whole, true, 'the registry read through again');
+  } finally { await w.down(); }
+});
+
+test('a SITE lock names one approved site by its id and reaches the tablet as a site lock; a refusal is answered, never taken for a release; a malformed site is never sent (v1.2.1)', async () => {
+  const { w, tab, phone } = await pair();
+  try {
+    const SITE = 'sc:0a1b2c3d';
+    await phone.engine.setWant(tab.id(), 'contain', { mode: 'site', siteId: SITE, durationMs: 10 * MIN });
+    await until(() => tab.wants.some((x) => x.name === 'contain'), 'the site lock reaches the tablet');
+    assert.deepEqual(tab.wants.find((x) => x.name === 'contain').plan,
+      { kind: 'set', mode: 'site', folderId: null, remainingMs: 10 * MIN, forever: false, siteId: SITE },
+      'the tablet is told WHICH site, by its id, and for how long — and nothing else');
+    await until(() => phone.engine.wantInfo(tab.id(), 'contain').settled, 'the tablet answers the site lock');
+    assert.equal(phone.engine.wantInfo(tab.id(), 'contain').ack.st, 'applied', 'a site the tablet holds is acknowledged as applied');
+
+    // a site this tablet does not hold is refused; the refusal sets nothing, so nothing of it can "end"
+    tab.wantRespond = () => ({ ok: false, code: 'no-site' });
+    await phone.engine.setWant(tab.id(), 'contain', { mode: 'site', siteId: 'sc:ffffffff', durationMs: MIN });
+    await until(() => phone.engine.wantInfo(tab.id(), 'contain').settled && phone.engine.wantInfo(tab.id(), 'contain').ack.st === 'no-site',
+      'the refusal reaches the phone');
+    assert.equal(tab.engine.noteWant('contain', 'released'), false, 'a refused site lock is not a lock that ended');
+
+    // an address typed where an id belongs is not a site: the phone refuses to send it at all
+    const before = tab.wants.length;
+    const r = await phone.engine.setWant(tab.id(), 'contain', { mode: 'site', siteId: 'https://example.com' });
+    assert.deepEqual(r, { ok: false, error: 'bad' }, 'an address is never sent as a site id');
+    await sleep(20);
+    assert.equal(tab.wants.length, before, 'a malformed site reached the tablet');
   } finally { await w.down(); }
 });

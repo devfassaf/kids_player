@@ -335,19 +335,24 @@ export const WANTS = Object.freeze({
     }
   },
   contain: {
-    label: 'נעילה לאפליקציה או לתיקייה',
+    label: 'נעילה לאפליקציה, לתיקייה או לאתר',
     read: (x) => {
       if (!isObj(x)) return { ok: false };
-      if (x.mode !== 'app' && x.mode !== 'folder') return { ok: true, value: { mode: 'off' } };
+      if (x.mode !== 'app' && x.mode !== 'folder' && x.mode !== 'site') return { ok: true, value: { mode: 'off' } };
       const folderId = typeof x.folderId === 'string' ? x.folderId.trim() : '';
       // a folder lock with no folder is not a lock (the evalContainment rule) — refuse it
       // here rather than hand the tablet something it would read as "off"
       if (x.mode === 'folder' && (!folderId || folderId.length > 200)) return { ok: false };
+      // a site lock names an APPROVED site by its id, never an address: the tablet looks it up
+      // in its own list of the active profile, and refuses an id it does not hold (no-site)
+      const siteId = typeof x.siteId === 'string' ? x.siteId.trim() : '';
+      if (x.mode === 'site' && !SITE_ID_RE.test(siteId)) return { ok: false };
       return {
         ok: true,
         value: {
           mode: x.mode,
           folderId: x.mode === 'folder' ? folderId : null,
+          ...(x.mode === 'site' ? { siteId } : {}),
           durationMs: clampInt(x.durationMs, 0, 24 * H, 0)
         }
       };
@@ -482,6 +487,7 @@ export const ACK_CODES = Object.freeze({
   gift: 'הסרטון עדיין עטוף כמתנה',
   'outside-lock': 'הסרטון מחוץ לנעילה שהמכשיר נמצא בה',
   'no-folder': 'התיקייה לא נמצאה במכשיר',
+  'no-site': 'האתר לא ברשימה המאושרת של הפרופיל במכשיר',
   native: 'לא נתמך במכשיר הזה',
   // a recorded message (the `media` command): why the tablet did not show it
   'no-drive': 'המכשיר לא מחובר ל-Drive של המשפחה',
@@ -938,13 +944,39 @@ export function lockPlan(want, serverNow) {
 /** Resolve a `contain` want the same way. → clear | expired | set{mode, folderId, remainingMs, forever} */
 export function containPlan(want, serverNow) {
   if (!want || !isObj(want.x)) return { kind: 'bad' };
-  if (want.x.mode !== 'app' && want.x.mode !== 'folder') return { kind: 'clear' };
+  if (want.x.mode !== 'app' && want.x.mode !== 'folder' && want.x.mode !== 'site') return { kind: 'clear' };
   const now = Number(serverNow);
   if (!Number.isFinite(now)) return { kind: 'bad' };
   const forever = !(want.x.durationMs > 0);
   if (!forever && now >= want.at + want.x.durationMs) return { kind: 'expired' };
   const remainingMs = forever ? 0 : Math.min(want.x.durationMs, want.at + want.x.durationMs - now);
-  return { kind: 'set', mode: want.x.mode, folderId: want.x.folderId || null, remainingMs, forever };
+  const plan = { kind: 'set', mode: want.x.mode, folderId: want.x.folderId || null, remainingMs, forever };
+  if (want.x.mode === 'site') plan.siteId = want.x.siteId;
+  return plan;
+}
+
+/** The shape of an approved site's id: the tablet's own shortcut ids, `sc:` + 8 hex digits. */
+export const SITE_ID_RE = /^sc:[0-9a-f]{8}$/;
+
+/** The first app version that can lock a child to an approved website (the `site` mode). */
+export const SITE_LOCK_FROM = '1.2.1';
+
+function semver(s) {
+  const m = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:[-+].*)?$/.exec(typeof s === 'string' ? s.trim() : '');
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/**
+ * May a SITE lock be sent to a tablet on this app version? An app that predates the mode reads
+ * an unknown `contain` mode as a RELEASE (WANTS.contain.read) and acknowledges it as done — so
+ * the phone must refuse to send it, never send and hope. An unknown version is refused too.
+ */
+export function siteLockSupported(appVersion) {
+  const v = semver(appVersion);
+  const min = semver(SITE_LOCK_FROM);
+  if (!v || !min) return false;
+  for (let i = 0; i < 3; i++) if (v[i] !== min[i]) return v[i] > min[i];
+  return true;
 }
 
 /**
@@ -1582,6 +1614,20 @@ const HELD_WORDS = Object.freeze({ lock: 'נעילת מנוחה', volume: 'הג�
 export function localHeldText(list) {
   const words = (Array.isArray(list) ? list : []).filter((k) => typeof k === 'string' && hasOwn(HELD_WORDS, k)).map((k) => HELD_WORDS[k]);
   return words.length ? 'הופעלו מרחוק במכשיר הזה: ' + [...new Set(words)].join(' · ') : '';
+}
+
+/**
+ * May the parent's tab take a device's card off the screen? ONLY A WHOLE LIST CAN SAY A
+ * DEVICE LEFT. The registry is read again from nothing every time the app comes back from
+ * the background — and choosing a recording IS a trip to the background (the camera app,
+ * the file picker). The card that was thrown away with that empty list took the recording
+ * just made with it, a fresh card was drawn a second later, and "send" answered that no
+ * recording was chosen (field report on v1.2.0; no browser run leaves the foreground).
+ * Every doubt KEEPS the card: one kept too long says "reconnecting", one dropped too early
+ * loses what the parent chose or typed in it.
+ */
+export function cardLeaves({ listed, whole } = {}) {
+  return listed === false && whole === true;
 }
 
 const CONTAIN_WORDS = Object.freeze({

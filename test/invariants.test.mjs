@@ -5199,7 +5199,7 @@ test('the website locks close every door, and strand nobody (v1.0.67)', () => {
   assert.ok(rulesAt > 0 && availAt > rulesAt,
     'the viewer check runs before the fail-open release — a child can be stranded behind an unopenable lock');
   assert.match(open, /if \(!rules\.length\) return release\(/, 'a deleted site leaves the lock standing');
-  assert.match(open, /clearContainment\(\)/, 'nothing releases an unenforceable lock');
+  assert.match(open, /clearContainment\(activeProfileId, 'ended'\)/, 'nothing releases an unenforceable lock — or reports that release to the phone as one a parent made with a code');
 
   // 4) the RULES are narrowed, which is what "locked inside this site" means
   assert.match(open, /rules,/, 'openLockedSite passes the full rule set — an approved link would carry the child out');

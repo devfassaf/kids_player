@@ -27,7 +27,8 @@ import {
 import {
   COMMANDS, DEDUP_MAX_SEC, DIM_MIN_PCT, statusSummary, statusChips, agoText, sentText, wantText, linkText,
   enableResultText, rotateResultText, disableResultText, urlResultText, localHeldText,
-  diagnoseLine, auditLine, sendErrorText, minutesToMs
+  diagnoseLine, auditLine, sendErrorText, minutesToMs, cardLeaves,
+  siteLockSupported, SITE_ID_RE
 } from '../remotelogic.js';
 import { mediaSendRefusal, mediaErrorText, mediaChosenText, mediaKeptAfterSend } from '../medialogic.js';
 import * as db from '../db.js';
@@ -52,6 +53,7 @@ const NO_DEVICES = 'עדיין לא נמצאו מכשירים אחרים. פתח
   + 'ועם גיבוי פעיל — והוא יופיע כאן תוך כמה שניות.';
 const MEDIA_HINT = 'סרטון קצר או הודעה קולית מכם, שמוצגים על המסך של המכשיר. ההקלטה עולה ל-Google Drive של המשפחה, '
   + 'והקלטות בנות יותר מיום נמחקות ממנו בשליחה הבאה. האפליקציה עצמה לא מצלמת ולא מקליטה: הצילום נעשה במצלמה של הטלפון הזה.';
+const RECONNECTING = 'מתחבר מחדש…';
 const OFFLINE_HINT = 'המכשיר לא מחובר עכשיו. פקודה רגעית (השהיה, הודעה, צלצול) לא תגיע אליו; '
   + 'נעילה או הגבלת עוצמה יחולו כשהאפליקציה תיפתח בו — אם הן עדיין בתוקף.';
 
@@ -370,9 +372,26 @@ function containSection(c) {
     if (!c.folder) { c.wantErr.contain = 'במכשיר לא פתוחה עכשיו תיקייה'; return null; }
     return { mode: 'folder', folderId: c.folder.id, durationMs: minutesToMs(w.containFor.input.value) };
   }, { act: 'contain-folder' });
-  return section('🔒 נעילה לאפליקציה או לתיקייה', [
+  // A lock to ONE approved website. The phone names the site by its id from the profile's own
+  // list (the same rows the tablet keeps): there is no address field, so no typed URL can reach
+  // the tablet. A tablet on an older app is refused in paintSiteLock — it would read the mode as
+  // a release and answer "done".
+  w.containSiteNote = msgLine();
+  w.containSite = h('select', { class: 'input rc-site', 'aria-label': 'האתר שהילד ינעל עליו' });
+  w.containSite.addEventListener('focus', () => { refreshSiteChoices(c).catch(() => {}); });
+  w.containSiteBtn = wantBtn(c, 'contain', '🌐 נעילה לאתר', () => {
+    if (!c.profileId) { c.wantErr.contain = 'במכשיר לא נבחר פרופיל עכשיו'; return null; }
+    const siteId = w.containSite.value;
+    if (!SITE_ID_RE.test(siteId)) { c.wantErr.contain = 'אין אתר מאושר לנעול עליו — הוסיפו אתר בלשונית מקורות'; return null; }
+    return { mode: 'site', siteId, durationMs: minutesToMs(w.containFor.input.value) };
+  }, { act: 'contain-site' });
+  return section('🔒 נעילה לאפליקציה, לתיקייה או לאתר', [
     h('p', { class: 'hint', text: 'הילד נשאר בתוך האפליקציה, או רק בתיקייה שפתוחה אצלו עכשיו, ולא יכול לצאת. השחרור — מכאן, או במכשיר עצמו עם קוד ההורים.' }),
     w.containFor.wrap,
+    h('p', { class: 'hint', text: 'נעילה לאתר: הילד נשאר באתר מאושר אחד, כל האתר (לא דף בתוכו). האתרים לבחירה הם אלה שברשימת המקורות של הפרופיל.' }),
+    w.containSite,
+    w.containSiteNote,
+    h('div', { class: 'row-btns' }, [w.containSiteBtn]),
     h('div', { class: 'row-btns' }, [
       wantBtn(c, 'contain', '🔒 נעילה לאפליקציה', () => ({ mode: 'app', durationMs: minutesToMs(w.containFor.input.value) }), { act: 'contain-app' }),
       w.containFolder,
@@ -380,6 +399,42 @@ function containSection(c) {
     ]),
     w.containFb
   ]);
+}
+
+/** The approved websites of the profile the child's tablet is on, from this phone's own copy. */
+async function refreshSiteChoices(c) {
+  const sel = c.w.containSite;
+  if (!sel) return;
+  const pid = c.profileId;
+  let rows = [];
+  if (pid) {
+    try {
+      rows = (await db.listSiteEntries(db.profScope(pid)))
+        .filter((e) => e && e.kind === 'shortcut')
+        .sort((a, b) => (a.order || 0) - (b.order || 0));
+    } catch { rows = []; }
+  }
+  if (c.profileId !== pid) return; // the child's profile changed while this was read
+  const keep = sel.value;
+  const options = rows.length
+    ? rows.map((r) => h('option', { value: r.entryId, text: r.title || r.url || 'אתר' }))
+    : [h('option', { value: '', text: pid ? 'אין אתרים מאושרים בפרופיל הזה' : 'במכשיר לא נבחר פרופיל' })];
+  sel.replaceChildren(...options);
+  if (rows.some((r) => r.entryId === keep)) sel.value = keep;
+}
+
+/** A site lock needs a tablet whose app knows the mode. An older one would read it as a release. */
+function paintSiteLock(c, d) {
+  const w = c.w;
+  if (!w.containSiteBtn) return;
+  const ok = siteLockSupported(d.rec.app);
+  c.siteOk = ok;
+  w.containSiteBtn.disabled = !ok;
+  w.containSite.disabled = !ok;
+  setMsg(w.containSiteNote, ok ? null : {
+    text: 'נעילה לאתר דורשת שהמכשיר יעודכן לגרסה 1.2.1 לפחות. בגרסה הישנה הנעילה לא הייתה חלה בכלל.',
+    kind: 'err'
+  });
 }
 
 function messageSection(c) {
@@ -556,6 +611,31 @@ function syncProfiles(sel, current) {
   }
 }
 
+/** The "lock to the open folder" button says which folder that is — or that there is none. */
+function paintFolderLock(c) {
+  setText(c.w.containFolder, c.folder ? `📁 נעילה לתיקייה "${c.folder.title || 'הנוכחית'}"` : '📁 נעילה לתיקייה (אין תיקייה פתוחה)');
+  c.w.containFolder.classList.toggle('rc-dim', !c.folder);
+}
+
+/**
+ * A device missing from a list that is NOT WHOLE YET (the registry is read again after every
+ * trip to the background): its card stays, with whatever the parent chose or typed in it,
+ * and says only what is known — it is not being heard from. Nothing the tablet said earlier
+ * is left on it as if it were news, and nothing is aimed at a folder or a profile it may
+ * have left.
+ */
+function holdCard(c) {
+  setText(c.summary, RECONNECTING);
+  syncChips(c.chips, []);
+  if (c.role !== 'controlled') return;
+  if (c.dot.className !== 'rc-dot rc-dot-off') c.dot.className = 'rc-dot rc-dot-off';
+  c.online = false;
+  c.profileId = null;
+  c.folder = null;
+  showIf(c.w.offline, true);
+  paintFolderLock(c);
+}
+
 function updateCard(c, d, e, now) {
   c.name = d.rec.name || 'מכשיר';
   names.set(c.id, c.name);
@@ -590,6 +670,8 @@ function updateCard(c, d, e, now) {
   setMsg(w.lockFb, wantLine(c, e, 'lock'));
   setMsg(w.containFb, wantLine(c, e, 'contain'));
   setMsg(w.dimFb, wantLine(c, e, 'dim'));
+  paintSiteLock(c, d);
+  if (c.sitesFor !== c.profileId) { c.sitesFor = c.profileId; refreshSiteChoices(c).catch(() => {}); }
 
   if (stat) {
     w.vol.follow(stat.vol);
@@ -597,8 +679,7 @@ function updateCard(c, d, e, now) {
     w.keys.follow(stat.keys);
     w.dim.follow(stat.dim > 0 ? stat.dim : 100);
   }
-  setText(w.containFolder, c.folder ? `📁 נעילה לתיקייה "${c.folder.title || 'הנוכחית'}"` : '📁 נעילה לתיקייה (אין תיקייה פתוחה)');
-  w.containFolder.classList.toggle('rc-dim', !c.folder);
+  paintFolderLock(c);
   syncProfiles(w.profile, c.profileId);
 }
 
@@ -661,8 +742,14 @@ function paintDevices(e, s) {
     updateCard(c, d, e, now);
     prev = c;
   }
+  // ONLY A WHOLE LIST CAN SAY A DEVICE LEFT (remotelogic.cardLeaves). A card dropped with a
+  // list that was still being read took the parent's recording with it — the camera app
+  // and the file picker are both a trip to the background, and the list is read again
+  // from nothing after every one.
   for (const [id, c] of [...cards]) {
-    if (!seen.has(id)) { c.root.remove(); cards.delete(id); }
+    if (seen.has(id)) continue;
+    if (cardLeaves({ listed: false, whole: s.listed })) { c.root.remove(); cards.delete(id); }
+    else holdCard(c);
   }
   setText(els.devCount, list.length ? String(list.length) : '');
   showIf(els.devEmpty, list.length === 0);

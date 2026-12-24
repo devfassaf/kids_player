@@ -491,6 +491,30 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
   is opened by the tablet's own padlock. A remote lock is the DEVICE's (asked before "is a
   child chosen", so it holds on the profile picker) and is exempt from the scheduled break's
   `msLeft <= 0` expiry rule — a lock "until released" reports 0 for its whole life.
+- **A DEVICE CARD LEAVES THE PARENT'S TAB ONLY ON A WHOLE LIST** (v1.2.1). The registry is read
+  again from nothing after every trip to the background, and choosing a recording IS one (the camera
+  app, the file picker). `state().listed` is true only after a pass has read the WHOLE registry into
+  the view — not when the stream says synced, which comes first and fills the view a moment later.
+  `remotepanel.paintDevices` drops a card only when `remotelogic.cardLeaves({ listed: false, whole:
+  s.listed })`; otherwise it holds the card (`holdCard`: "מתחבר מחדש…", no stale status, no folder
+  lock aimed at a folder the device may have left). The card holds the chosen recording: the only
+  things that drop it are a rebuilt card (a changed role) and a recording that was sent.
+- **A SITE LOCK NAMES ONE APPROVED SITE, BY ITS ID, AND NEVER AN ADDRESS** (v1.2.1: `contain`
+  with `mode: 'site'` and `siteId`). The phone offers only the profile's OWN approved sites — its
+  copy of the list (`db.listSiteEntries(db.profScope(pid))`, the shortcut rows) — and sends an id
+  that `SITE_ID_RE` (`sc:` + 8 hex) must match, or nothing is sent. The phone has NO address
+  field. The tablet resolves the id against ITS OWN rows for the active profile
+  (`applyRemoteContainWant`) and refuses before it writes anything: `native` where the website
+  viewer is absent, `no-site` when the row is missing, is not `https`, or has no allowed rule (the
+  same fail-open check `openLockedSite` makes). A refusal never ends a lock. The grain is ALWAYS
+  `host` — the whole site, never a page. Under the lock a tile tap and an approval hand-back both
+  open the locked site (`openSiteForKid`, `reopenForKid`); the owed landing and a card's website
+  return (`siteReturnPlan`) keep to it. The phone refuses a tablet whose app is older than
+  `SITE_LOCK_FROM` ('1.2.1') or unknown (`siteLockSupported`), so it never sends a lock an old
+  tablet would not hold. Release is the tablet's own padlock with the parent code, which clears the
+  site keys too. Whatever ends a site lock (its timer, the padlock, a vanished site) closes the locked
+  viewer first, in `clearContainment`, and a release the tablet makes itself is reported to the phone
+  as `ended`, never as a release made with the parent's code.
 - **FOREGROUND ONLY (Phase 1).** The connection closes LAST in `onAppPause`, AFTER the PiP gate
   (a floating video stays controllable), and reopens AFTER the resume's lock check. A
   backgrounded tablet would hold one of the free plan's 100 connections for a dark screen.
@@ -539,6 +563,48 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
 > back, so ONE release carries both: 1.0.92 → **1.0.94**. The rule stands: cut the HIGHEST
 > label in the tree, so no comment in the source names a version that has not shipped.
 
+- v1.2.1 — **A RECORDED MESSAGE SURVIVES THE TRIP TO THE CAMERA APP** (field report on v1.2.0,
+  the family's own phone: "after recording (or picking) the send section closes, the recording is
+  gone, and send says none was chosen"). Cause: the trip to the background empties the engine's
+  device view (`teardown` / `unwatch`), and the parent tab's `paintDevices` deleted every card the
+  still-empty list did not name; the card came back a second later, closed, without its file. Fix:
+  the whole-list rule above, a `listed` flag the engine sets only after a full registry pass, and
+  `holdCard`. Tests: `cardLeaves` (unit); `state().listed` on two engines with the phone's cipher
+  slowed ON PURPOSE (the gap is one decryption wide — unslowed, the in-process cipher finishes
+  between two turns of the test loop and the guard stayed green in 3 of 5 runs); source guards on
+  `paintDevices` and `holdCard`. Every planted regression in the change (31: the flag, the rule, the
+  gate, the hold, the rebuild) turns a test red for its own reason. Browser (preview, a stubbed
+  tablet, the real pick path with the native picker stubbed): a file chosen, the registry left
+  unwhole for 2.8 s — same card node, file kept, section open, "מתחבר מחדש" shown; then the tablet
+  really leaves and its card is removed.
+  + **THE WEBSITE LOCK, "נעילה לאתר" — IN 1.2.1, WITH THE FIX** (the user's request; four decisions,
+  only the profile's approved sites, by id, never a typed address; the whole site, never
+  a page; it replaces an app or folder lock on the same profile; released in the same release). The
+  parent's section gains a picker of the profile's approved sites and a 🌐 button, with the same
+  duration field and padlock as the other locks. Pure rules in `remotelogic.js` (`WANTS.contain`
+  reads `site`, `containPlan`, `SITE_ID_RE`, `SITE_LOCK_FROM`, `siteLockSupported`, the `no-site`
+  answer). Tablet side in `app.js` (the invariant above; `applyRemoteContainWant`,
+  `landOnLockedSite`, `settleRemoteLanding`, the tile and approval redirects). Phone side in
+  `ui/remotepanel.js` (`containSection`, `refreshSiteChoices`, `paintSiteLock`). Tests: eleven new
+  (1157 → 1168): the want's shape and refusals, the plan, the version matrix, the sentence; two
+  engines — a site lock reaches the tablet as its id and duration, a refusal is answered and is not
+  a lock that ended, an address is never sent as a site; and the wiring guards (the tablet's
+  refusals in order and the grain, the redirects, the owed landing, the picker by id with no address
+  field, the version gate). The site-lock guards are proven red by 20 planted regressions across the
+  three modules, each red on exactly one test, each mutant parsed first, every file restored and
+  hash-checked. The pre-release review (one independent, read-only reviewer; six findings, each
+  checked against the source) produced five fixes, each guarded by a test proven red on a planted
+  regression (nine more planted regressions, 29 for the site lock in all), and one bound recorded
+  rather than changed: the containment commands name no profile (REMOTE_CONTROL.md §8.1). The
+  tablet-side fixes are not browser-verified; TESTING.md's item 12 covers the expiry on a device.
+  Browser (the dev server, this session): the real panel mounted over the dev origin's
+  own engine and emulator, with a stubbed device list and a captured send — a 1.2.0 tablet: the
+  button and the picker disabled, with the version note; a 1.2.1 tablet: both enabled, the picker
+  listing the profile's two approved sites; a press sent `contain {mode: 'site', siteId, durationMs:
+  0}` (0 = until released); a hand-made address in the picker was refused in the browser and nothing
+  was sent; the console was clean. NOT proven in a browser: the tablet side (the native viewer and
+  the tablet's boot) — TESTING.md's device checklist. Not released: package.json stays 1.2.0 until a
+  release is cut.
 - v1.2.0 — **שליטה מרחוק: A PARENT'S PHONE CONTROLS A CHILD'S DEVICE — END-TO-END ENCRYPTED,
   FREE FOR GOOD, AND WITH NO SERVER OF OURS** (user request: "פיצ'ר … שיאפשר להורה שליטה
   מרחוק בטאבלט ובאפליקציה", from the same app on the parent's phone, on the same Google
