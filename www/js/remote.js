@@ -95,7 +95,7 @@ const wordOf = (r) => (r && r.ok === true ? 'applied' : failureCode(r && r.code)
 const offlineAnswer = (r) => !!r && !r.ok && r.status === 0 && (r.error === 'network' || r.error === 'timeout');
 /** What a watcher knows about the family: every device's card and status — and whether
  *  there were more cards than it will open (MAX_DEVICES). Forgotten with the watch. */
-const emptyView = () => ({ dev: {}, stat: {}, crowded: false });
+const emptyView = () => ({ dev: {}, stat: {}, crowded: false, listed: false });
 
 /**
  * A clock for INTERVALS: it moves with real time and nobody can set it. On the scale of
@@ -1097,6 +1097,10 @@ export function createRemote(deps = {}) {
     // filled the registry, and a real device may be among the ones not opened. The parent
     // is told so (state().flood → linkText) instead of being shown a list that looks whole.
     if (crowded !== view.crowded) { view.crowded = crowded; notify('state'); }
+    // THE LIST IS WHOLE only once a pass has read the whole registry into the view (state().listed).
+    // The stream says "synced" BEFORE this pass has filled the view, and a card judged in that gap
+    // would see an empty list that says nothing about its device.
+    if (!view.listed) { view.listed = true; notify('state'); }
 
     // receipts for what THIS device sent
     const acks = isObj(tree.ack) ? tree.ack : {};
@@ -1697,6 +1701,9 @@ export function createRemote(deps = {}) {
       live: inbox ? inbox.live() : false,
       pubMode: pub ? pub.mode() : 'idle',
       pubSynced: pub ? pub.synced() : false,
+      // the registry was read through in full by THIS subscription: an absent device has left —
+      // and never while it is crowded: a registry past MAX_DEVICES was read in part only (v1.2.1 review)
+      listed: !!pub && pub.synced() && view.listed === true && !view.crowded,
       leased: !!st && leaseLive(lease, serverNow()),
       offset: st ? st.offset : 0,
       // whether THIS session has measured the server's clock (until it has, nothing is

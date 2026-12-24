@@ -412,10 +412,11 @@ test('the parent tab builds its DOM by hand, only READS the library, and says on
   // text nodes they are text; through innerHTML they are markup, on the parent's screen.
   assert.doesNotMatch(panel, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\.setHTML\(/,
     'the parent tab writes HTML — a device name is attacker-reachable text and must stay a text node');
-  // the play picker searches the phone's own copy of the library: it reads, never writes
+  // the play picker searches the phone's own copy of the library, and the site lock's picker
+  // lists the profile's approved sites from it: they READ, and never write
   const dbCalls = [...new Set([...panel.matchAll(/\bdb\.(\w+)\(/g)].map((m) => m[1]))].sort();
-  assert.deepEqual(dbCalls, ['dataVersion', 'getSources', 'loadMergeIndex', 'profScope'],
-    'the parent tab calls a db function that is not one of its four READS');
+  assert.deepEqual(dbCalls, ['dataVersion', 'getSources', 'listSiteEntries', 'loadMergeIndex', 'profScope'],
+    'the parent tab calls a db function that is not one of its READS');
   // everything it does to another device goes through the engine's two verbs
   assert.doesNotMatch(panel, /\bnet\.|createRtdb|createRemote|\bfetch\(/, 'the parent tab talks to the database itself');
   // while hidden it must not hold the family view open: a tablet nobody looks at publishes nothing
@@ -1443,4 +1444,176 @@ test('a settings listener can never fail or delay a write, and the engine hears 
   assert.equal(count(host, /\bonSettingsWritten\(/g), 1, 'the engine no longer listens for settings writes (or listens twice and rebuilds twice)');
   assert.match(block(host, at(host, 'onSettingsWritten(() => {', 'remotehost.js', 'lost the listener')), /remoteRefresh\(\)/,
     'a settings write no longer makes the engine re-read the family key');
+});
+
+test('a device card survives a list that is still being read — the recording chosen in it would go with it', () => {
+  // Field report on v1.2.0: after recording (or picking) a message "the section closes, the
+  // recording is gone, and send says none was chosen". The camera app and the file picker
+  // are both a trip to the background; the engine drops its view there and reads the
+  // registry again from nothing on the way back; and the tab deleted every card of a device
+  // that the (still empty) list did not name — the file stayed on a card no longer on screen.
+  const panel = code('ui/remotepanel.js');
+  const paint = fnBody(panel, 'function paintDevices(', 'remotepanel.js');
+  assert.match(paint, /for \(const \[id, c\] of \[\.\.\.cards\]\) \{\s*if \(seen\.has\(id\)\) continue;\s*if \(cardLeaves\(\{ listed: false, whole: s\.listed \}\)\) \{ c\.root\.remove\(\); cards\.delete\(id\); \}\s*else holdCard\(c\);\s*\}/,
+    'remotepanel.js: a card is deleted without asking whether the list is WHOLE (cardLeaves, fed the engine\'s own listed) — back from the camera app the recording a parent just made is on a card that is gone');
+  assert.equal(count(paint, /cards\.delete\(/g), 1, 'remotepanel.js: a second way to delete a device card — it does not ask whether the list is whole');
+  assert.equal(count(panel, /cards\.delete\(/g), 1, 'remotepanel.js: a device card is deleted outside paintDevices');
+  assert.equal(count(panel, /cards\.clear\(\)/g), 1, 'remotepanel.js: every card is dropped in a second place — the one allowed is "the feature is not running"');
+  assert.match(paint, /if \(!on\) \{\s*for \(const c of cards\.values\(\)\) c\.root\.remove\(\);\s*cards\.clear\(\);\s*return;\s*\}/,
+    'remotepanel.js: the one place that drops every card is no longer "remote control is not running here"');
+
+  // a card that is kept says only what is known: nothing the tablet said earlier is left on
+  // it as news, and nothing can be aimed at a folder or a profile it may have left
+  const hold = fnBody(panel, 'function holdCard(', 'remotepanel.js');
+  assert.match(hold, /setText\(c\.summary, RECONNECTING\);/, 'remotepanel.js: a kept card still shows the tablet\'s last status line as if it were current');
+  assert.match(hold, /syncChips\(c\.chips, \[\]\);/, 'remotepanel.js: a kept card still shows what the tablet said before the list was dropped (battery, volume, what is playing)');
+  assert.match(hold, /c\.online = false;/, 'remotepanel.js: a kept card still counts as connected — a recording would be uploaded for a tablet nobody has heard from');
+  assert.match(hold, /c\.profileId = null;\s*c\.folder = null;/, 'remotepanel.js: a kept card can still lock the tablet to the folder it was in before the list was dropped');
+  assert.match(hold, /showIf\(c\.w\.offline, true\);\s*paintFolderLock\(c\);/, 'remotepanel.js: a kept card does not say the device is not connected, or still names the old folder on its lock button');
+  assert.doesNotMatch(hold, /mediaFile|buildControls|replaceChildren|\.remove\(/, 'remotepanel.js: holding a card rebuilds it or drops the recording chosen in it — the very thing it exists to keep');
+
+  // the recording lives on the card, and only two things may drop it: a rebuilt card (its
+  // role changed) and a send that went out
+  assert.equal(count(panel, /c\.mediaFile = null;/g), 1, 'remotepanel.js: the chosen recording is dropped in a second place');
+  assert.match(fnBody(panel, 'function buildControls(', 'remotepanel.js'), /c\.mediaFile = null;/, 'remotepanel.js: lost the one place a rebuilt card forgets its recording — re-anchor this guard');
+  const update = fnBody(panel, 'function updateCard(', 'remotepanel.js');
+  assert.equal(count(update, /buildControls\(/g), 1, 'remotepanel.js: updateCard rebuilds a card in a second place — whatever was chosen or typed in it goes with it');
+  assert.match(update, /if \(c\.role !== d\.rec\.role\) \{ c\.role = d\.rec\.role; buildControls\(c, controlled\); \}/,
+    'remotepanel.js: a card is rebuilt (and its recording dropped) for something other than a changed role');
+});
+
+test('a SITE lock is ONE approved site, by its id, checked before anything is written — and refused, never released, when the tablet cannot hold it (v1.2.1)', () => {
+  const want = fnBody(app, 'async function applyRemoteContainWant(');
+  // the mode the phone asked for is read from the plan; an unknown mode still falls to the app lock
+  assert.match(want, /const mode = plan\.mode === 'folder' \? 'folder' : plan\.mode === 'site' \? 'site' : 'app';/,
+    'a site lock is no longer read as a site lock — it would land as an APP lock');
+  // the site is found in THIS profile\'s own list, by id — never an address from the phone
+  const find = at(want, "siteShortcuts().find((e) => e.entryId === plan.siteId)", 'applyRemoteContainWant', 'the site is no longer looked up by its id in the tablet\'s own list');
+  assert.ok(want.includes("siteUrl = row && /^https:/i.test(row.url || '') ? row.url : null;"),
+    'the site lock accepts a url that is not https — evalContainment would then read the lock as off');
+  // refused BEFORE the first stamp: a refusal must leave the lock that was there as it was
+  const refuse = at(want, "return { ok: false, code: 'no-site' };", 'applyRemoteContainWant', 'a site that is not on the tablet is no longer refused');
+  const stamp = at(want, 'await prefSet(containModeKey(pid), mode);', 'applyRemoteContainWant', 'the mode stamp moved');
+  assert.ok(find < refuse && refuse < stamp, 'the site is checked AFTER the lock was written — a refused site would leave the old lock replaced by nothing');
+  // a tablet that cannot show a site answers so, rather than applying a lock it would release at once
+  assert.match(want, /if \(!siteViewerAvailable\(\)\) return \{ ok: false, code: 'native' \};/,
+    'a site lock on a device without the native viewer is applied and then released in silence');
+  // no rule for the site = nothing to hold the child to
+  assert.match(want, /rulesForLockedSite\(siteRulePayload\(\), siteUrl\)\.length\) return \{ ok: false, code: 'no-site' \};/,
+    'a site lock with no rule is applied — openLockedSite would then release it with a toast');
+  // the WHOLE site: the grain is written every time, so an earlier page lock cannot narrow it
+  assert.match(want, /if \(mode === 'site'\) \{[\s\S]*?await prefSet\(containSiteKey\(pid\), siteUrl\);\s*await prefSet\(containGrainKey\(pid\), 'host'\);\s*\}/,
+    'a site lock keeps a grain left by an earlier page lock, or stores no site');
+  // a site lock closes any viewer the child is in — the whole-app viewer is not a place inside the lock
+  assert.match(want, /if \(siteViewerOpen && \(mode === 'folder' \|\| mode === 'site' \|\| wasSiteLock\)\) \{ await closeSiteViewer\(\); siteViewerOpen = false; \}/,
+    'a site lock leaves a plain website open over the locked one');
+  // the landing is one function, the same one the owed landing calls
+  const land = fnBody(app, 'async function landOnLockedSite(');
+  assert.match(land, /exitAnyFullscreen\(\);[\s\S]*?teardownMini\(\);\s*nav\.reset\('sites'\);\s*renderSitesView\(\);\s*return openLockedSite\(containState\.siteUrl\);/,
+    'the site landing no longer leaves the video\'s fullscreen, puts the child on the websites screen and opens the locked site');
+  assert.match(want, /if \(mode === 'site'\) \{\s*landed = await landOnLockedSite\(\);/,
+    'a site lock is applied without landing the child on the locked site');
+  assert.match(want, /remoteLandOwed = mode === 'folder' \|\| mode === 'site';/,
+    'a site lock whose landing cannot happen now (a parent holds the tablet, a dialog is up) is not owed');
+});
+
+test('the child is never let off a site lock by a tile or by a parent\'s approval — the locked site is the only one (v1.2.1)', () => {
+  // a tile tap opens the LOCKED site, never the tapped one — and before any plain viewer is opened
+  const tile = fnBody(app, 'async function openSiteForKid(');
+  const guardT = at(tile, "containState.mode === 'site' && containState.siteUrl) return openLockedSite(containState.siteUrl);", 'openSiteForKid', 'a tile tap under a site lock no longer opens the locked site');
+  assert.ok(guardT < at(tile, 'const ok = await openSiteViewer({', 'openSiteForKid', 'the tile\'s viewer call moved'),
+    'a tile tap under a site lock opens the tapped site before the lock is consulted');
+  assert.match(tile, /url: rec\.url, rules: siteRulePayload\(\), title: rec\.title \|\| '', parentMode: false/,
+    'the child\'s tile lost its own rules');
+  // the approval hand-back reopens the locked site under a site lock — not the page a parent approved
+  const reopen = fnBody(app, 'async function reopenForKid(');
+  const guardR = at(reopen, "containState.mode === 'site' && containState.siteUrl) return openLockedSite(containState.siteUrl);", 'reopenForKid', 'an approved page reopens plainly under a site lock');
+  assert.ok(guardR < at(reopen, 'const ok = await openSiteViewer({', 'reopenForKid', 'the approval viewer call moved'),
+    'the approval hand-back opens the approved page before the site lock is consulted');
+  assert.match(reopen, /parentMode: false/, 'reopenForKid lost its explicit child mode');
+  // and the tile route is the only way a locked page is opened from the sites screen
+  assert.equal(count(app, /openSiteViewer\(\{[^}]*locked: true/g), 1, 'a second locked viewer opener appeared — each one must hold the site lock\'s own rules');
+});
+
+test('the owed landing pays a SITE lock too, and does not reopen a locked site the child is already on (v1.2.1)', () => {
+  const settle = fnBody(app, 'async function settleRemoteLanding(');
+  assert.match(settle, /const folderLock = containState\.mode === 'folder' && !!containState\.folderId;\s*const siteLock = containState\.mode === 'site' && !!containState\.siteUrl;/,
+    'the owed landing no longer recognises a site lock — a site lock set under a dialog is never landed');
+  assert.match(settle, /if \(!containState\.active \|\| !\(folderLock \|\| siteLock\)\) \{ remoteLandOwed = false; return; \}/,
+    'the owed landing drops a site lock as if none were in force');
+  assert.match(settle, /if \(siteLock\) \{[\s\S]*?await landOnLockedSite\(\);\s*return;\s*\}/,
+    'the owed landing for a site lock no longer lands it on the locked site');
+  // a plain visit that started during the owed period is closed — the child is put on the locked site
+  assert.match(settle, /if \(siteViewerOpen\) \{ await closeSiteViewer\(\); siteViewerOpen = false; \}/,
+    'a plain website opened during the owed period stays open over a site lock');
+  assert.match(settle, /if \(siteViewerOpen && nav\.isActive\('sites'\) && lockCandidateSiteUrl === containState\.siteUrl\) return;/,
+    'the owed landing reloads a locked site the child is already on');
+});
+
+test('a lock that ends under the child closes the locked viewer; a release by the tablet itself is "ended"; a site that did not open is not announced as on the site (v1.2.1 review)', () => {
+  // review finding: a lock that ran out while the child was inside the LOCKED viewer left that native view open (no back
+  // button), and the padlock then offered a NEW lock. Whatever ends the lock closes the viewer — BEFORE the lock's state is
+  // cleared, because that state is what says the viewer belongs to a site lock.
+  const clear = fnBody(app, 'async function clearContainment(');
+  const close = at(clear, "if (siteViewerOpen && containState.active && containState.mode === 'site') { await closeSiteViewer(); siteViewerOpen = false; }", 'clearContainment', 'a lock that ends no longer closes the locked viewer the child is inside');
+  assert.ok(close < at(clear, 'containState = { active: false', 'clearContainment', 'the state reset moved'),
+    'the locked viewer is closed AFTER the lock\'s state is cleared — the check that says it belongs to a site lock then reads nothing');
+  // a lock released because its site vanished is not one the parent released with a code
+  assert.match(fnBody(app, 'async function openLockedSite('), /const release = async \(why\) => \{\s*await clearContainment\(activeProfileId, 'ended'\);/,
+    'a lock released because its site vanished is reported to the phone as released with the parent\'s code');
+  // the landing says whether the child is on the site: a site lock whose viewer would not open is not announced as "on the site"
+  const want = fnBody(app, 'async function applyRemoteContainWant(');
+  assert.match(want, /let landed = true;\s*if \(mode === 'site'\) \{\s*landed = await landOnLockedSite\(\);/,
+    'the landing\'s outcome is no longer read — a site lock that did not open is announced as if the child were on it');
+  const notLanded = at(want, "if (mode === 'site' && !landed) {", 'applyRemoteContainWant', 'a site lock that did not open is no longer told apart');
+  assert.ok(notLanded < at(want, "toast(mode === 'site' ? 'ההורים נעלו את הילד על האתר הזה", 'applyRemoteContainWant', 'the toast moved'),
+    'the "on the site" toast comes before the check that the site did not open');
+  assert.match(fnBody(app, 'async function landOnLockedSite('), /renderSitesView\(\);\s*return openLockedSite\(containState\.siteUrl\);/,
+    'the landing no longer reports whether the locked site opened');
+  // one containment slot per profile: a folder id, a site address and a page grain never outlive a lock of another mode
+  assert.match(want, /if \(mode === 'folder'\) await prefSet\(containFolderKey\(pid\), fid\);\s*else await prefRemove\(containFolderKey\(pid\)\)\.catch\(\(\) => \{\}\);/,
+    'a folder id an earlier lock left behind is kept under a lock of another mode');
+  assert.match(want, /\} else \{\s*await prefRemove\(containSiteKey\(pid\)\)\.catch\(\(\) => \{\}\);\s*await prefRemove\(containGrainKey\(pid\)\)\.catch\(\(\) => \{\}\);\s*\}/,
+    'a site address or page grain an earlier site lock left behind is kept under an app or folder lock — a later reader would take it for a live lock');
+});
+
+test('the phone names a site by its id from the profile\'s own list — it has no address field to type one into (v1.2.1)', () => {
+  const panel = code('ui/remotepanel.js');
+  const cs = fnBody(panel, 'function containSection(', 'remotepanel.js');
+  // there is no input for an address in the lock section: the sites come from the list
+  assert.doesNotMatch(cs, /type: 'url'|type="url"|h\('input'|createElement\('input'/,
+    'the lock section has an address field — a typed URL could reach the tablet (the classifyLink boundary)');
+  const sel = at(cs, 'w.containSite = h(\'select\'', 'containSection', 'the site picker is gone');
+  assert.ok(sel > 0, 'the picker is a select of the profile\'s own sites');
+  assert.match(cs, /if \(!SITE_ID_RE\.test\(siteId\)\) \{ c\.wantErr\.contain = /,
+    'a press with no valid site id is sent — the tablet would be asked for a site nobody chose');
+  assert.match(cs, /return \{ mode: 'site', siteId, durationMs: minutesToMs\(w\.containFor\.input\.value\) \};/,
+    'the site lock no longer carries the id and the duration the parent set');
+  assert.match(cs, /\{ act: 'contain-site' \}\);/, 'the site button lost its test hook');
+  // the list is read from THIS phone\'s copy of the profile — through the same rows the tablet keeps
+  const refresh = fnBody(panel, 'async function refreshSiteChoices(', 'remotepanel.js');
+  assert.match(refresh, /await db\.listSiteEntries\(db\.profScope\(pid\)\)/,
+    'the site list is no longer the profile\'s own rows — the picker could offer another profile\'s sites');
+  assert.match(refresh, /\.filter\(\(e\) => e && e\.kind === 'shortcut'\)/,
+    'the picker offers rules as sites — a rule is a permission, not a place to lock a child on');
+  assert.match(refresh, /if \(c\.profileId !== pid\) return;/,
+    'a list read for one profile can be painted onto another profile\'s picker');
+});
+
+test('a tablet on an older app is refused a site lock, not sent one — and the button says so (v1.2.1)', () => {
+  const panel = code('ui/remotepanel.js');
+  const gate = fnBody(panel, 'function paintSiteLock(', 'remotepanel.js');
+  assert.match(gate, /const ok = siteLockSupported\(d\.rec\.app\);/,
+    'the site button no longer asks the device\'s own version — an old tablet would be sent a lock it reads as a release');
+  assert.match(gate, /w\.containSiteBtn\.disabled = !ok;/, 'the site button stays pressable on an old tablet');
+  assert.match(gate, /w\.containSite\.disabled = !ok;/, 'the site picker stays usable on an old tablet');
+  assert.match(gate, /setMsg\(w\.containSiteNote, ok \? null : \{/, 'an old tablet is not told why the button is off');
+  // and the gate is painted from the card, on every paint, with the device the card shows
+  const update = fnBody(panel, 'function updateCard(', 'remotepanel.js');
+  assert.match(update, /paintSiteLock\(c, d\);/, 'the gate is not painted with the card — a tablet updated later would keep an old verdict');
+  assert.match(update, /if \(c\.sitesFor !== c\.profileId\) \{ c\.sitesFor = c\.profileId; refreshSiteChoices\(c\)\.catch\(\(\) => \{\}\); \}/,
+    'the picker is not refilled when the child\'s profile changes — it would offer the previous profile\'s sites');
+  // the device record\'s app version is what the gate reads — not a guess from the status
+  const rules = code('remotelogic.js');
+  assert.match(rules, /export function siteLockSupported\(appVersion\)/, 'the version rule is no longer a pure, node-tested function');
 });

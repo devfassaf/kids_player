@@ -681,6 +681,10 @@ async function readContainment(pid = activeProfileId) {
 
 async function clearContainment(pid = activeProfileId, ending = 'released') {
   if (!pid) return;
+  // A viewer opened UNDER a site lock is native and LOCKED (no back button, no hardware back): whatever
+  // ends that lock closes it HERE, while the state that says it was a site lock is still there. Left open,
+  // the child stayed inside a site no lock holds, and the padlock asked for a NEW lock (v1.2.1 review).
+  if (siteViewerOpen && containState.active && containState.mode === 'site') { await closeSiteViewer(); siteViewerOpen = false; }
   // v1.2.0 — was the lock in force a PHONE's? Read before its stamps go; once they are
   // gone the phone is told HOW it ended (remotelogic.WANT_ENDINGS). `ending` is null when
   // the phone itself is the one releasing it — its new request is the answer.
@@ -2535,6 +2539,9 @@ function siteViewerUnavailableNote() {
 /** Open one site for the CHILD: every rule applies, and the screen-time clock arms. */
 async function openSiteForKid(rec) {
   if (!rec || !rec.url) return;
+  // A SITE lock holds the child on ONE site: a tap on any other tile on the websites screen
+  // opens the locked site, never the tapped one (its rules would be the tapped site's).
+  if (containState.active && containState.mode === 'site' && containState.siteUrl) return openLockedSite(containState.siteUrl);
   if (!siteViewerAvailable()) {
     // The browser preview has no native WebView, and faking one with an iframe would be
     // a lie: an iframe cannot enforce the prefix at all. Say so instead.
@@ -2599,7 +2606,8 @@ async function openLockedSite(url) {
     ? rulesForLockedPage(siteRulePayload(), url)
     : rulesForLockedSite(siteRulePayload(), url);
   const release = async (why) => {
-    await clearContainment();
+    // the site vanished (or no viewer exists): the child gave no code, so the phone is told "ended"
+    await clearContainment(activeProfileId, 'ended');
     await refreshContainUi();
     toast(why);
     return false;
@@ -2615,6 +2623,9 @@ async function openLockedSite(url) {
 
 /** Reopen a page for the CHILD with the current rules — used after a parent approval. */
 async function reopenForKid(url) {
+  // the same rule as the tiles: under a SITE lock the child goes back to the locked site, never
+  // to a page a parent has just approved (the lock holds the child on one site)
+  if (containState.active && containState.mode === 'site' && containState.siteUrl) return openLockedSite(containState.siteUrl);
   if (!siteViewerAvailable()) return;
   await loadSiteEntries();           // the rule was just written; open with it in hand
   idleLastInputAt = Date.now();
@@ -11143,17 +11154,41 @@ async function applyRemoteContainWant(plan) {
     if (nav.isActive('gallery')) renderHome();
     return { ok: true };
   }
-  const mode = plan.mode === 'folder' ? 'folder' : 'app';
+  const mode = plan.mode === 'folder' ? 'folder' : plan.mode === 'site' ? 'site' : 'app';
   const fid = mode === 'folder' && typeof plan.folderId === 'string' ? plan.folderId : null;
+  // A SITE lock names one of the child's OWN approved sites, by its id — never an address from
+  // the phone (classifyLink is the boundary for every address). Read BEFORE anything is written,
+  // so a refusal leaves the lock that was there exactly as it was.
+  let siteUrl = null;
+  if (mode === 'site') {
+    if (!siteViewerAvailable()) return { ok: false, code: 'native' };
+    await loadSiteEntries();
+    const row = typeof plan.siteId === 'string' ? siteShortcuts().find((e) => e.entryId === plan.siteId) : null;
+    siteUrl = row && /^https:/i.test(row.url || '') ? row.url : null;
+    if (!siteUrl || !rulesForLockedSite(siteRulePayload(), siteUrl).length) return { ok: false, code: 'no-site' };
+  }
   if (mode === 'folder'
       && !(fid && (folders.some((f) => f.id === fid) || customFolderRows.some((r) => r && r.folderId === fid)))) {
     return { ok: false, code: 'no-folder' };
   }
   // …and a website reaches outside a folder entirely, so a folder lock closes any viewer
   // (an app lock leaves an ordinary visit alone: the websites are part of the app)
-  if (siteViewerOpen && (mode === 'folder' || wasSiteLock)) { await closeSiteViewer(); siteViewerOpen = false; }
+  if (siteViewerOpen && (mode === 'folder' || mode === 'site' || wasSiteLock)) { await closeSiteViewer(); siteViewerOpen = false; }
   await prefSet(containModeKey(pid), mode);
+  // one slot per profile (review, v1.2.1): each mode writes its own keys and CLEARS the others', so a
+  // folder id or a site address an earlier lock left behind is never there for a later reader to take
   if (mode === 'folder') await prefSet(containFolderKey(pid), fid);
+  else await prefRemove(containFolderKey(pid)).catch(() => {});
+  if (mode === 'site') {
+    // ONE containment slot per profile: this replaces an app or folder lock, and a page lock
+    // from before. The WHOLE site, always — the phone cannot see which page the child is on,
+    // and a grain left behind by an earlier page lock must not narrow this one.
+    await prefSet(containSiteKey(pid), siteUrl);
+    await prefSet(containGrainKey(pid), 'host');
+  } else {
+    await prefRemove(containSiteKey(pid)).catch(() => {});
+    await prefRemove(containGrainKey(pid)).catch(() => {});
+  }
   await prefSet(containUntilKey(pid), String(plan.forever ? 0 : Date.now() + Math.max(0, Number(plan.remainingMs) || 0)));
   // whose lock this is: read when it ends, so the phone hears how (clearContainment)
   await prefSet(containRemoteKey(pid), '1');
@@ -11165,10 +11200,15 @@ async function applyRemoteContainWant(plan) {
   remoteLandOwed = false;
   const g = await remoteGateState();
   if (g.parentScreen || g.busy || g.locked) {
-    remoteLandOwed = mode === 'folder';
+    remoteLandOwed = mode === 'folder' || mode === 'site';
     return { ok: true };
   }
-  if (mode === 'folder' && !(nav.isActive('folder') && folderId === fid)) {
+  // the site landing reports whether the child is on the site: a viewer that would not open leaves the
+  // lock standing with the child on the websites screen, and the toast below must not say otherwise
+  let landed = true;
+  if (mode === 'site') {
+    landed = await landOnLockedSite();
+  } else if (mode === 'folder' && !(nav.isActive('folder') && folderId === fid)) {
     // nav.reset, never a push: the stack under a playing video can hold ANOTHER folder or
     // the search, and BACK would walk straight out of the lock that was just set. (It ends
     // the video on screen — exactly what the padlock's own dialog does.)
@@ -11178,8 +11218,23 @@ async function applyRemoteContainWant(plan) {
     nav.reset('folder');
     await renderFolderView();
   } else if (nav.isActive('gallery')) renderHome();
-  toast(mode === 'folder' ? 'ההורים נעלו את האפליקציה על התיקיה הזו 🔒' : 'ההורים נעלו את האפליקציה 🔒');
+  if (mode === 'site' && !landed) {
+    // the lock STANDS (a release would have cleared it and said so already), but the child is not on the site
+    if (containState.active) toast('ההורים נעלו את הילד על האתר — האתר ייפתח כשהילד יחזור למסך האתרים 🔒');
+    return { ok: true };
+  }
+  toast(mode === 'site' ? 'ההורים נעלו את הילד על האתר הזה 🔒'
+    : mode === 'folder' ? 'ההורים נעלו את האפליקציה על התיקיה הזו 🔒' : 'ההורים נעלו את האפליקציה 🔒');
   return { ok: true };
+}
+
+/** Put the child on the locked site: the websites screen, then the site under the lock. Resolves true when that site is on screen. */
+async function landOnLockedSite() {
+  exitAnyFullscreen(); // …and that video may be fullscreen: its surface must not outlive it
+  teardownMini();
+  nav.reset('sites');
+  renderSitesView();
+  return openLockedSite(containState.siteUrl);
 }
 
 /**
@@ -11190,10 +11245,20 @@ async function applyRemoteContainWant(plan) {
  */
 async function settleRemoteLanding() {
   if (!remoteLandOwed) return;
-  if (!containState.active || containState.mode !== 'folder' || !containState.folderId) { remoteLandOwed = false; return; }
+  const folderLock = containState.mode === 'folder' && !!containState.folderId;
+  const siteLock = containState.mode === 'site' && !!containState.siteUrl;
+  if (!containState.active || !(folderLock || siteLock)) { remoteLandOwed = false; return; }
   const g = await remoteGateState();
   if (g.parentScreen || g.busy || g.locked) return; // not the child's screen yet
   remoteLandOwed = false;
+  if (siteLock) {
+    // already on the locked site: nothing to do. A plain visit started while the landing was
+    // owed is closed, and the child goes to the LOCKED site.
+    if (siteViewerOpen && nav.isActive('sites') && lockCandidateSiteUrl === containState.siteUrl) return;
+    if (siteViewerOpen) { await closeSiteViewer(); siteViewerOpen = false; }
+    await landOnLockedSite();
+    return;
+  }
   const lock = containState.folderId;
   const inside = (nav.isActive('folder') && folderWithinLock(folderId, lock, customFolderRows))
     || (nav.isActive('watch') && !!currentWatch
