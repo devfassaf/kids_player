@@ -922,6 +922,10 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
 ### Remote control (v1.2.0 — node proved the pipeline against an emulator and the browser
 ### proved the tab; a REAL database, a REAL Drive, a real WebView and everything native are
 ### proven here)
+
+> ⚠️ **v1.2.0 was released on 2026-12-24 BEFORE this list was run** (the maintainer's
+> decision — REMOTE_CONTROL.md §15). Run it on the RELEASED build, tick what a device
+> showed with its date, and write down what failed: a fix ships as 1.2.1.
 - [x] **`npm run apk` builds.** The new plugin methods were only type-checked with `javac`
       against stubs where they were written (no Android SDK there). This is the compile gate.
       *Passed 2026-12-24 on the release machine. Also read off the packed APK with
@@ -931,6 +935,14 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
       DEVICE: שליטה מרחוק → הגדרות מתקדמות → בדיקה עצמית → **every row ✅**. This is the only
       proof of the real endpoint: the rules deny what they must, the server-timestamp probe,
       streaming inside the WebView, and whether the network needed the POST route.
+      *Half done, 2026-12-24 — from a desktop browser (the dev server's origin), not a
+      device: a real project set up by the guide, two real engines built from the app's own
+      modules on a throwaway family key. Every self-check row ✅ (the five denials answered
+      `401`, `stream: sse`, `route: native`); the phone saw the tablet in 0.4 s; seven
+      commands were answered in ~290 ms each and the four standing requests applied in
+      ~135–185 ms; no legitimate write was refused by the deployed rules; and after both
+      left and the family was wiped the mailbox read `null`. What a device still owes: the
+      same rows from INSIDE the WebView (`https://localhost`, its stream, its route).*
 - [ ] **The address field under a real keyboard** (מסד נתונים משלנו): PASTE the address
       (most keyboards add a space after a paste) → saved and "מחובר ✓"; then delete it,
       leave one space behind and save → never "זו לא כתובת". A build that ships its own

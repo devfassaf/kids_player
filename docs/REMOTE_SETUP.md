@@ -79,13 +79,13 @@
 <div dir="ltr">
 
 ```
-https://kids-player-remote-default-rtdb.europe-west1.firebasedatabase.app
+https://<שם-הפרויקט-שלכם>-default-rtdb.europe-west1.firebasedatabase.app
 ```
 
 </div>
 
-(במיקום `us-central1` היא מסתיימת ב-`firebaseio.com`.) העתיקו אותה **בלי** שום דבר אחרי
-שם הדומיין.
+(במיקום `us-central1` היא מסתיימת ב-`firebaseio.com`.) העתיקו את הכתובת **שמופיעה אצלכם** —
+לא את הדוגמה. לוכסן (`/`) בסופה לא מפריע: האפליקציה מתעלמת ממנו.
 
 הכתובת **אינה סוד**: היא לבדה לא פותחת כלום, כי בלי המפתח של המשפחה אין מה לקרוא ואין איך
 לכתוב משהו שמכשיר יתייחס אליו.
@@ -100,7 +100,7 @@ https://kids-player-remote-default-rtdb.europe-west1.firebasedatabase.app
 <div dir="ltr">
 
 ```js
-export const REMOTE_DB_URL = 'https://kids-player-remote-default-rtdb.europe-west1.firebasedatabase.app';
+export const REMOTE_DB_URL = 'https://<שם-הפרויקט-שלכם>-default-rtdb.europe-west1.firebasedatabase.app';
 ```
 
 </div>

@@ -823,9 +823,11 @@ assumptions dangerous, and the review found each of them live in the app:
   fails without it).
 - **Browser-verified end to end** with two tabs against the emulator, a stubbed native
   bridge and an in-memory Drive. **The Gradle build passed** (`npm run apk`,
-  2026-12-24; the packed APK's permission set is v1.1.1's, unchanged). **Not verified
-  yet**: a real Firebase project and a real device — the recorded message's Drive
-  transfer from inside a WebView included; see the device checklist in
+  2026-12-24; the packed APK's permission set is v1.1.1's, unchanged), **and a real
+  Firebase project passed the self-check from a desktop browser** the same day (every
+  row, plus a full round trip between two engines — TESTING.md has the numbers). **Not
+  verified yet**: a real device — the self-check from inside its WebView and the
+  recorded message's Drive transfer included; see the device checklist in
   [TESTING.md](TESTING.md).
 
 ## 13. Limits and costs
@@ -1039,7 +1041,16 @@ This version is not released until all of these hold:
 6. An independent code review, findings resolved.
 7. **On the release machine**: `npm run apk` (the real Gradle build — only a `javac`
    type-check was possible where this was written; **passed 2026-12-24**), the device
-   checklist, and a real Firebase project passing the self-check. The last two are open.
+   checklist, and a real Firebase project passing the self-check (**passed 2026-12-24
+   from a desktop browser**; the device's own run is part of the checklist). The device
+   checklist is what is open.
+
+**v1.2.0 was released with item 7's device checklist open** — the maintainer's decision
+(2026-12-24), taken knowingly: the family is in practice the whole user base, and the
+released build is the one that gets tested. Items 1–6 held. The gate is not rewritten to
+fit: the checklist stays open in [TESTING.md](TESTING.md), a device's findings are
+recorded there as they come, and a fix ships as 1.2.1. What bounds the risk meanwhile is
+that the feature does nothing until a parent switches it on.
 
 ## 16. Handoff for the next session
 

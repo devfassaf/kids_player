@@ -940,13 +940,28 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
     release APK does (`aapt2 dump badging`, diffed: the manifest's six plus the three
     its libraries merge in), nothing for a camera, a microphone or a location, and the
     two `<queries>` actions.
-    ⚠️ **NOT VERIFIED YET, and the release gate says so**: a real Firebase project (the
-    in-app "🔍 בדיקה עצמית" is what proves the rules on one) and a real device — a build
-    that compiles has still never RUN. **For the recorded message that includes its whole transfer**: it is
+    **And run against a REAL Firebase project the same day** — set up by REMOTE_SETUP.md,
+    driven from a desktop browser with two engines built from the app's own modules on a
+    throwaway family key: every self-check row ✅ (the rules DENY what they must, on the
+    real endpoint), pairing, seven commands answered in ~290 ms, the four standing
+    requests, a live stream, and a wipe that left `null` (the numbers are in TESTING.md).
+    ⚠️ **NOT VERIFIED YET, and the release gate says so**: a real DEVICE — the same
+    self-check from inside the WebView, and everything native; a build that compiles has
+    still never RUN. **For the recorded message that includes its whole transfer**: it is
     the WebView's own `fetch` to Drive, cross-origin from `https://localhost` (the backup
     goes through the native bridge, which has no CORS) — a path that has never run on a
     device — plus what a phone's camera hands back and what an old tablet can decode.
     The device checklist is in [docs/TESTING.md](docs/TESTING.md).
+    ⚠️ **AND IT WAS RELEASED WITH THAT GATE OPEN — the maintainer's decision, 2026-12-24**
+    ("אני מעדיף לבדוק את האפליקציה כשהיא זמינה להורדה": the family is, in practice, the
+    whole user base, and the released build is the one that gets tested). The debug build
+    had been installed by hand on the family's phone and tablet that evening, but the
+    device checklist had NOT been run when v1.2.0 was cut and no device log was read (the
+    phone offered no USB debugging — on a Samsung that is usually Auto Blocker, which
+    blocks sideloading too). **The release ticks nothing in that checklist**: what a
+    device shows is written into TESTING.md as it is found, and a fix ships as 1.2.1.
+    The feature is OFF until a parent switches it on, which is what bounds the risk to a
+    family that has not touched the new tab.
 
 - v1.1.1 — **ON APP RESUME, ANY LEFTOVER FLOATING WINDOW IS CLOSED — AND THE WAY ONE GOT
   LEFT BEHIND IS SHUT AT ITS SOURCE** (field report, the user's own device: "כאשר אני סוגר
