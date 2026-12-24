@@ -603,8 +603,11 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
   listing the profile's two approved sites; a press sent `contain {mode: 'site', siteId, durationMs:
   0}` (0 = until released); a hand-made address in the picker was refused in the browser and nothing
   was sent; the console was clean. NOT proven in a browser: the tablet side (the native viewer and
-  the tablet's boot) — TESTING.md's device checklist. Not released: package.json stays 1.2.0 until a
-  release is cut.
+  the tablet's boot) — TESTING.md's device checklist. RELEASED 2026-12-25 as v1.2.1 (GitHub release
+  v1.2.1, package.json 1.2.1, versionCode 10201; the signed APK verified, same signer as v1.2.0, the same
+  nine permission entries). The first `release.sh` run stopped at its signature check before publishing:
+  `apksigner` runs `exec java`, and the shell's `java` was the macOS stub, so `apk:verify` must be run
+  with the Homebrew JDK on PATH (`PATH=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin:$PATH`).
 - v1.2.0 — **שליטה מרחוק: A PARENT'S PHONE CONTROLS A CHILD'S DEVICE — END-TO-END ENCRYPTED,
   FREE FOR GOOD, AND WITH NO SERVER OF OURS** (user request: "פיצ'ר … שיאפשר להורה שליטה
   מרחוק בטאבלט ובאפליקציה", from the same app on the parent's phone, on the same Google
