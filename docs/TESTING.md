@@ -83,6 +83,34 @@ in the מקורות tab).
 Report what each step showed, with a screenshot of the phone's section. The browser run of the
 phone side is recorded in CLAUDE.md, in the v1.2.1 entry.
 
+### Remote control (v1.2.2) — the page lock ("נעילה לדף") and the padlock's own page
+
+The page lock is the website lock's `page` grain: the TABLET names the page the child is on when the
+lock arrives (the phone cannot see it), and locks that page's prefix. The suite proves the want, the
+plan, the version gate, the `no-page` answer and the native read. The real page, the viewer and the
+padlock are device-only.
+
+1. Phone, a 1.2.2 tablet: remote tab → the tablet's card → "נעילה לאפליקציה, לתיקייה או לאתר". With an
+   approved site picked, both 🌐 "נעילה לאתר" and 🌐 "נעילה לדף שהילד נמצא בו" are enabled.
+2. Phone, a 1.2.1 tablet: the page button is disabled and the note says "נעילה לדף דורשת שהמכשיר יעודכן
+   לגרסה 1.2.2 לפחות". The whole-site button stays enabled.
+3. Child on a page of the picked site (not the site's home page). Duration 0 (until released), press the
+   page button: "נשלח ✓", then "בוצע ✓✓". The tablet stays on that page, and the toast says "ההורים נעלו
+   את הילד על הדף הזה".
+4. Inside the locked page, follow a link that leaves the page's address: it must NOT open. A link that
+   stays inside the page's address still opens.
+5. Child on the websites screen (no page open), press the page button: "לא בוצע — הילד לא נמצא עכשיו
+   בדף של האתר הזה במכשיר". A lock that was already there stays exactly as it was.
+6. Child on a page of ANOTHER approved site while the picker names this one: the same refusal.
+7. The padlock's own page (a correction in this build): open a site, follow a link to a second page of
+   the same site, tap 🔒 and choose "רק הדף הזה". The lock must hold the SECOND page, the one on screen.
+   Before 1.2.2 it held the page the viewer was first opened on.
+8. Restart the tablet's app during the page lock: the child lands on the locked page, not on the site's
+   home page.
+9. Release with the parent code on the tablet's own padlock: the page lock ends and its site keys are
+   cleared.
+10. A page lock whose timer runs out with the child inside the page: the same as item 12 above.
+
 ### Remote control (v1.2.1) — a recorded message's card survives the camera app
 
 On the RELEASED 1.2.0 build this is the first device item to run. Phone (the parent's), with the
@@ -115,11 +143,14 @@ an in-memory Drive inside its own test file.
 | `remotelogic.test.mjs` | every pure rule: ids and paths (a hostile id can never steer a path), the readers re-normalizing every value, `commandVerdict` (life, future tolerance, handled ids, the replay floor), wants (last-writer-wins, stale, future), the lock/containment plans (the website lock: its want and id, its plan, `siteLockSupported`), `commandGate`, the catalogs, the texts — and the small decisions the app's handlers are built on: `transportPlan` (a parent's pause under a card), `remoteLockStarted` / `armedAfterRest` (the tablet rested), `siteReturnPlan` (the website a card closed), `failureCode` (a handler's word is not an answer), `fixedVolumeRefuses`, `dimLevel`, `linkText`, `urlResultText` (an address saved OR removed that the backup did not take says so — the other devices were not told), `ringLeftover` (the level a siren that never ended still owes — put back only downward) — and for the parent's cards `cardHoldPlan` / `overlayResume` (EVERY card silences a playing video; a dismissed card restarts only the video the cards paused, never a person's pause) and the `media` command's value (one Drive file id and nothing that could steer a URL) |
 | `remotecrypto.test.mjs` | the cipher's properties, each stated as the attack it stops: an envelope opens only at its own node, one flipped bit is rejected, junk is "not from the family" and never a throw; every receipt, standing request and ordinary command seals to ONE size (the padding buckets) |
 | `rtdb.test.mjs` | the transport (timeouts, the POST-override fallback — for a refused write and for one that timed out, a non-JSON 200, a body read only up to its ceiling, SSE and every way a stream ends), what a TYPED database address asks for (`typedDbUrl`: a blank field — also one holding only spaces — is "back to the build's own", anything else must be a usable address) **and that the shipped `database.rules.json` and the emulator describe the same tree**, key-shape rules included: one schema is derived from the rules file, one from the emulator, and they must be equal — the emulator is evidence about Firebase only as long as that test holds |
-| `remote.test.mjs` | the pipeline, phone → tablet → phone: sent / executed / receipt; the website lock (a site reaches the tablet as its id and duration; a refusal is answered and is not a lock that ended; an address is never sent as a site); late commands; freshness on the server's clock; the same press twice; **everything a stranger who knows the address can try** (noise, replay, a command moved to another device, a planted clock, an old card or status put back — also after junk, a delete, the tab left or the app in the background — a standing request rolled back, a registry filled with junk); two families on one database; switched off = silent; a restart; leases and the 20s heartbeat — a tab opened and closed in one breath is not watched, and "I am watching" is said again the moment the clock is measured; the background; the polling fallback; a flooded inbox and its recovery; **the clock**: nothing judged, answered or announced before THIS session measured it, a wall clock set back and forward under a running session, the retry pace; **receipts**: owed until written, across a dead network, a dead session and a restart, and never written twice; standing requests one write at a time, a look before a late write, "sent but not confirmed"; an unreadable store is not an empty one; `diagnose()` green on the shipped rules and red on an open database or on rules that do not enforce names |
+| `remote.test.mjs` | the pipeline, phone → tablet → phone: sent / executed / receipt; the website lock (a site reaches the tablet as its id and duration; a refusal is answered and is not a lock that ended; an address is never sent as a site; a page lock reaches the tablet as the page grain, and a refused page is answered, never taken for a release); late commands; freshness on the server's clock; the same press twice; **everything a stranger who knows the address can try** (noise, replay, a command moved to another device, a planted clock, an old card or status put back — also after junk, a delete, the tab left or the app in the background — a standing request rolled back, a registry filled with junk); two families on one database; switched off = silent; a restart; leases and the 20s heartbeat — a tab opened and closed in one breath is not watched, and "I am watching" is said again the moment the clock is measured; the background; the polling fallback; a flooded inbox and its recovery; **the clock**: nothing judged, answered or announced before THIS session measured it, a wall clock set back and forward under a running session, the retry pace; **receipts**: owed until written, across a dead network, a dead session and a restart, and never written twice; standing requests one write at a time, a look before a late write, "sent but not confirmed"; an unreadable store is not an empty one; `diagnose()` green on the shipped rules and red on an open database or on rules that do not enforce names |
 | `remotehost.test.mjs` | the family key's ONE home, **run** (until the third review it was pinned as text only): a key is minted only with a backup that was read and a store that could be — never beside a key that is there; enabling again adopts; a key that arrives with a settings write reaches the running engine with no call site involved, and a store that cannot be read is not "the feature was switched off"; a reset mints a new key and empties the mailbox the family leaves, a stranger's leftovers included; switching off removes the key for everyone; an address that is not one changes nothing; a CHANGED address is a new engine — in place when the write answers — the same address is not, and one that arrives with a settings write builds its engine by itself (which is what tells an open tab to read its address form again). One module, one engine: the file's tests are a sequence |
 | `medialogic.test.mjs` | the recorded message's pure rules: what may be sent (a video or a sound recording, not empty, at most 64 MB) and what a file is taken for — its TYPE first, its extension only when the type says nothing; the name and the ONE tag a recording carries (never the backup's); the two text ends of a one-request upload (no header can be forged through a file name); which address may be sent the bytes (Drive's own upload endpoint, nothing else); every way Drive answers an upload — "full" told apart from a rate limit; what the tablet accepts as "a recording this app made"; what the phone is told; the card in every phase, a clip shown as a voice message where its picture cannot be decoded, where a TV remote's OK lands; a transfer's wait growing with its size; **and the retention plan** — a file is named for deletion only if EVERY condition holds (the tag, the name prefix, none of the backup's tags, older than the cutoff by Drive's own stamp, not the backup's id), checked in the plan itself and never left to the search |
 | `drivemedia.test.mjs` | the Drive door against an in-memory Drive that records every request: one request up to 5 MB, a session above it — a session Drive did not open is never sent to, an address that is not Drive's never gets the bytes, an unreadable address costs a slower upload and not the feature, a failed session is not a second upload; what may not be sent is refused before anything leaves the device; the type that was judged and the tag that was promised; **every wait is bounded** — a token that never arrives, a call that never answers, a body that stalls half-way, and `info`'s ONE deadline for the token and the question together; `download` — only a `200` is the file, the whole of it, under the type Drive holds, and a transfer the caller gave up ends at once; the round trip (what one device uploads is what another plays); and **the sweep** — old recordings go, the backup, the young and the untagged stay; a list that NAMES the backup still cannot make it delete the backup; NOTHING is removed when the backup's id could not be read, when there is no clock to measure from, when the list could not be read or after a dead line; only a real removal is counted |
-| `remote-wiring.test.mjs` | the DOM/app wiring node cannot run, pinned at source level (31 guards): the website lock (the tablet's refusals in their order and the whole-site grain, the tile and approval redirects, the owed landing, the phone's picker by id with no address field, the version gate), the handlers, the gates, the foreground rule, the release-on-device promise, the cards (fullscreen left, the website viewer closed and returned, the siren's level put back exactly once — also when the app is closed from the phone mid-siren, and at the next launch when it died under one; **every** card pauses the video, the count to the next video and the play nudge wait under one, a video that ended is not held, nothing plays under the siren, a written message ends the voice of the one before it), the three cards' ONE stacking order and what the TV remote, BACK and the focus do with it, the lock (drawn over nothing, re-asserted after a launch, stamped as a rest where it is written), the parent tab's texts, the recorded message from end to end (the tablet only PLAYS a file the family's own Drive vouches for; ONE Drive door, never a consent screen on a child's tablet, only the phone uploads or deletes; the picker opened by a person's press, the send refused BEFORE anything is uploaded, the sweep only after the upload arrived, a download given up with its card), the tab's two fields for the family's ONE database address (one `saveUrl`, one answer on screen; the advanced forms read again once per visit and the address form with every engine the host builds — never over text being typed, and a field that was only tapped is not one; answers gone with the tab, with a section that left the screen and with the address they were given for) — **and that nothing under `www/js` can capture a camera, a microphone, a location or the screen**: the page's single `capture` input (the door to the phone's own camera app) is pinned whole, and so is the list of the page's four file pickers |
+| `peek.test.mjs` | the overt peek's capture and viewer (`peek.js`) against stubbed devices: arming (both grants, or nothing; taking it away ends a running peek), the refusal order with the camera never opened on a refusal, the banner and the chime, the two-minute cap, every way a peek ends (each one in the activity log), the clip's seal, name and upload (and what a failed upload or seal says), the tablet's answer to the phone's offer (its own session only, host candidates only, none when no offer comes), and the phone's viewer (a refusal keeps its reason; no picture is called live without one) |
+| `peeklogic.test.mjs` | the overt peek's pure rules (`peeklogic.js`): the session's shape, the refusal order (`judgePeek`), the banner's time, a clip's name and ownership (its tag AND its name), the retention plan (old clips of ours only, bounded, and it fails toward keeping), the Drive queries and the folder choice, the playback type read from the bytes, and the one list of end reasons |
+| `remote-wiring.test.mjs` | the DOM/app wiring node cannot run, pinned at source level (35 guards): the website lock (the tablet's refusals in their order and the whole-site grain, the tile and approval redirects, the owed landing, the phone's picker by id with no address field, the version gate), the handlers, the gates, the foreground rule, the release-on-device promise, the cards (fullscreen left, the website viewer closed and returned, the siren's level put back exactly once — also when the app is closed from the phone mid-siren, and at the next launch when it died under one; **every** card pauses the video, the count to the next video and the play nudge wait under one, a video that ended is not held, nothing plays under the siren, a written message ends the voice of the one before it), the three cards' ONE stacking order and what the TV remote, BACK and the focus do with it, the lock (drawn over nothing, re-asserted after a launch, stamped as a rest where it is written), the parent tab's texts, the recorded message from end to end (the tablet only PLAYS a file the family's own Drive vouches for; ONE Drive door, never a consent screen on a child's tablet, only the phone uploads or deletes; the picker opened by a person's press, the send refused BEFORE anything is uploaded, the sweep only after the upload arrived, a download given up with its card), the tab's two fields for the family's ONE database address (one `saveUrl`, one answer on screen; the advanced forms read again once per visit and the address form with every engine the host builds — never over text being typed, and a field that was only tapped is not one; answers gone with the tab, with a section that left the screen and with the address they were given for) — **and that nothing under `www/js` but `peek.js` can capture a camera, a microphone, a location or the screen**: the page's single `capture` input (the door to the phone's own camera app) is pinned whole, and so is the list of the page's four file pickers |
+| `page-lock.test.mjs` | the page lock (v1.2.2): a `page` grain is read, any other grain is refused, and a whole-site want is unchanged; a whole-site plan carries no grain key; `PAGE_LOCK_FROM` (unknown and junk versions refused); the `no-page` answer is in the catalog and never reported as done; the platform's read of the viewer's page (`siteViewerCurrentUrl`: "" with no viewer, a failing bridge, or a URL that is not text); the native `currentUrl` (answers the page only while the viewer is visible; both java copies byte-identical) |
 | `remote-native.test.mjs`, `platform.test.mjs` | the native half as text (both java copies) and the `platform.js` wrappers |
 
 **Every guard was proven red on a planted regression** — 2010 plants on the JS side:
@@ -572,6 +603,13 @@ PORT=5174 npm run serve       # window B → http://localhost:5174
 - [ ] **Continuous play** (v1.0.25): enable it for one child, let a video end → the countdown
       overlay appears and the next video starts without leaving the player. ✋ returns to the
       folder. With it OFF, a video ending returns to the folder as before.
+- [ ] **A TV remote during the count** (1.3.0 tree): let a video end with continuous play on,
+      then press OK and the arrows while the countdown runs → the finished video does NOT restart
+      or jump, and the next video still starts when the count reaches 0. BACK still leaves the
+      video, and the next one does not open after it (in fullscreen the first BACK only leaves
+      fullscreen). ✋ is a touch button: a tap on it still stops the chain. Check on the TV whether
+      the remote can reach ✋ at all — from the player, up and down go only to the grid and the top
+      bar (`ui/dpad.js`), so it may not.
 - [ ] Continuous play must **stop** at the 🎁 folder and before a wrapped gift.
 - [ ] **Resume playback** (v1.0.32): enable the setting, stop a video mid-way, force-close
       the app, reopen the video → it continues ~3s before the stop point, and the tile
@@ -1096,7 +1134,7 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
       "play at once" (it must start by itself, with sound — whether the WebView lets a
       sound start with no touch is a device fact), and with "📂 בחירת קובץ" and a voice
       note recorded in another app.
-- [ ] **No permission is asked for, anywhere**: neither device ever shows a camera or a
+- [ ] **No permission is asked for, anywhere (builds 1.2.x only; v1.3.0 asks, see its section)**: neither device ever shows a camera or a
       microphone prompt, and Settings → Apps → the app → Permissions lists neither.
 - [ ] **The WebView reaches Drive by itself** — the one thing about the recorded message
       no test here could prove. The upload and the download are the WebView's own `fetch`
@@ -1152,7 +1190,8 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
       while a card is up → the video carries on only when the card is dismissed.
 - [ ] **A card over a website**: with a site open in the kids' viewer, send a message and
       then the siren → each card is VISIBLE (the site closes under it) and the same site
-      comes back when the card is dismissed; under a single-site lock it comes back locked.
+      comes back, on the page the child was on, when the card is dismissed (go to a second
+      page first, to see it); under a single-site lock it comes back locked.
       With a site a PARENT opened from the parent screen, the site is not closed.
 - [ ] **A lock from the phone in the middle of a fullscreen video**: the rest screen shows
       at once, upright, with nothing of the video's fullscreen left over it. The same for
@@ -1212,3 +1251,52 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
 - [ ] **Exit**: the tablet says goodbye and closes (and unpins first under a kiosk); a lock
       that was on is still on at the next launch.
 - [ ] TV: the tab and every control in a device card are reachable with the D-pad.
+
+### Overt peek (v1.3.0) — device items (not run yet)
+
+Nothing in this section has been run on a device. The node tests cover the rules and the stubbed
+devices (`peek.test.mjs`, `peeklogic.test.mjs`, the two-engine signalling in `remote.test.mjs`, the
+clip's Drive door in `drivemedia.test.mjs`). They cannot press a button, see a banner, hear a chime,
+or carry a picture between two real devices.
+
+- [ ] **Version**: a tablet reporting a version below 1.3.0 never offers the peek; the parent's card
+      says from which version it is available. The version is raised on purpose before this section
+      can be run.
+- [ ] **Rules**: paste `firebase/database.rules.json` into the live database again (REMOTE_SETUP.md).
+      Before that, the live view fails with a stated reason, and the clip still records and uploads.
+- [ ] **Build and permissions**: `npm run apk` succeeds; `aapt2 dump badging` on the debug APK lists
+      the nine declared in the manifest (INTERNET, REQUEST_INSTALL_PACKAGES, FOREGROUND_SERVICE,
+      FOREGROUND_SERVICE_MEDIA_PLAYBACK, POST_NOTIFICATIONS, REORDER_TASKS, CAMERA, RECORD_AUDIO,
+      MODIFY_AUDIO_SETTINGS), plus the ones the libraries merge in (the manifest's own note names
+      them), and no location permission; the two `<queries>` actions are unchanged.
+- [ ] **Arming**: on the tablet's remote tab, behind the parent code, arming asks for the camera and
+      the microphone. Refuse one: it stays off. Grant both: it is armed. Restart the tablet's
+      app: it is off again.
+- [ ] **Refusals**: with the switch off, a start from the phone is refused as `not-armed`, and no camera light comes
+      on. With the app in the background, a start is refused as `not-foreground`. A second
+      start while a peek runs is refused as `peeking`. A website or a full-screen video
+      opened over the banner ends the clip (`covered`). Record the sentence the phone shows for each refusal.
+- [ ] **Banner and chime**: a red banner across the top appears when recording starts, shows the
+      time left, and goes only when the clip ends. A chime sounds at the start and again every 30 s.
+- [ ] **Two-minute cap**: a clip left alone ends by itself at 2:00, and the phone says it ended by
+      the time limit.
+- [ ] **Parent's stop**: the phone's stop ends the clip at once; the banner goes; the phone says the
+      parent stopped it.
+- [ ] **Background**: HOME during a clip ends it at once (`background`), and the recorded part still
+      reaches Drive.
+- [ ] **The clip in Drive**: the folder "הצצות KidsPlayer" appears in the family's Drive with the clip
+      in it, named `kids-player-peek-…kpclip`. The file is sealed: it does not play when opened outside
+      the app. A two-minute clip is about 7 MB at the stated bitrates, so it goes through an upload
+      session.
+- [ ] **Playback on the phone**: the phone lists the clip, plays it with picture and sound, and shows
+      what happened when a download fails.
+- [ ] **Live view on the home network**: both devices on the same Wi-Fi; the picture appears within
+      15 seconds. A guest network with client isolation may refuse it: record what the phone shows.
+- [ ] **Live view away from home (mobile data)**: the card says "no link", and the clip still comes.
+- [ ] **Retention**: on a device that opens the app, a clip older than 30 days (or a test clip with an
+      old Drive stamp) is removed. The backup and the recordings are untouched.
+- [ ] **The recorded message's camera button**: on the parent's phone, the first press of "🎥 צילום סרטון"
+      after this build may ask for the camera permission.
+      Record what the phone shows after a grant and after a refusal.
+- [ ] **A force-stop mid-clip**: record what remains afterwards (a banner, a file in Drive, an audit
+      line), so the next launch can be judged from the device.

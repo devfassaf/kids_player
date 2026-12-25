@@ -8,10 +8,11 @@
 // command, remotelogic.COMMANDS), fetches it with its own Drive sign-in, and shows it on a
 // card.
 //
-// WHAT IT IS NOT. Nothing here, and nothing that uses it, records anything: the app holds
-// no camera and no microphone permission, and the tablet's side of this only PLAYS. The
-// recording is made by a person, on the device in their hand, in the system's own camera —
-// the app is handed a finished file. (docs/REMOTE_CONTROL.md §4.6)
+// WHAT IT IS NOT. Nothing here, and nothing that uses it, records anything: the tablet's side
+// of this only PLAYS. The recording is made by a person, on the device in their hand, in the
+// system's own camera — the app is handed a finished file. The app's camera and microphone
+// permissions serve the overt peek (peek.js); this camera app also needs CAMERA on first use
+// (docs/REMOTE_CONTROL.md §4.6, §7.1).
 //
 // WHY DRIVE AND NOT THE MAILBOX. The mailbox is a free, shared, size-capped database; the
 // family's Drive is theirs, already signed in on every device of the family (the backup
@@ -106,6 +107,9 @@ const EXT = Object.freeze({
 });
 // a MIME type as it may be written into a request header: no space, no CR/LF, no `;`
 const MIME_RE = /^(video|audio)\/[a-z0-9][a-z0-9.+-]{0,60}$/;
+// The one type a SEALED blob is sent as (the overt peek's clip): opaque bytes, never a recording.
+// It is accepted only where a caller says the bytes are sealed (multipartEnds' `opaque` option).
+export const OPAQUE_MIME = 'application/octet-stream';
 
 function extOf(name) {
   const n = typeof name === 'string' ? name : '';
@@ -230,8 +234,11 @@ const BOUNDARY_RE = /^[A-Za-z0-9]{16,60}$/;
  * after it → { contentType, head, tail }, or null for a boundary or a type that cannot be
  * written into a header. The file itself goes between them UNTOUCHED, as bytes.
  */
-export function multipartEnds(meta, mime, boundary) {
-  if (!isObj(meta) || typeof mime !== 'string' || !MIME_RE.test(mime)) return null;
+export function multipartEnds(meta, mime, boundary, opts) {
+  if (!isObj(meta) || typeof mime !== 'string') return null;
+  // a recording's own type is video or audio, as it always was; only SEALED bytes (a clip) go as the opaque type
+  const opaque = !!opts && opts.opaque === true;
+  if (opaque ? mime !== OPAQUE_MIME : !MIME_RE.test(mime)) return null;
   if (typeof boundary !== 'string' || !BOUNDARY_RE.test(boundary)) return null;
   return {
     contentType: 'multipart/related; boundary=' + boundary,

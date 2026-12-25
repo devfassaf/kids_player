@@ -298,6 +298,15 @@ export function createRemote(deps = {}) {
     return saveChain;
   }
 
+  /** cmdId → { resolve }: a phone waiting for the receipt of a command it sent (awaitAck). */
+  const ackWaiters = new Map();
+  function wakeAck(cmdId, ack) {
+    const w = ackWaiters.get(cmdId);
+    if (!w) return;
+    ackWaiters.delete(cmdId);
+    w.resolve(ack);
+  }
+
   function audit(entry) {
     auditList = auditPush(auditList, entry);
     if (store) {
@@ -1116,6 +1125,7 @@ export function createRemote(deps = {}) {
       s.state = 'done';
       s.ack = ack;
       changed = true;
+      wakeAck(s.cmdId, ack);
       removeQuiet(P.ack(s.to, s.cmdId));
     }
 
@@ -1715,10 +1725,84 @@ export function createRemote(deps = {}) {
     };
   }
 
+  /* ---------------- the overt peek's side channel (v1.3.0, docs/REMOTE_CONTROL.md §14.2) ----------------
+   * Signalling nodes f/<fid>/sig/<session>/<k> carry ONE sealed value each (an SDP), and the
+   * clip's sealing lives here too, because the family key may be named in this module and in
+   * remotehost.js only. Every method refuses while the engine is not ready: nothing is sent
+   * or read under a key this session has not finished loading. */
+
+  /** Seal `value` at the signalling node `session/k` and write it. → { ok } | { ok: false, error }. */
+  async function sigPut(session, k, value) {
+    if (phase !== 'ready' || !fam) return { ok: false, error: 'unusable' };
+    const path = fam.paths.sig(session, k);
+    if (!path) return { ok: false, error: 'bad' };
+    const env = await cryptoApi.seal(fam.encKey, aadFor('sig', session, k), value);
+    if (!env) return { ok: false, error: 'seal' };
+    const r = await net.put(path, env);
+    noteNet(r);
+    return r.ok ? { ok: true } : { ok: false, error: r.error || 'http' };
+  }
+
+  /** Read and open the signalling node `session/k` → { ok, value } (value undefined = absent)
+   *  | { ok: false, error } — 'noise' for anything that does not open under its own name. */
+  async function sigGet(session, k) {
+    if (phase !== 'ready' || !fam) return { ok: false, error: 'unusable' };
+    const path = fam.paths.sig(session, k);
+    if (!path) return { ok: false, error: 'bad' };
+    const r = await net.get(path);
+    noteNet(r);
+    if (!r.ok) return { ok: false, error: r.error || 'http' };
+    if (r.data === null || r.data === undefined) return { ok: true, value: undefined };
+    const value = await openAt(aadFor('sig', session, k), r.data);
+    return value === undefined ? { ok: false, error: 'noise' } : { ok: true, value };
+  }
+
+  /** Delete a signalling node once its exchange is over (best effort, like every removal). */
+  function sigRemove(session, k) {
+    const path = phase === 'ready' && fam ? fam.paths.sig(session, k) : null;
+    if (path) removeQuiet(path);
+  }
+
+  /** A clip's bytes sealed under its file name → the sealed Uint8Array, or null. */
+  async function clipSeal(bytes, name) {
+    if (phase !== 'ready' || !fam) return null;
+    return cryptoApi.sealBytes(fam.encKey, String(name), bytes);
+  }
+
+  /** The inverse: sealed bytes read back under their file name → the plain bytes, or null. */
+  async function clipOpen(bytes, name) {
+    if (phase !== 'ready' || !fam) return null;
+    return cryptoApi.openBytes(fam.encKey, String(name), bytes);
+  }
+
+  /** The receipt of a command THIS device sent, once it has arrived — or null after `ms`.
+   *  A phone starts a peek only on the tablet's yes (its receipt), never on the write alone. */
+  function awaitAck(cmdId, ms = 8000) {
+    const hit = sent.find((e) => e && e.cmdId === cmdId);
+    if (!hit) return Promise.resolve(null);
+    if (hit.ack) return Promise.resolve(hit.ack);
+    return new Promise((resolve) => {
+      const timer = setT(() => { ackWaiters.delete(cmdId); resolve(null); }, Math.max(0, ms | 0));
+      ackWaiters.set(cmdId, { resolve: (ack) => { clearT(timer); resolve(ack); } });
+    });
+  }
+
+  /** Put a line in this device's activity log — the one a parent reads. Used for what the
+   *  engine does not see on its own: a peek that ENDED on this device, and the phone's copy of it. */
+  function noteAudit(entry) {
+    if (!isObj(entry)) return;
+    const at = Number.isFinite(entry.at) ? entry.at : serverNow();
+    const row = { at, dir: entry.dir === 'out' ? 'out' : 'in', t: String(entry.t || ''), ok: entry.ok === true, code: String(entry.code || '') };
+    if (row.dir === 'out') row.to = typeof entry.to === 'string' ? entry.to : null;
+    else row.from = typeof entry.from === 'string' ? entry.from : null;
+    audit(row);
+  }
+
   return {
     init, setForeground, refreshKey, tick,
     watch, unwatch, listDevices, send, setWant, wantInfo, noteWant, forget, wipeFamily,
     setRole, setName, diagnose, state,
+    sigPut, sigGet, sigRemove, clipSeal, clipOpen, awaitAck, noteAudit,
     sent: () => sent.slice(),
     audit: () => auditList.slice(),
     serverNow,

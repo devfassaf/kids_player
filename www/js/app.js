@@ -12,10 +12,10 @@ import { getSetting, getSettings, putSetting } from './settings.js';
 import { playItem, stop, playbackState, pauseCurrent, resumeCurrent, seekRelative, markUserToggle } from './player.js';
 import { clearCache } from './media.js';
 import { onAppResume, onAppPause, onBackButton, exitApp, prefGet, prefSet, prefRemove,
-  siteViewerAvailable, openSiteViewer, closeSiteViewer, clearSiteData, onSiteEvent,
+  siteViewerAvailable, openSiteViewer, closeSiteViewer, siteViewerCurrentUrl, clearSiteData, onSiteEvent,
   setOrientation, httpGetBlob, audioMode, startBackgroundPlayback, stopBackgroundPlayback, onPlaybackCommand, ensureNotificationPermission,
   pipSupported, setPipState, onPipChanged, onPipHidden, setKioskGuard, allowLeave,
-  deviceStatus, setDeviceVolume, setVolumePolicy, setScreenBrightness, speakText, stopSpeaking } from './platform.js';
+  deviceStatus, mediaPermissions, setDeviceVolume, setVolumePolicy, setScreenBrightness, speakText, stopSpeaking } from './platform.js';
 import { canonicalSitePrefix, ruleCandidatesFor, ruleIdFor, shortcutIdFor,
   extractSiteIconFromHtml, rulesForLockedSite, rulesForLockedPage } from './weblock.js';
 import { runMigrationIfNeeded } from './migrate.js';
@@ -60,8 +60,12 @@ import { normalizeTitle, homeOf } from './normalize.js';
 import { burst } from './ui/confetti.js';
 import { playUnwrap, playRing, stopRing } from './ui/sound.js';
 import { mountRemotePanel } from './ui/remotepanel.js';
-import { configureRemote, remoteForeground, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded } from './remotehost.js';
+import { configureRemote, remoteForeground, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow } from './remotehost.js';
 import { makeDriveMedia } from './drivemedia.js';
+import { DRIVE_FOLDER_MIME } from './gdrivepub.js';
+// the overt peek (v1.3.0): the tablet's one capture (peek.js) and the phone's viewer, both wired below
+import { createPeekCapture, createPeekViewer } from './peek.js';
+import { readPeekValue, peekClipType, peekKeepUntil } from './peeklogic.js';
 import {
   MEDIA_ANSWER_WAIT_MS, MEDIA_DECODE_WAIT_MS, mediaRefusal, mediaFirstAnswer, mediaLoadedPhase, mediaShownKind, mediaCardView, mediaPhaseOn,
   mediaCardFocus
@@ -134,7 +138,7 @@ let pinMode = 'verify';
 let pinStep = 1;
 let pinFirst = '';
 let pinBuffer = '';
-let pinOnSuccess = null; // what a correct code unlocks (default: the parent screen)
+let pinOnSuccess = enterParent; // what a correct code unlocks (default: the parent screen)
 let pinDone = null;      // v1.0.7: fires exactly once per pin session — success OR cancel
 
 /** Resolve the pin session once. Success consumes it BEFORE navigation, so the
@@ -2551,6 +2555,7 @@ async function openSiteForKid(rec) {
   // The lock counts a browsing session exactly like a video session (openWatch does this).
   await armScheduledLock();
   idleLastInputAt = Date.now();
+  peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
   const ok = await openSiteViewer({
     url: rec.url, rules: siteRulePayload(), title: rec.title || '', parentMode: false
   });
@@ -2616,6 +2621,7 @@ async function openLockedSite(url) {
   if (!siteViewerAvailable()) return release('אי אפשר לפתוח אתרים כאן — הנעילה שוחררה 🔓');
   await armScheduledLock();
   idleLastInputAt = Date.now();
+  peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
   const ok = await openSiteViewer({ url, rules, title: siteHostLabel(url), parentMode: false, locked: true });
   if (ok) { siteViewerOpen = true; lockCandidateSiteUrl = url; }
   return !!ok;
@@ -2629,6 +2635,7 @@ async function reopenForKid(url) {
   if (!siteViewerAvailable()) return;
   await loadSiteEntries();           // the rule was just written; open with it in hand
   idleLastInputAt = Date.now();
+  peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
   const ok = await openSiteViewer({ url, rules: siteRulePayload(), title: '', parentMode: false });
   if (ok) siteViewerOpen = true;
 }
@@ -2662,9 +2669,11 @@ async function onSiteLockTap() {
   if (!activeProfileId) return;
   const wasLocked = containState.active && containState.mode === 'site';
   // v1.0.76 — release/reopen use the ORIGINALLY locked page; a re-lock or a "dive in" uses
-  // the page the child is on NOW (lockCandidateSiteUrl), so locking deeper narrows the prefix.
+  // the page the child is on NOW, so locking deeper narrows the prefix. The page is read from the
+  // viewer BEFORE it closes below (closing clears the tracked URL). lockCandidateSiteUrl is only the
+  // page the viewer was OPENED on: kept for a viewer that does not answer (v1.2.2 correction).
   const lockedUrl = wasLocked ? containState.siteUrl : null;
-  const hereUrl = lockCandidateSiteUrl;
+  const hereUrl = (await siteViewerCurrentUrl()) || lockCandidateSiteUrl;
   await closeSiteViewer().catch(() => {});
   siteViewerOpen = false;
   // ⚠️ onDone is driven by the SUCCESS BOOLEAN, not a `settled` flag: consumePinDone(true)
@@ -2726,6 +2735,7 @@ async function onSiteLockTap() {
 async function openLockedSiteOrPlain(url) {
   if (containState.active && containState.mode === 'site') return openLockedSite(url);
   await loadSiteEntries();
+  peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
   const ok = await openSiteViewer({ url, rules: siteRulePayload(), title: siteHostLabel(url), parentMode: false });
   if (ok) { siteViewerOpen = true; lockCandidateSiteUrl = url; }
   return !!ok;
@@ -2737,6 +2747,7 @@ async function openSiteForParent(url, title) {
     await siteViewerUnavailableNote();
     return;
   }
+  peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
   const ok = await openSiteViewer({ url, rules: siteRulePayload(), title: title || '', parentMode: true });
   if (ok) siteViewerOpen = true;
 }
@@ -4901,7 +4912,7 @@ function startPin(mode, { onSuccess = enterParent, replace = false, title = '', 
   // floating kid video over it (z-index 60) is wrong, so the mini-player is torn down here.
   teardownMini();
   pinMode = mode; pinBuffer = ''; pinFirst = ''; pinStep = 1;
-  pinOnSuccess = onSuccess;
+  pinOnSuccess = typeof onSuccess === 'function' ? onSuccess : enterParent;
   pinDone = onDone;
   $('pin-msg').textContent = '';
   $('pin-title').textContent = mode === 'setup' ? 'בחרו קוד הורים חדש' : (title || 'הזינו קוד הורים');
@@ -9612,6 +9623,7 @@ function wire() {
     // hardware back, and a video that ends. Pure fullscreenOrientation returns null on
     // TV (no sensor, landscape by construction) — then nothing is touched.
     const entering = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    if (entering) peekCapture.onCovered(); // a full-screen video covers the banner: a running peek ends
     const want = fullscreenOrientation({ fullscreen: entering,
       tv: document.documentElement.classList.contains('tv') });
     if (want) setOrientation(want).catch(() => {});
@@ -10330,10 +10342,11 @@ function wire() {
  * state a finger could not.
  *
  * THREE RULES THE WHOLE SECTION KEEPS:
- *  - EVERYTHING IS OVERT. Nothing here captures anything — no camera, no microphone, no
- *    location: they are not commands at all (remotelogic.COMMANDS says why) — and what a
- *    command puts on this screen (a message, "find the tablet", a countdown) is put there
- *    in the open, where whoever holds the tablet sees it.
+ *  - EVERYTHING IS OVERT. Nothing here records anything in secret: the one camera and
+ *    microphone path is the overt peek (peek.js, behind the on-device arming switch), a
+ *    location is not a command at all (remotelogic.COMMANDS says why), and what a command
+ *    puts on this screen (a message, "find the tablet", a countdown, a peek's banner) is put
+ *    there in the open, where whoever holds the tablet sees it.
  *  - A LOCK SET FROM AFAR OPENS WITH THE PARENT CODE HERE. The remote lock rides the
  *    break screen (פתיחה להורים), the containment lock its own padlock, and the device
  *    levers (volume ceiling, dimming) are released from the parent screen —
@@ -10450,6 +10463,7 @@ async function runRemoteCommand(cmd) {
     case 'say': return remoteSay(x.text, x.speak === true);
     case 'media': return remoteMedia(x.file, x.auto === true);
     case 'profile': return remoteSwitchProfile(x.id);
+    case 'peek': return remotePeekCommand(cmd); // the overt peek: judged in peek.js, never gated by a lock
     default: return { ok: false, code: 'unsupported' };
   }
 }
@@ -10760,7 +10774,14 @@ async function remoteCloseSiteForCard() {
   const cur = nav.current();
   const view = cur ? cur.name : '';
   if (REMOTE_PARENT_VIEWS.includes(view)) return;
-  if (!remoteSiteBack) remoteSiteBack = { url: lockCandidateSiteUrl, view, pid: activeProfileId };
+  // The page the child is ON, read BEFORE the viewer closes (closing clears its page): the padlock's
+  // rule (onSiteLockTap). lockCandidateSiteUrl is only the page the viewer was OPENED on — the fallback
+  // for a viewer that does not answer. A child who had gone on inside the site came back to the opening page.
+  // read before the wait for the page: a profile switch during that wait must not be stamped on this site
+  const pid = activeProfileId;
+  const here = (await siteViewerCurrentUrl()) || lockCandidateSiteUrl;
+  if (!siteViewerOpen) return; // closed while its page was read: nothing to remember, nothing to close
+  if (!remoteSiteBack) remoteSiteBack = { url: here, view, pid };
   await closeSiteViewer();
   siteViewerOpen = false;
 }
@@ -10835,8 +10856,88 @@ const driveMedia = makeDriveMedia({
   dropToken: () => invalidateToken('http-401'),
   // the family's backup, under the id this device last saw it by. A read that fails THROWS
   // (db.getMeta) — and the sweep then removes nothing at all.
-  protectedIds: async () => { const m = await db.getMeta('drive'); return m && m.dbFileId ? [m.dbFileId] : []; }
+  protectedIds: async () => { const m = await db.getMeta('drive'); return m && m.dbFileId ? [m.dbFileId] : []; },
+  // the clips folder's type, named once (gdrivepub) and handed in: the peek's pure rules never name it
+  folderMime: DRIVE_FOLDER_MIME
 });
+
+/* ---- the overt peek (v1.3.0) — docs/REMOTE_CONTROL.md §14.2 ----
+ * A PARENT'S SWITCH ON THIS DEVICE, NOT A COMMAND THAT SWITCHES IT ON: arming asks the system's
+ * camera and microphone once, behind the parent code (the remote tab's own row). A start from a
+ * phone is judged HERE, by peeklogic.judgePeek, and is refused unless the switch is on, the app is
+ * on the screen and nothing covers it. The banner, the chime, the two-minute stop, the sealed clip
+ * and the live view are peek.js's. This block only wires them to the engine's mailbox, the family's
+ * Drive door (driveMedia) and this screen's state. */
+let peekPicture = null; // the phone panel's <video> setter (peekPanelDeps → bindPicture)
+const peekCapture = createPeekCapture({
+  foreground: () => !document.hidden && !inPipMode,
+  covered: async () => siteViewerOpen || !!document.fullscreenElement,
+  permitted: async () => { const p = await mediaPermissions(); return p.camera === true && p.microphone === true; },
+  readGrants: () => mediaPermissions(),
+  audit: (e) => { const r = remoteNow(); if (r) r.noteAudit(e); },
+  sigPut: (session, k, v) => { const r = remoteNow(); return r ? r.sigPut(session, k, v) : { ok: false, error: 'offline' }; },
+  sigGet: (session, k) => { const r = remoteNow(); return r ? r.sigGet(session, k) : { ok: false, error: 'offline' }; },
+  sigRemove: (session, k) => { const r = remoteNow(); if (r) r.sigRemove(session, k); },
+  clipSeal: (bytes, name) => { const r = remoteNow(); return r ? r.clipSeal(bytes, name) : null; },
+  uploadClip: (sealed, name) => driveMedia.uploadClip(sealed, name),
+  onState: () => { remoteStatusChanged(); if (typeof remotePanelRefresh === 'function') remotePanelRefresh(); }
+});
+const peekViewer = createPeekViewer({
+  send: (to, type, value) => { const r = remoteNow(); return r ? r.send(to, type, value) : { ok: false, error: 'offline' }; },
+  awaitAck: (cmdId, ms) => { const r = remoteNow(); return r ? r.awaitAck(cmdId, ms) : null; },
+  sigPut: (session, k, v) => { const r = remoteNow(); return r ? r.sigPut(session, k, v) : { ok: false, error: 'offline' }; },
+  sigGet: (session, k) => { const r = remoteNow(); return r ? r.sigGet(session, k) : { ok: false, error: 'offline' }; },
+  sigRemove: (session, k) => { const r = remoteNow(); if (r) r.sigRemove(session, k); },
+  attach: (stream) => { if (peekPicture) { try { peekPicture(stream); } catch { /* the picture is the panel's */ } } },
+  onState: () => { if (typeof remotePanelRefresh === 'function') { try { remotePanelRefresh(); } catch { /* a repaint */ } } }
+});
+
+/** The phone's `peek` command, judged on THIS device. A stop is always an ok: a stop with nothing
+ *  running ends nothing, and the parent's word is the same either way. */
+async function remotePeekCommand(cmd) {
+  const v = readPeekValue(cmd && cmd.x);
+  if (!v) return { ok: false, code: 'bad' };
+  if (v.action === 'stop') { await peekCapture.stop('parent'); return { ok: true, code: 'ok' }; }
+  const r = await peekCapture.start(v.session, cmd && cmd.from);
+  return { ok: r.ok === true, code: r.code || 'error' };
+}
+
+/** The 30-day retention of the clips (peeklogic.PEEK_KEEP_MS): whichever device opens the app
+ *  next sweeps them. Best effort and silent — with no Drive connection there is nothing to sweep. */
+function sweepPeekClips() {
+  driveMedia.sweepClips(Date.now()).catch(() => {});
+}
+
+/** Everything the phone's panel shows and drives for the peek: its viewer, this device's own
+ *  arming switch, the clip list, and a playable address for one clip. */
+function peekPanelDeps() {
+  return {
+    viewer: peekViewer,
+    self: {
+      state: () => peekCapture.state(),
+      why: () => peekCapture.lastReason(),
+      arm: () => peekCapture.arm(),
+      disarm: () => peekCapture.disarm()
+    },
+    bindPicture: (fn) => { peekPicture = typeof fn === 'function' ? fn : null; },
+    clips: async () => {
+      const r = await driveMedia.listClips();
+      return r && r.ok === true ? r.files.map((f) => ({ ...f, keepUntil: peekKeepUntil(f.at) })) : null;
+    },
+    openClip: (clip) => peekOpenClip(clip)
+  };
+}
+
+/** One clip, for the parent's phone: the Drive bytes, opened with the engine's key (the file name
+ *  is the seal's identity), and a playable address. The panel revokes the address when it closes. */
+async function peekOpenClip(clip) {
+  const got = await driveMedia.downloadClip(clip);
+  if (!got || got.ok !== true || !got.bytes) return { ok: false, code: 'download' };
+  const r = remoteNow();
+  const plain = r ? await r.clipOpen(got.bytes, clip.name) : null;
+  if (!plain) return { ok: false, code: 'open' };
+  return { ok: true, url: URL.createObjectURL(new Blob([plain], { type: peekClipType(plain) })) };
+}
 
 /**
  * A recording the parent made: a card, like a written message, with the video (or the
@@ -11010,7 +11111,8 @@ function dismissRemoteMedia() {
 /**
  * (The parent's side.) The tab asked for a recording: the system's file picker, or the
  * phone's own CAMERA APP → the File it hands back, or null. The app itself records
- * nothing and holds no camera permission — it is given a finished file. A picker nobody
+ * nothing; it is given a finished file. (CAMERA is declared since v1.3.0 for the overt peek,
+ * and it also gates this camera app's launch.) A picker nobody
  * answered simply never resolves, until the next one replaces it.
  */
 function remotePickMedia(source) {
@@ -11160,12 +11262,24 @@ async function applyRemoteContainWant(plan) {
   // the phone (classifyLink is the boundary for every address). Read BEFORE anything is written,
   // so a refusal leaves the lock that was there exactly as it was.
   let siteUrl = null;
+  let siteGrain = 'host';
   if (mode === 'site') {
     if (!siteViewerAvailable()) return { ok: false, code: 'native' };
     await loadSiteEntries();
     const row = typeof plan.siteId === 'string' ? siteShortcuts().find((e) => e.entryId === plan.siteId) : null;
     siteUrl = row && /^https:/i.test(row.url || '') ? row.url : null;
     if (!siteUrl || !rulesForLockedSite(siteRulePayload(), siteUrl).length) return { ok: false, code: 'no-site' };
+    if (plan.grain === 'page') {
+      // v1.2.2 — the PAGE the child is on when the lock arrives. The phone cannot see it, so the tablet
+      // reads it from the viewer BEFORE anything is closed or written (closing clears the tracked URL).
+      // It must be a page of THIS approved site, which the site's own rules decide. Otherwise the child
+      // is not on the site, and the lock that was there stays exactly as it was.
+      const here = await siteViewerCurrentUrl();
+      const pageRules = here ? rulesForLockedPage(rulesForLockedSite(siteRulePayload(), siteUrl), here) : [];
+      if (!pageRules.length) return { ok: false, code: 'no-page' };
+      siteUrl = here;
+      siteGrain = 'prefix';
+    }
   }
   if (mode === 'folder'
       && !(fid && (folders.some((f) => f.id === fid) || customFolderRows.some((r) => r && r.folderId === fid)))) {
@@ -11181,10 +11295,10 @@ async function applyRemoteContainWant(plan) {
   else await prefRemove(containFolderKey(pid)).catch(() => {});
   if (mode === 'site') {
     // ONE containment slot per profile: this replaces an app or folder lock, and a page lock
-    // from before. The WHOLE site, always — the phone cannot see which page the child is on,
-    // and a grain left behind by an earlier page lock must not narrow this one.
+    // from before. The grain is written every time, so a grain an earlier lock left behind cannot
+    // narrow this one: 'host' = the whole site (no page asked for); 'prefix' = the page read above.
     await prefSet(containSiteKey(pid), siteUrl);
-    await prefSet(containGrainKey(pid), 'host');
+    await prefSet(containGrainKey(pid), siteGrain);
   } else {
     await prefRemove(containSiteKey(pid)).catch(() => {});
     await prefRemove(containGrainKey(pid)).catch(() => {});
@@ -11223,7 +11337,7 @@ async function applyRemoteContainWant(plan) {
     if (containState.active) toast('ההורים נעלו את הילד על האתר — האתר ייפתח כשהילד יחזור למסך האתרים 🔒');
     return { ok: true };
   }
-  toast(mode === 'site' ? 'ההורים נעלו את הילד על האתר הזה 🔒'
+  toast(mode === 'site' ? (siteGrain === 'prefix' ? 'ההורים נעלו את הילד על הדף הזה 🔒' : 'ההורים נעלו את הילד על האתר הזה 🔒')
     : mode === 'folder' ? 'ההורים נעלו את האפליקציה על התיקיה הזו 🔒' : 'ההורים נעלו את האפליקציה 🔒');
   return { ok: true };
 }
@@ -11431,6 +11545,9 @@ async function remoteAppStatus(ctx) {
     if (Number(d.battery) >= 0) out.batt = d.battery;
     out.chg = d.charging === true;
   }
+  // the overt peek on THIS device (peek.js): off | armed | capturing, and why the last one ended
+  out.peek = peekCapture.state();
+  out.peekWhy = peekCapture.lastReason();
   try {
     const rec = await loadRemoteLock();
     const rl = evalRemoteLock(rec, now);
@@ -11534,7 +11651,8 @@ function initRemote() {
         profiles: () => profiles,
         localRestrictions: remoteLocalRestrictions,
         localRelease: remoteLocalRelease,
-        media: { pick: remotePickMedia, upload: (file) => driveMedia.upload(file), sweep: (at) => driveMedia.sweep(at) }
+        media: { pick: remotePickMedia, upload: (file) => driveMedia.upload(file), sweep: (at) => driveMedia.sweep(at) },
+        peek: peekPanelDeps()
       });
       remotePanelRefresh = remotePanel.refresh;
     } catch { remotePanel = null; remotePanelRefresh = null; }
@@ -11549,7 +11667,7 @@ function initRemote() {
     // asked once as the splash fades — a child who force-closed the app to escape a lock
     // meets the lock again, not the picker.
     startLockTicker();
-    setTimeout(() => { tickScheduledLock().catch(() => {}); paintRemoteCountdown().catch(() => {}); }, 1500);
+    setTimeout(() => { tickScheduledLock().catch(() => {}); paintRemoteCountdown().catch(() => {}); sweepPeekClips(); }, 1500);
     applyRemoteDevicePolicy().catch(() => {});
     remoteSettleRing().catch(() => {}); // a siren the last launch never finished
     // init() runs once per launch, and a launch is the app coming to the front
@@ -11621,6 +11739,8 @@ async function init() {
   onPipChanged((active) => {
     inPipMode = active;
     document.documentElement.classList.toggle('pip', active);
+    // a floating window is not the app's screen: a running peek ends, its banner is out of sight
+    if (active) peekCapture.onBackground();
     if (active) {
       // nobody can answer "עדיין צופים?" inside a PiP window — hold the idle clock
       idleLastInputAt = Date.now();
@@ -11675,6 +11795,7 @@ async function init() {
     // order). The window later going away has its own door (onPipHidden), which banks the
     // spot and pauses exactly like the body below.
     if (inPipMode) return;
+    peekCapture.onBackground(); // a running peek ends when the app leaves the screen (peek.js: foreground)
     // v1.0.57: read the playhead ONCE, BEFORE pausing — `saveWatchPosition` needs the live
     // clock, and the call watcher needs to know whether the video was actually PLAYING when
     // the app was taken away. After `pauseCurrent()` that answer is always "no", and arming

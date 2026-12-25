@@ -123,6 +123,39 @@ test('shareText under the kiosk lock COPIES instead of announcing a window that 
   assert.equal(await plat.shareText('הודעה'), 'native');
 });
 
+/* ---------------- the overt peek's permission read (v1.3.0) ---------------- */
+// mediaPermissions READS the camera and microphone grants and asks for neither: the peek asks
+// through the WebView, where the parent sees the system's dialog on the tablet, and reads the
+// outcome here. A refusal is the safe direction, so every doubt answers false for BOTH grants.
+
+test('mediaPermissions answers the two grants and refuses on every doubt (v1.3.0)', async () => {
+  const refused = { camera: false, microphone: false };
+  withPlugins({});
+  assert.deepEqual(await plat.mediaPermissions(), refused, 'no bridge');
+  withPlugins({ KidsNative: {} });
+  assert.deepEqual(await plat.mediaPermissions(), refused, 'a build without the method');
+  withPlugins({ KidsNative: { mediaPermissions: async () => { throw new Error('bridge gone'); } } });
+  assert.deepEqual(await plat.mediaPermissions(), refused, 'an async throw');
+  withPlugins({ KidsNative: { mediaPermissions: () => { throw new Error('sync'); } } });
+  assert.deepEqual(await plat.mediaPermissions(), refused, 'a synchronous throw');
+  for (const junk of [null, 'yes', 1, [], { camera: 'true', microphone: 1 }]) {
+    withPlugins({ KidsNative: { mediaPermissions: async () => junk } });
+    assert.deepEqual(await plat.mediaPermissions(), refused, `junk ${JSON.stringify(junk)}`);
+  }
+  // the two grants are read SEPARATELY: a camera without a microphone is not the peek's grant
+  withPlugins({ KidsNative: { mediaPermissions: async () => ({ camera: true, microphone: false }) } });
+  assert.deepEqual(await plat.mediaPermissions(), { camera: true, microphone: false });
+  withPlugins({ KidsNative: { mediaPermissions: async () => ({ camera: true, microphone: true }) } });
+  assert.deepEqual(await plat.mediaPermissions(), { camera: true, microphone: true });
+});
+
+test('mediaPermissions crosses the bridge with NO argument — it can only read (v1.3.0)', async () => {
+  let args = null;
+  withPlugins({ KidsNative: { mediaPermissions: async (...a) => { args = a; return { camera: false, microphone: false }; } } });
+  await plat.mediaPermissions();
+  assert.deepEqual(args, [], 'an argument across the bridge is a request in disguise');
+});
+
 /* ---------------- remote control: device levers (v1.2.0) ---------------- */
 // The six wrappers over KidsNativePlugin's v1.2.0 block. A remote command lands on a
 // child's tablet with no adult in front of it, so every one of them is pinned on the same

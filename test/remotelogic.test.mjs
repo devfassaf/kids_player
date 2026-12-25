@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as L from '../www/js/remotelogic.js';
 import { evalScheduledLock } from '../www/js/plan.js';
+import * as PL from '../www/js/peeklogic.js';
 import {
   REMOTE_PROTO, MAX_FUTURE_MS, LEASE_TTL_MS, STATUS_MIN_GAP_MS, STATUS_HEARTBEAT_MS,
   ONLINE_WINDOW_MS, STREAM_RETRY_MS, STREAM_FAILS_BEFORE_POLL, DEDUP_MAX_SEC, DEDUP_DEFAULT_SEC,
@@ -107,6 +108,20 @@ test('paths: one map, refusing anything that is not a clean id (no path injectio
   assert.equal(remotePaths('not-a-fid'), null);
 });
 
+test('the signalling names are the rules\' shape, EXACTLY — and the overt peek mints a session the engine admits', () => {
+  // firebase/database.rules.json: $session is 20 characters, 's' then base-36; $k is 8–40 characters, a letter then base-36
+  const P = remotePaths(FID);
+  const session = 's0123456789abcdefghi';
+  assert.equal(session.length, 20);
+  assert.equal(P.sig(session, 'phoneoffer'), `f/${FID}/sig/${session}/phoneoffer`);
+  assert.equal(P.sig(session, 'p'.repeat(40)), `f/${FID}/sig/${session}/${'p'.repeat(40)}`);
+  const badSessions = ['abcdefghijklmnopqrst', 'S0123456789abcdefghi', 's0123456789abcdefgh', 's0123456789abcdefghij', '../x', 'sshort'];
+  for (const s of badSessions) assert.equal(P.sig(s, 'phoneoffer'), null, JSON.stringify(s));
+  for (const k of ['Phone', 'phone_offer', '1phoneoffer', 'phone', 'p'.repeat(41)]) assert.equal(P.sig(session, k), null, JSON.stringify(k));
+  // the overt peek mints and checks its own session (peeklogic): the two must never disagree about a name
+  for (const s of [session, ...badSessions]) assert.equal(P.sig(s, 'phoneoffer') !== null, PL.isPeekSession(s), JSON.stringify(s));
+});
+
 test('the AAD names the node, so two nodes never share a binding', () => {
   const a = aadFor('cmd', TAB, 'c1');
   assert.equal(a, `kp${REMOTE_PROTO}/cmd/${TAB}/c1`);
@@ -143,7 +158,8 @@ test('every catalogued command builds, reads back identically, and carries its o
     ping: null, pause: null, resume: null, next: null, stop: null, home: null, exit: null, refresh: null,
     play: { key: 'yt:abc123' }, volume: { pct: 40 }, ring: { sec: 12 },
     say: { text: 'בואו לאכול', speak: true }, profile: { id: 'p_1' }, rename: { name: 'הטאבלט של נועם' },
-    media: { file: '1AbCdEfGhIjKlMnOpQrStUvWxYz012345', auto: true }
+    media: { file: '1AbCdEfGhIjKlMnOpQrStUvWxYz012345', auto: true },
+    peek: { action: 'start', session: 's0123456789abcdefghi' }
   };
   assert.deepEqual(Object.keys(samples).sort(), Object.keys(COMMANDS).sort(), 'a new command needs a sample here');
   for (const [t, x] of Object.entries(samples)) {
@@ -160,7 +176,11 @@ test('every catalogued command builds, reads back identically, and carries its o
   const labels = [...Object.values(COMMANDS), ...Object.values(WANTS)].map((c) => c.label);
   assert.equal(new Set(labels).size, labels.length, 'two requests share a label');
   assert.equal(isCommandType('toString'), false, 'inherited names are not commands');
-  assert.equal(isCommandType('peek'), false, 'camera/mic are NOT remote commands — by design');
+  // The overt peek IS a command (v1.3.0). Camera, microphone and location are NOT: the peek is the
+  // one capture the protocol has, and the tablet judges it (peeklogic.judgePeek).
+  assert.equal(isCommandType('peek'), true, 'the overt peek is the one capture command');
+  assert.equal(isCommandType('camera'), false);
+  assert.equal(isCommandType('microphone'), false);
   assert.equal(isCommandType('locate'), false);
 });
 
@@ -579,18 +599,21 @@ test('registry + status are read totally and clipped — they are drawn on the p
     play: { key: 'yt:1', title: 'שיר', pos: 31.6, dur: 180, paused: false },
     vol: 40, volMax: 60, keys: true, dim: 30, batt: 87, chg: true,
     lock: { forever: false, until: T0 + 60000, remote: true, tablet: true },
-    contain: { mode: 'folder', title: 'שירים', until: 0 }, kiosk: true,
+    contain: { mode: 'folder', title: 'שירים', until: 0 }, kiosk: true, peek: 'capturing', peekWhy: 'timeout',
     want: { lock: { at: T0 - 5, st: 'applied' }, nope: { at: 1 }, dim: 'x' }
   }, { at: T0 }));
   assert.equal(st.play.pos, 32);
   assert.equal(st.mode, 'poll');
+  assert.equal(st.peek, 'capturing', 'the overt peek state is published as one of its three words');
+  assert.equal(st.peekWhy, 'timeout', 'why the last peek ENDED is a catalogued reason, or nothing');
   assert.deepEqual(st.want, { lock: { at: T0 - 5, st: 'applied' } }, 'only catalogued wants, only well-formed');
   assert.deepEqual(st.lock, { forever: false, until: T0 + 60000, startsAt: 0, remote: true, tablet: true });
   // junk in, defaults out — never a throw, never an object where text is drawn
   const bare = readStatus({ v: 1, at: T0, play: 'x', lock: 7, profile: [], vol: 'loud', batt: null, view: { a: 1 } });
   assert.deepEqual(bare, {
     at: T0, fg: false, mode: 'sse', app: '', profile: null, view: '', folder: null, play: null,
-    vol: null, volMax: 100, keys: false, dim: 0, batt: null, chg: false, lock: null, contain: null, kiosk: false, want: {}
+    vol: null, volMax: 100, keys: false, dim: 0, batt: null, chg: false, lock: null, contain: null, kiosk: false,
+    peek: 'off', peekWhy: null, want: {}
   });
   assert.equal(readStatus(null), null);
   assert.equal(readStatus({ v: 1 }), null);
@@ -972,7 +995,7 @@ test('statusSummary reads like a sentence for every state', () => {
 test('commandGate: what may act on the screen the tablet is showing', () => {
   // an ordinary child screen: everything goes to its handler
   for (const t of Object.keys(L.COMMANDS)) assert.equal(L.commandGate(t, {}), null, t);
-  assert.equal(L.commandGate('peek', {}), 'unsupported');
+  // the peek is a command the tablet judges itself — no screen blocks the GATE (the tablet's judgement does)
   assert.equal(L.commandGate(undefined, {}), 'unsupported');
 
   // a parent is holding the tablet (parent screen / code screen): nothing moves under them
@@ -1003,9 +1026,12 @@ test('commandGate: what may act on the screen the tablet is showing', () => {
   // the profile picker: there is no library to act on
   const picker = { hasProfile: false };
   for (const t of ['play', 'pause', 'resume', 'next', 'stop', 'home', 'refresh']) assert.equal(L.commandGate(t, picker), 'no-profile', t);
-  for (const t of ['ping', 'volume', 'ring', 'say', 'media', 'exit', 'profile', 'rename']) assert.equal(L.commandGate(t, picker), null, t);
+  for (const t of ['ping', 'volume', 'ring', 'say', 'media', 'exit', 'profile', 'rename', 'peek']) assert.equal(L.commandGate(t, picker), null, t);
   // …and between them the four lists above name EVERY verb: a new one is placed deliberately
-  const judged = { parent: ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename'] };
+  // `peek` is placed deliberately, and NOT behind the parent screen: a parent at the tablet is
+  // exactly the one who may judge a peek, and the banner shows over that screen too. The tablet's
+  // own judgement (peeklogic.judgePeek) decides it.
+  const judged = { parent: ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'peek'] };
   assert.deepEqual([...judged.parent].sort(), Object.keys(L.COMMANDS).sort(), 'a new command must be judged against a parent holding the tablet');
 
   // the answer a parent can act on first
@@ -1383,8 +1409,11 @@ test('auditLine: who asked what of whom, and how it ended', () => {
   // a device that is gone from the registry: the line still reads
   assert.equal(L.auditLine({ dir: 'in', t: 'ping', from: 'dgone000000000000000', ok: true, code: 'ok' }, names), '⬇ בדיקת חיבור · בוצע');
   assert.equal(L.auditLine({ dir: 'in', t: 'ping', from: DEV, ok: true }, () => { throw new Error('x'); }), '⬇ בדיקת חיבור · בוצע');
+  // the overt peek: its start is a command like any other; its END is the tablet's own line, with the reason
+  assert.equal(L.auditLine({ dir: 'in', t: 'peek', from: DEV, ok: true }, names), '⬇ הצצה · מאת הטלפון של אמא · בוצע');
+  assert.equal(L.auditLine({ dir: 'in', t: 'peek', from: DEV, ok: true, code: 'ended:covered' }, names), '⬇ הצצה · מאת הטלפון של אמא · הסתיימה: מסך אחר נפתח במכשיר');
+  assert.equal(L.auditLine({ dir: 'in', t: 'peek', from: DEV, ok: true, code: 'ended:nonsense' }, names), '⬇ הצצה · מאת הטלפון של אמא · הסתיימה בשגיאה');
   // a type this build does not know is not invented
-  assert.equal(L.auditLine({ dir: 'in', t: 'peek', from: DEV, ok: true }, names), '');
   assert.equal(L.auditLine({ dir: 'out', t: 'want:nope', to: TAB, ok: true }, names), '');
   for (const junk of [null, undefined, {}, { t: 5 }, 'x']) assert.equal(L.auditLine(junk, names), '');
 });
@@ -1626,6 +1655,77 @@ test('siteLockSupported: only an app that knows the site mode gets one — anyth
   for (const v of ['1.2.0', '1.2.0-dev', '1.1.1', '1.0.99', '0.9.0', '', ' ', 'latest', '1.2', null, undefined, 3, {}]) {
     assert.equal(L.siteLockSupported(v), false, `${JSON.stringify(v)} does not`);
   }
+});
+
+test('peekSupported: the overt peek is offered only to a tablet on 1.3.0 or later — a debug build\'s "-dev" counts, an older or unknown version does not', () => {
+  assert.equal(L.PEEK_FROM, '1.3.0');
+  for (const v of ['1.3.0', '1.3.0-dev', '1.3.1', '1.4.0', '1.10.0', '2.0.0', '1.3.0+7']) {
+    assert.equal(L.peekSupported(v), true, `${v} runs the peek`);
+  }
+  for (const v of ['1.2.1', '1.2.2', '1.2.1-dev', '1.2.9', '1.1.99', '0.9.0', '', ' ', 'latest', '1.3', null, undefined, 3, {}]) {
+    assert.equal(L.peekSupported(v), false, `${JSON.stringify(v)} does not`);
+  }
+  // the phone's offer follows the same rule: an older tablet gets the version note, never the button
+  assert.equal(L.peekOffer({ version: '1.2.1', state: 'armed', known: true }).enabled, false, 'an older tablet is never offered the peek');
+  assert.equal(L.peekOffer({ version: '1.3.0-dev', state: 'armed', known: true }).enabled, true, 'an armed 1.3.0 debug build is offered it');
+});
+
+test('every peek refusal has words: the tablet\'s codes are ACK_CODES, the viewer\'s are its own, and a junk code reads as the plain refusal', () => {
+  const plain = L.peekRefusalText('no-such-code');
+  assert.ok(plain.length > 0);
+  for (const code of ['native', 'not-armed', 'not-foreground', 'covered', 'peeking', 'no-permission', 'no-media', 'bad', 'no-ack', 'write', 'ended', 'error']) {
+    assert.ok(L.peekRefusalText(code).length > 0, `${code} has words`);
+  }
+  assert.equal(L.peekRefusalText('not-armed'), ACK_CODES['not-armed'], 'the tablet\'s own words are the one set the panel shows');
+  assert.equal(L.peekRefusalText('ok'), plain, '"ok" is never a refusal');
+  for (const junk of [undefined, null, 7, {}, '__proto__', 'constructor']) {
+    assert.equal(L.peekRefusalText(junk), plain, `${String(junk)} reads as the plain refusal`);
+  }
+});
+
+test('the viewer\'s phase is said in words, a refusal by its own reason, and a phase with no words says nothing', () => {
+  for (const phase of ['starting', 'connecting', 'live', 'nolink', 'ended']) {
+    assert.ok(L.peekPhaseText(phase).length > 0, `${phase} has words`);
+  }
+  assert.equal(L.peekPhaseText('refused', 'not-armed'), ACK_CODES['not-armed']);
+  assert.match(L.peekPhaseText('nolink'), /מחוץ לרשת הבית/, 'a missing live link is not called an end');
+  assert.equal(L.peekPhaseText('idle'), '');
+  assert.equal(L.peekPhaseText(undefined), '');
+});
+
+test('the tablet\'s arming answer is said in words — a refusal says why, and anything that is not an answer says it did not happen', () => {
+  assert.match(L.peekArmText({ ok: true, code: 'armed' }), /מאושרת/);
+  assert.match(L.peekArmText({ ok: true, code: 'ok' }), /כובתה/);
+  assert.match(L.peekArmText({ ok: false, code: 'denied' }), /הרשאה/);
+  assert.match(L.peekArmText({ ok: false, code: 'native' }), /לא נתמכת/);
+  for (const junk of [null, undefined, 'armed', {}, { code: 'whatever' }]) {
+    assert.equal(L.peekArmText(junk), 'לא בוצע. נסו שוב', `${JSON.stringify(junk)} is not an answer`);
+  }
+});
+
+test('this tablet\'s switch is said in words, and the last peek\'s end follows the state only when there was one', () => {
+  assert.match(L.peekSelfText('capturing'), /פועלת/);
+  assert.match(L.peekSelfText('armed'), /מאושרת/);
+  assert.match(L.peekSelfText('off'), /כבויה/);
+  assert.match(L.peekSelfText('armed', 'timeout'), /שתי דקות/);
+  assert.match(L.peekSelfText('off', 'covered'), /מסך אחר/);
+  assert.doesNotMatch(L.peekSelfText('off', null), /הסתיימה/, 'no end is said when there was none');
+});
+
+test('a kept clip\'s line says when it was made, its size and until when it is kept — and junk is never shown as a date', () => {
+  const line = L.peekClipLine({ at: Date.UTC(2026, 11, 1, 10, 0), size: 3 * 1048576, keepUntil: Date.UTC(2026, 11, 31) });
+  assert.match(line, /3\.0 MB/);
+  assert.match(line, /נשמרת עד/);
+  assert.equal(L.peekClipLine({}), 'בלי תאריך');
+  assert.equal(L.peekClipLine(null), 'בלי תאריך');
+  assert.equal(L.peekClipLine({ at: NaN, size: -1, keepUntil: 0 }), 'בלי תאריך');
+  assert.doesNotMatch(L.peekClipLine({ at: Date.UTC(2026, 11, 1), size: 'big' }), /MB/);
+});
+
+test('a clip that will not play says why, in words', () => {
+  assert.match(L.peekClipErrorText('download'), /להוריד/);
+  assert.match(L.peekClipErrorText('open'), /מפתח/);
+  assert.equal(L.peekClipErrorText('whatever'), L.peekClipErrorText(undefined));
 });
 
 test('the site-lock refusal has its own sentence, reported under its own word', () => {

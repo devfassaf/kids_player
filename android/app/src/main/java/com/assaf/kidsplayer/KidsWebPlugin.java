@@ -236,6 +236,20 @@ public class KidsWebPlugin extends Plugin {
     }
 
     /**
+     * v1.2.2 — the page the child is on NOW, for a remote PAGE lock. The phone cannot see the child's
+     * page, so the tablet names it, from the URL this class tracks on the UI thread (currentPageUrl).
+     * Empty when no viewer is open: a closed viewer has no page, and the caller answers "no page"
+     * rather than guessing one.
+     */
+    @PluginMethod
+    public void currentUrl(PluginCall call) {
+        JSObject o = new JSObject();
+        boolean open = overlay != null && overlay.getVisibility() == View.VISIBLE;
+        o.put("url", open && currentPageUrl != null ? currentPageUrl : "");
+        call.resolve(o);
+    }
+
+    /**
      * Sign out of ONE site. Android's CookieManager has no per-host removal, so the cookies
      * are expired by name against that host — which is what a real sign-out does.
      *

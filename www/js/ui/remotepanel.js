@@ -13,12 +13,13 @@
 // id and reconciled by hand; nothing here uses innerHTML (names and titles come from other
 // devices).
 //
-// WHAT IT IS NOT: there is no camera, microphone or location control here, and there is no
-// hidden mode of anything — remotelogic.COMMANDS has no such command to send. Everything a
-// button below does is shown on the child's screen in the open. The one recording this tab
-// handles is the PARENT's own: a video or a voice note made on THIS phone, by the person
-// holding it (in the phone's camera app — the app records nothing itself), and sent to the
-// child's screen, where it is only played.
+// WHAT IT IS NOT: nothing here is hidden. The only control for a camera or a microphone is the
+// arming row on THIS device, behind the parent code (peek.js); a phone's peek button sends one
+// verb, start or stop, which the tablet judges (remotelogic.COMMANDS) and shows under a banner.
+// Everything a button below does is shown on the child's screen in the open. The one recording
+// this tab handles is the PARENT's own: a video or a voice note made on THIS phone, by the
+// person holding it (in the phone's camera app — the app records nothing itself), and sent to
+// the child's screen, where it is only played.
 
 import {
   remote, remoteNow, remoteWatch, enableRemote, rotateRemoteKey, disableRemote,
@@ -28,7 +29,8 @@ import {
   COMMANDS, DEDUP_MAX_SEC, DIM_MIN_PCT, statusSummary, statusChips, agoText, sentText, wantText, linkText,
   enableResultText, rotateResultText, disableResultText, urlResultText, localHeldText,
   diagnoseLine, auditLine, sendErrorText, minutesToMs, cardLeaves,
-  siteLockSupported, SITE_ID_RE
+  siteLockSupported, pageLockSupported, SITE_ID_RE,
+  peekOffer, peekPhaseText, peekArmText, peekSelfText, peekRefusalText, peekClipLine, peekClipErrorText
 } from '../remotelogic.js';
 import { mediaSendRefusal, mediaErrorText, mediaChosenText, mediaKeptAfterSend } from '../medialogic.js';
 import * as db from '../db.js';
@@ -52,7 +54,14 @@ const INTRO = 'שליטה מהמכשיר הזה במכשירים האחרים ש
 const NO_DEVICES = 'עדיין לא נמצאו מכשירים אחרים. פתחו את האפליקציה במכשיר של הילד — באותו חשבון Google '
   + 'ועם גיבוי פעיל — והוא יופיע כאן תוך כמה שניות.';
 const MEDIA_HINT = 'סרטון קצר או הודעה קולית מכם, שמוצגים על המסך של המכשיר. ההקלטה עולה ל-Google Drive של המשפחה, '
-  + 'והקלטות בנות יותר מיום נמחקות ממנו בשליחה הבאה. האפליקציה עצמה לא מצלמת ולא מקליטה: הצילום נעשה במצלמה של הטלפון הזה.';
+  + 'והקלטות בנות יותר מיום נמחקות ממנו בשליחה הבאה. האפליקציה עצמה לא מצלמת ולא מקליטה: הצילום נעשה במצלמה של הטלפון הזה. '
+  + 'בפעם הראשונה הטלפון עשוי לבקש הרשאה למצלמה, כדי לפתוח את מצלמת המערכת.';
+// The overt peek (v1.3.0): what the parent is told, and the viewer phases in which a peek runs.
+const PEEK_HINT = 'הצצה גלויה: הטאבלט מציג הודעה על המסך ומשמיע צליל בזמן ההצצה, והיא נעצרת לבד אחרי שתי דקות לכל היותר. '
+  + 'ההצצה פועלת רק כשהאפליקציה על המסך של הטאבלט, ורק אם אושרה שם.';
+// the phases in which a peek runs on the tablet (its stop button stays), and those in which it is still opening (a second start is refused)
+const PEEK_RUNNING = Object.freeze(['starting', 'connecting', 'live', 'nolink']);
+const PEEK_OPENING = Object.freeze(['starting', 'connecting', 'live']);
 const RECONNECTING = 'מתחבר מחדש…';
 const OFFLINE_HINT = 'המכשיר לא מחובר עכשיו. פקודה רגעית (השהיה, הודעה, צלצול) לא תגיע אליו; '
   + 'נעילה או הגבלת עוצמה יחולו כשהאפליקציה תיפתח בו — אם הן עדיין בתוקף.';
@@ -68,6 +77,8 @@ let ticks = 0;
 let held = [];          // what a remote parent left on, on THIS device
 let els = null;         // the static skeleton
 let lastLogSig = '';
+let peekWho = '';            // the device the live view was started for (the live box's label)
+let peekUrl = null;          // the playable address of the clip on screen — given back when it leaves
 const cards = new Map(); // deviceId → card
 const names = new Map(); // deviceId → name (for the activity log)
 let pickIndex = null;    // { pid, seq, videos } — the "play a video" picker's index
@@ -385,13 +396,21 @@ function containSection(c) {
     if (!SITE_ID_RE.test(siteId)) { c.wantErr.contain = 'אין אתר מאושר לנעול עליו — הוסיפו אתר בלשונית מקורות'; return null; }
     return { mode: 'site', siteId, durationMs: minutesToMs(w.containFor.input.value) };
   }, { act: 'contain-site' });
+  // the same approved site, locked to the PAGE the child is on when the lock arrives: the TABLET names
+  // that page (the phone cannot see it), and a tablet that is not on the site refuses it (v1.2.2)
+  w.containPageBtn = wantBtn(c, 'contain', '🌐 נעילה לדף שהילד נמצא בו', () => {
+    if (!c.profileId) { c.wantErr.contain = 'במכשיר לא נבחר פרופיל עכשיו'; return null; }
+    const siteId = w.containSite.value;
+    if (!SITE_ID_RE.test(siteId)) { c.wantErr.contain = 'אין אתר מאושר לנעול עליו — הוסיפו אתר בלשונית מקורות'; return null; }
+    return { mode: 'site', siteId, grain: 'page', durationMs: minutesToMs(w.containFor.input.value) };
+  }, { act: 'contain-page' });
   return section('🔒 נעילה לאפליקציה, לתיקייה או לאתר', [
     h('p', { class: 'hint', text: 'הילד נשאר בתוך האפליקציה, או רק בתיקייה שפתוחה אצלו עכשיו, ולא יכול לצאת. השחרור — מכאן, או במכשיר עצמו עם קוד ההורים.' }),
     w.containFor.wrap,
-    h('p', { class: 'hint', text: 'נעילה לאתר: הילד נשאר באתר מאושר אחד, כל האתר (לא דף בתוכו). האתרים לבחירה הם אלה שברשימת המקורות של הפרופיל.' }),
+    h('p', { class: 'hint', text: 'נעילה לאתר: הילד נשאר באתר מאושר אחד, בכל הדפים שלו. נעילה לדף: הילד נשאר בדף שהוא נמצא בו עכשיו בטאבלט ובדפים שבתוכו, והטאבלט הוא שקובע איזה דף. אם הילד לא באתר הזה כרגע, נעילה לדף לא תיכנס. האתרים לבחירה הם אלה שברשימת המקורות של הפרופיל.' }),
     w.containSite,
     w.containSiteNote,
-    h('div', { class: 'row-btns' }, [w.containSiteBtn]),
+    h('div', { class: 'row-btns' }, [w.containSiteBtn, w.containPageBtn]),
     h('div', { class: 'row-btns' }, [
       wantBtn(c, 'contain', '🔒 נעילה לאפליקציה', () => ({ mode: 'app', durationMs: minutesToMs(w.containFor.input.value) }), { act: 'contain-app' }),
       w.containFolder,
@@ -428,13 +447,185 @@ function paintSiteLock(c, d) {
   const w = c.w;
   if (!w.containSiteBtn) return;
   const ok = siteLockSupported(d.rec.app);
-  c.siteOk = ok;
+  // a PAGE lock needs 1.2.2: an older tablet would read the request as a lock on the whole site
+  const pageOk = pageLockSupported(d.rec.app);
   w.containSiteBtn.disabled = !ok;
+  w.containPageBtn.disabled = !pageOk;
   w.containSite.disabled = !ok;
-  setMsg(w.containSiteNote, ok ? null : {
+  setMsg(w.containSiteNote, !ok ? {
     text: 'נעילה לאתר דורשת שהמכשיר יעודכן לגרסה 1.2.1 לפחות. בגרסה הישנה הנעילה לא הייתה חלה בכלל.',
     kind: 'err'
-  });
+  } : !pageOk ? {
+    text: 'נעילה לדף דורשת שהמכשיר יעודכן לגרסה 1.2.2 לפחות. בגרסה הישנה הנעילה הייתה חלה על כל האתר, לא על הדף.',
+    kind: 'err'
+  } : null);
+}
+
+/* ---------------- the overt peek (v1.3.0) — what a parent sees of a tablet's peek ----------------
+ * The tablet decides every start (its switch, the screen, the cover); this tab only asks, and says
+ * what the viewer and the tablet report. No capture API is named here: the viewer is handed in. */
+
+/** Per device: start a peek from this phone. The live box above the list shows what follows. */
+function peekSection(c) {
+  const w = c.w;
+  w.peekStatus = msgLine();
+  w.peekStart = button('👁 הצצה', { cls: 'btn-primary', act: 'peek-start' });
+  w.peekStart.addEventListener('click', () => run(w.peekStart, async () => {
+    if (!deps.peek || !deps.peek.viewer) return;
+    peekWho = c.name || 'מכשיר';
+    const r = await deps.peek.viewer.start(c.id);
+    // a refusal that never reached the live box (it shows there once the viewer has started) is said on this card
+    const shown = deps.peek.viewer.phase() === 'refused';
+    c.peekNote = (r && r.ok === true) || shown ? null : peekRefusalText(r && r.code);
+  }));
+  return section('👁 הצצה גלויה', [
+    h('p', { class: 'hint', text: PEEK_HINT }),
+    w.peekStatus,
+    h('div', { class: 'row-btns' }, [w.peekStart])
+  ]);
+}
+
+/** The card's line and start button: what the tablet's own switch says, read from its status. */
+function paintPeek(c, d) {
+  const w = c.w;
+  if (!w || !w.peekStart || !deps.peek) return;
+  const stat = d.online ? d.stat : null;
+  const offer = peekOffer({ version: d.rec.app, state: stat ? stat.peek : 'off', known: !!stat });
+  const phase = deps.peek.viewer ? deps.peek.viewer.phase() : 'idle';
+  w.peekStart.disabled = !offer.enabled || PEEK_OPENING.includes(phase);
+  setMsg(w.peekStatus, c.peekNote ? { text: c.peekNote, kind: 'err' } : { text: offer.text, kind: '' });
+}
+
+/** The live box, above the device list: whichever peek this phone is viewing. It is shown in every
+ *  phase but idle — a refusal too, so the parent reads why nothing started. */
+function peekLiveBox() {
+  els.peekWho = h('p', { class: 'hint rc-peek-who' });
+  els.peekPhase = msgLine();
+  els.peekVideo = h('video', { class: 'rc-peek-video hidden', autoplay: true, playsinline: true, 'aria-label': 'תצוגה חיה מהטאבלט' });
+  els.peekStop = button('⏹ עצירת ההצצה', { cls: 'btn-danger', act: 'peek-stop' });
+  els.peekStop.addEventListener('click', () => run(els.peekStop, async () => {
+    if (deps.peek && deps.peek.viewer) await deps.peek.viewer.stop();
+  }));
+  els.peekLive = h('div', { class: 'rc-box hidden' }, [
+    h('h3', { class: 'rc-h', text: 'הצצה חיה' }), els.peekWho, els.peekVideo, els.peekPhase,
+    h('div', { class: 'row-btns' }, [els.peekStop])
+  ]);
+  return els.peekLive;
+}
+
+/** The live box follows the viewer: its phase in words, the picture while it is live, and stop
+ *  while a peek runs. The viewer's own changes come in through remotePanelRefresh. */
+function paintLive() {
+  if (!els || !els.peekLive || !deps.peek || !deps.peek.viewer) return;
+  const phase = deps.peek.viewer.phase();
+  const on = phase !== 'idle';
+  showIf(els.peekLive, on);
+  if (!on) { if (els.peekVideo.srcObject) els.peekVideo.srcObject = null; return; }
+  setText(els.peekWho, peekWho ? 'במכשיר: ' + peekWho : '');
+  const why = typeof deps.peek.viewer.reason === 'function' ? deps.peek.viewer.reason() : null;
+  setMsg(els.peekPhase, { text: peekPhaseText(phase, why), kind: phase === 'refused' ? 'err' : '' });
+  showIf(els.peekVideo, phase === 'live');
+  showIf(els.peekStop, PEEK_RUNNING.includes(phase));
+}
+
+/** The viewer's picture, bound at mount: the stream while it is live, nothing once the peek ends. */
+function setLivePicture(stream) {
+  if (!els || !els.peekVideo) return;
+  els.peekVideo.srcObject = stream || null;
+  if (stream) els.peekVideo.play().catch(() => { /* a stricter device waits for the parent's tap */ });
+}
+
+/** This device's own switch, for a CHILD's device only. It sits in the parent tab, behind the parent
+ *  code, so a child cannot reach it: arming is the parent's act, made on the tablet itself. */
+function peekArmRow() {
+  els.selfPeekState = msgLine();
+  els.selfPeekBtn = button('', { cls: 'btn-primary', act: 'self-peek' });
+  els.selfPeekBtn.addEventListener('click', () => run(els.selfPeekBtn, async () => {
+    if (!deps.peek || !deps.peek.self) return;
+    const on = deps.peek.self.state() !== 'off';
+    const r = on ? await deps.peek.self.disarm() : await deps.peek.self.arm();
+    setMsg(els.selfPeekState, { text: peekArmText(r), kind: r && r.ok === true ? '' : 'err' });
+  }));
+  els.selfPeek = h('div', { class: 'rc-peek-arm hidden' }, [
+    h('p', { class: 'hint', text: 'אישור ההצצה כאן מאפשר להורים להתחיל הצצה מהטלפון שלהם. המערכת תבקש הרשאה למצלמה ולמיקרופון, '
+      + 'ובכל הצצה הילד יראה הודעה על המסך ושמע צליל.' }),
+    els.selfPeekState,
+    h('div', { class: 'row-btns' }, [els.selfPeekBtn])
+  ]);
+  return els.selfPeek;
+}
+
+function paintSelfPeek(parent) {
+  if (!els || !els.selfPeek) return;
+  const on = !!deps.peek && !!deps.peek.self && !parent;
+  showIf(els.selfPeek, on);
+  if (!on) return;
+  const state = deps.peek.self.state();
+  setText(els.selfPeekBtn, state === 'off' ? 'אישור הצצה במכשיר הזה' : 'ביטול האישור');
+  setMsg(els.selfPeekState, { text: peekSelfText(state, deps.peek.self.why()), kind: '' });
+}
+
+/** The clips the family's Drive keeps for 30 days: listed here, played only here. */
+function clipsBox() {
+  els.clipsNote = msgLine();
+  els.clipsList = h('div', { class: 'rc-clips' });
+  els.clipsPlayer = h('video', { class: 'rc-peek-video hidden', controls: true, playsinline: true, 'aria-label': 'הצצה שמורה' });
+  const refresh = button('רענון הרשימה', { act: 'peek-clips' });
+  refresh.addEventListener('click', () => run(refresh, () => loadPeekClips()));
+  const close = button('סגירת ההצצה', { act: 'peek-clip-close' });
+  close.addEventListener('click', () => closePeekClip());
+  els.clipsBox = h('div', { class: deps.peek ? 'rc-box' : 'rc-box hidden' }, [
+    h('h3', { class: 'rc-h', text: 'הצצות שמורות' }),
+    h('p', { class: 'hint', text: 'הצצה נשמרת מוצפנת ב-Drive של המשפחה ל-30 יום, ואז נמחקת. אפשר להשמיע אותה רק מהטלפונים של ההורים.' }),
+    els.clipsNote, els.clipsList, els.clipsPlayer,
+    h('div', { class: 'row-btns' }, [refresh, close])
+  ]);
+  return els.clipsBox;
+}
+
+/** The list is read when the tab comes on screen, and again on the refresh button. */
+async function loadPeekClips() {
+  if (!els || !els.clipsBox || !deps.peek || typeof deps.peek.clips !== 'function') return;
+  setMsg(els.clipsNote, { text: 'קוראים את הרשימה מ-Drive…', kind: '' });
+  const list = await deps.peek.clips();
+  if (list === null) {
+    els.clipsList.replaceChildren();
+    setMsg(els.clipsNote, { text: 'לא ניתן לקרוא את הרשימה עכשיו. נסו שוב בעוד רגע', kind: 'err' });
+    return;
+  }
+  setMsg(els.clipsNote, list.length ? null : { text: 'אין הצצות שמורות', kind: '' });
+  els.clipsList.replaceChildren(...list.map(clipRow));
+}
+
+function clipRow(clip) {
+  const play = button('▶ הפעלה', { act: 'peek-clip-play' });
+  play.addEventListener('click', () => run(play, () => playPeekClip(clip)));
+  return h('div', { class: 'rc-clip' }, [h('span', { class: 'rc-clip-line', text: peekClipLine(clip) }), play]);
+}
+
+async function playPeekClip(clip) {
+  if (!deps.peek || typeof deps.peek.openClip !== 'function') return;
+  const r = await deps.peek.openClip(clip);
+  if (!r || r.ok !== true || !r.url) { setMsg(els.clipsNote, { text: peekClipErrorText(r && r.code), kind: 'err' }); return; }
+  closePeekClip();
+  setMsg(els.clipsNote, null);
+  peekUrl = r.url;
+  els.clipsPlayer.src = r.url;
+  showIf(els.clipsPlayer, true);
+  els.clipsPlayer.play().catch(() => { /* the parent's own tap starts it */ });
+}
+
+/** The clip on screen leaves: its playback stops and its playable address is given back. */
+function closePeekClip() {
+  if (peekUrl) {
+    try { URL.revokeObjectURL(peekUrl); } catch { /* already given back */ }
+    peekUrl = null;
+  }
+  if (!els || !els.clipsPlayer) return;
+  try { els.clipsPlayer.pause(); } catch { /* not playing */ }
+  els.clipsPlayer.removeAttribute('src');
+  els.clipsPlayer.load();
+  showIf(els.clipsPlayer, false);
 }
 
 function messageSection(c) {
@@ -566,6 +757,7 @@ function moreSection(c) {
 function buildControls(c, controlled) {
   c.w = {};
   c.note = null;
+  c.peekNote = null;
   c.lastCmd = null;
   c.wantErr = {};
   c.mediaFile = null;
@@ -579,7 +771,7 @@ function buildControls(c, controlled) {
   ]);
   c.controls.replaceChildren(
     w.offline, quick, w.fb,
-    playSection(c), volumeSection(c), lockSection(c), containSection(c), messageSection(c), mediaSection(c), moreSection(c)
+    playSection(c), volumeSection(c), lockSection(c), containSection(c), messageSection(c), mediaSection(c), peekSection(c), moreSection(c)
   );
 }
 
@@ -671,6 +863,7 @@ function updateCard(c, d, e, now) {
   setMsg(w.containFb, wantLine(c, e, 'contain'));
   setMsg(w.dimFb, wantLine(c, e, 'dim'));
   paintSiteLock(c, d);
+  paintPeek(c, d);
   if (c.sitesFor !== c.profileId) { c.sitesFor = c.profileId; refreshSiteChoices(c).catch(() => {}); }
 
   if (stat) {
@@ -717,6 +910,7 @@ function paintSelf(s) {
   if (els.selfName.getAttribute('placeholder') !== ph) els.selfName.setAttribute('placeholder', ph);
   const parent = s.role === 'parent';
   if (document.activeElement !== els.selfParent && els.selfParent.checked !== parent) els.selfParent.checked = parent;
+  paintSelfPeek(parent);
 }
 
 function paintDevices(e, s) {
@@ -800,6 +994,7 @@ function paint() {
   paintSetup(s);
   paintSelf(s);
   paintDevices(e, s);
+  paintLive();
   paintAdvanced(e, s);
 }
 
@@ -1008,7 +1203,8 @@ function buildSkeleton() {
   els.selfBody = h('div', null, [
     h('div', { class: 'rc-field' }, [h('span', { class: 'rc-field-label', text: 'השם שהמכשירים האחרים רואים' }), h('div', { class: 'rc-inline' }, [els.selfName, nameSave])]),
     h('label', { class: 'switch-row rc-switch' }, [els.selfParent, h('span', { text: 'זה מכשיר של הורה — לא לשלוט בו מרחוק' })]),
-    h('p', { class: 'hint rc-sub', text: 'מכשיר של הורה לא מקבל פקודות ולא מדווח מה מתנגן בו, אבל אפשר לשלוט ממנו בשאר המכשירים.' })
+    h('p', { class: 'hint rc-sub', text: 'מכשיר של הורה לא מקבל פקודות ולא מדווח מה מתנגן בו, אבל אפשר לשלוט ממנו בשאר המכשירים.' }),
+    peekArmRow()
   ]);
   els.selfHeldText = h('p', { class: 'form-msg rc-line warn' });
   const release = button('שחרור כל ההגבלות במכשיר הזה', { cls: 'btn-danger', act: 'self-release' });
@@ -1029,7 +1225,7 @@ function buildSkeleton() {
   ]);
 
   buildAdvanced();
-  root.replaceChildren(h('p', { class: 'hint', text: INTRO }), els.link, els.notice, els.setup, els.devWrap, els.self, els.adv);
+  root.replaceChildren(h('p', { class: 'hint', text: INTRO }), els.link, els.notice, els.setup, peekLiveBox(), els.devWrap, clipsBox(), els.self, els.adv);
 }
 
 /* ---------------- public ---------------- */
@@ -1048,6 +1244,8 @@ export function mountRemotePanel(rootEl, d) {
   root = rootEl;
   deps = d && typeof d === 'object' ? d : {};
   buildSkeleton();
+  // the viewer's picture goes into the live box, which belongs to this tab
+  if (deps.peek && typeof deps.peek.bindPicture === 'function') deps.peek.bindPicture(setLivePicture);
   return { show: showPanel, hide: hidePanel, refresh: schedulePaint };
 }
 
@@ -1072,6 +1270,8 @@ async function showPanel() {
   schedulePaint();
   try { await remoteWatch(true); } catch { /* never throws by contract */ }
   schedulePaint();
+  // the kept clips are read when the tab comes on screen (the refresh button reads them again)
+  if (visible) loadPeekClips().catch(() => { /* the list line says that it could not be read */ });
 }
 
 /** The tab (or the whole parent screen) was left: stop watching — a tablet nobody looks at
@@ -1088,5 +1288,9 @@ function hidePanel() {
   setMsg(els.notice, null);
   setMsg(els.urlMsg, null);
   setMsg(els.dedupMsg, null);
+  // a peek's refusal on a card belongs to its visit too; a clip on screen leaves with the tab
+  // (its playback stops and its object address is given back)
+  for (const c of cards.values()) c.peekNote = null;
+  closePeekClip();
   remoteWatch(false).catch(() => {});
 }

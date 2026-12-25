@@ -843,9 +843,26 @@ test('the engine is lazy, forgets its failures, stops on stopSpeaking and is shu
 
 /* ---------------- the manifest ---------------- */
 
-test('both manifests declare the TTS and camera-app <queries> actions, nothing else, and still exactly SIX permissions (v1.2.0)', () => {
-  const SIX = ['FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'INTERNET', 'POST_NOTIFICATIONS',
-    'REORDER_TASKS', 'REQUEST_INSTALL_PACKAGES'];
+test('the overt peek reads the camera and microphone grants and asks for neither, in both copies (v1.3.0)', () => {
+  for (const { f, plug } of plugins) {
+    const body = method(plug, 'public void mediaPermissions(PluginCall call)', f);
+    // it READS each grant through the compat call (minSdk 22: Context.checkSelfPermission is API 23)
+    assert.match(body, /ContextCompat\.checkSelfPermission\(ctx, Manifest\.permission\.CAMERA\)\s*==\s*PackageManager\.PERMISSION_GRANTED/,
+      `${f}: the camera grant is not read`);
+    assert.match(body, /ContextCompat\.checkSelfPermission\(ctx, Manifest\.permission\.RECORD_AUDIO\)\s*==\s*PackageManager\.PERMISSION_GRANTED/,
+      `${f}: the microphone grant is not read`);
+    // it ASKS for nothing and never REJECTS: a refusal is an answer of false, never a failed call
+    assert.doesNotMatch(body, /request|ForAlias|reject\(/, `${f}: mediaPermissions asks for a grant or rejects the call`);
+    assert.match(body, /ret\.put\("camera", camera\);\s*ret\.put\("microphone", microphone\);\s*call\.resolve\(ret\);/,
+      `${f}: the answer is not { camera, microphone }`);
+  }
+});
+
+test('both manifests declare the TTS and camera-app <queries> actions, nothing else, and exactly NINE permissions (six from v1.2.0, the overt peek\'s three from v1.3.0)', () => {
+  // the overt peek's three are the ONLY additions since v1.2.0, and they are named here so that a
+  // fourth can never slip in beside them unreviewed (docs/REMOTE_CONTROL.md §14.2)
+  const NINE = ['CAMERA', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'INTERNET', 'MODIFY_AUDIO_SETTINGS',
+    'POST_NOTIFICATIONS', 'RECORD_AUDIO', 'REORDER_TASKS', 'REQUEST_INSTALL_PACKAGES'];
   for (const { f, xml } of manifests) {
     // What this app may SEE of other packages — each entry there for one named reason.
     const blocks = xml.match(/<queries>[\s\S]*?<\/queries>/g) || [];
@@ -874,17 +891,21 @@ test('both manifests declare the TTS and camera-app <queries> actions, nothing e
     assert.equal(blocks.length, 1, `${f}: a second <queries> element appeared`);
     assert.equal(blocks[0].replace(ENTRY, '').replace(/<\/?queries>|\s/g, ''), '',
       `${f}: <queries> holds something besides its two actions`);
-    // …and it is a declaration, NOT a permission: the feature must add none. \b also
-    // catches <uses-permission-sdk-23>.
+    // …the permissions are the NINE named above, and no more: a permission is the one thing this
+    // feature may not add without a review. \b also catches <uses-permission-sdk-23>.
     const names = (xml.match(/<uses-permission\b[^>]*>/g) || [])
       .map((tag) => (/android:name="android\.permission\.([A-Z_]+)"/.exec(tag) || [])[1] || tag).sort();
-    assert.deepEqual(names, SIX,
-      `${f}: the declared permissions changed — the remote control is permission-free by construction`);
+    assert.deepEqual(names, NINE,
+      `${f}: the declared permissions changed — only a review may add one (docs/REMOTE_CONTROL.md §14.2)`);
   }
   // …and the plugin asks Capacitor for nothing new either
   for (const { f, plug } of plugins) {
     assert.equal(count(plug, /@Permission\(/g), 1, `${f}: the plugin declares a new runtime permission alias`);
-    assert.equal(count(plug, /Manifest\.permission\./g), 1, `${f}: the plugin names a permission besides POST_NOTIFICATIONS`);
+    // v1.3.0: the plugin names THREE runtime permissions — the notification prompt it always had, and
+    // the overt peek's camera and microphone, which mediaPermissions only READS and never requests.
+    const named = [...plug.matchAll(/Manifest\.permission\.([A-Z_]+)/g)].map((m) => m[1]).sort();
+    assert.deepEqual(named, ['CAMERA', 'POST_NOTIFICATIONS', 'RECORD_AUDIO'],
+      `${f}: the plugin names a permission beyond those three — a new runtime prompt belongs in a review`);
     assert.match(plug, /@CapacitorPlugin\(name = "KidsNative"/, `${f}: the plugin's bridge name changed — every platform.js wrapper is dead`);
   }
 });

@@ -112,6 +112,10 @@ const FID_RE = /^[0-9a-f]{64}$/;
 /** The family's mailbox address: 64 hex chars derived from the family key (remotecrypto). */
 export function isFid(s) { return typeof s === 'string' && FID_RE.test(s); }
 
+/** A signalling session: EXACTLY the rules' `$session` shape — 's' and 19 base-36 characters. */
+const SIG_SESSION_RE = /^s[0-9a-z]{19}$/;
+export function isSigSession(s) { return typeof s === 'string' && SIG_SESSION_RE.test(s); }
+
 /* ---------------- paths + binding ---------------- */
 
 /**
@@ -143,7 +147,7 @@ export function remotePaths(fid) {
     want: (d, n) => (ok(d) && isWantName(n) ? `${root}/to/${d}/want/${n}` : null),
     watch: (d) => (ok(d) ? `${root}/to/${d}/watch` : null),
     clk: (d) => (ok(d) ? `${root}/to/${d}/clk` : null),
-    sig: (s, k) => (ok(s, k) ? `${root}/sig/${s}/${k}` : null)
+    sig: (s, k) => (isSigSession(s) && ok(k) ? `${root}/sig/${s}/${k}` : null)
   };
 }
 
@@ -284,6 +288,23 @@ export const COMMANDS = Object.freeze({
       return DRIVE_FILE_RE.test(file) ? { ok: true, value: { file, auto: x.auto === true } } : { ok: false };
     }
   },
+  // The overt peek (docs/REMOTE_CONTROL.md §14.2). `start` names the session its live view
+  // will signal in; `stop` needs nothing. The tablet judges every start (peeklogic.judgePeek:
+  // armed on THAT device, app on the screen, nothing covering the indication, permissions
+  // already granted). dedup 0: each start is its own peek — a second press while one runs is
+  // answered `peeking`, never joined. This file imports nothing, so the value rule here is
+  // the same as peeklogic.readPeekValue (a test pins that the two agree).
+  peek: {
+    ttl: 30000, dedup: 0, label: 'הצצה',
+    read: (x) => {
+      const action = isObj(x) ? x.action : null;
+      if (action === 'stop') return { ok: true, value: { action: 'stop' } };
+      if (action === 'start' && isObj(x) && typeof x.session === 'string' && /^s[0-9a-z]{19}$/.test(x.session)) {
+        return { ok: true, value: { action: 'start', session: x.session } };
+      }
+      return { ok: false };
+    }
+  },
   profile: {
     ttl: 30000, dedup: 5, label: 'החלפת פרופיל',
     read: (x) => {
@@ -347,12 +368,17 @@ export const WANTS = Object.freeze({
       // in its own list of the active profile, and refuses an id it does not hold (no-site)
       const siteId = typeof x.siteId === 'string' ? x.siteId.trim() : '';
       if (x.mode === 'site' && !SITE_ID_RE.test(siteId)) return { ok: false };
+      // v1.2.2 — the grain of a site lock. Absent (every 1.2.1 phone) = the whole site. 'page' = the
+      // page the child is on when the lock arrives, which the TABLET names. Any other grain is
+      // refused: a lock whose scope cannot be read must never be applied as the wider one.
+      if (x.mode === 'site' && x.grain !== undefined && x.grain !== 'host' && x.grain !== 'page') return { ok: false };
       return {
         ok: true,
         value: {
           mode: x.mode,
           folderId: x.mode === 'folder' ? folderId : null,
           ...(x.mode === 'site' ? { siteId } : {}),
+          ...(x.mode === 'site' && x.grain === 'page' ? { grain: 'page' } : {}),
           durationMs: clampInt(x.durationMs, 0, 24 * H, 0)
         }
       };
@@ -488,7 +514,16 @@ export const ACK_CODES = Object.freeze({
   'outside-lock': 'הסרטון מחוץ לנעילה שהמכשיר נמצא בה',
   'no-folder': 'התיקייה לא נמצאה במכשיר',
   'no-site': 'האתר לא ברשימה המאושרת של הפרופיל במכשיר',
+  // a PAGE lock (v1.2.2): the child is not on a page of the chosen site when the lock arrives
+  'no-page': 'הילד לא נמצא עכשיו בדף של האתר הזה במכשיר',
   native: 'לא נתמך במכשיר הזה',
+  // the overt peek (v1.3.0): every refusal the tablet can give a start, in the order it judges
+  'not-armed': 'ההצצה לא מאושרת במכשיר — ההורים צריכים להפעיל אותה בטאבלט עם קוד ההורים',
+  'not-foreground': 'האפליקציה לא על המסך במכשיר',
+  peeking: 'ההצצה כבר פועלת במכשיר',
+  covered: 'מסך אחר פתוח במכשיר — ההצצה לא יכולה להתחיל',
+  'no-permission': 'המכשיר לא אישר מצלמה ומיקרופון לאפליקציה',
+  'no-media': 'המצלמה או המיקרופון לא נפתחו במכשיר — נסו שוב',
   // a recorded message (the `media` command): why the tablet did not show it
   'no-drive': 'המכשיר לא מחובר ל-Drive של המשפחה',
   'no-file': 'ההקלטה לא נמצאה ב-Drive של המשפחה',
@@ -706,6 +741,11 @@ export function readStatus(o) {
     lock,
     contain,
     kiosk: o.kiosk === true,
+    // the overt peek on this device (v1.3.0): what it is doing. Anything else reads as 'off'
+    // — the safe answer, and the one a parent's screen must not take for "capturing".
+    peek: o.peek === 'capturing' || o.peek === 'armed' ? o.peek : 'off',
+    // why the LAST capture ended (the phone writes the same line into its log) — or null
+    peekWhy: typeof o.peekWhy === 'string' && hasOwn(PEEK_END_TEXT, o.peekWhy) ? o.peekWhy : null,
     want
   };
 }
@@ -951,7 +991,11 @@ export function containPlan(want, serverNow) {
   if (!forever && now >= want.at + want.x.durationMs) return { kind: 'expired' };
   const remainingMs = forever ? 0 : Math.min(want.x.durationMs, want.at + want.x.durationMs - now);
   const plan = { kind: 'set', mode: want.x.mode, folderId: want.x.folderId || null, remainingMs, forever };
-  if (want.x.mode === 'site') plan.siteId = want.x.siteId;
+  if (want.x.mode === 'site') {
+    plan.siteId = want.x.siteId;
+    // a want from before v1.2.2 has no grain: the whole site, as it always was (no key is added for it)
+    if (want.x.grain === 'page') plan.grain = 'page';
+  }
   return plan;
 }
 
@@ -960,6 +1004,9 @@ export const SITE_ID_RE = /^sc:[0-9a-f]{8}$/;
 
 /** The first app version that can lock a child to an approved website (the `site` mode). */
 export const SITE_LOCK_FROM = '1.2.1';
+
+/** The first app version that can lock a child to the PAGE they are on (the `page` grain of a site lock). */
+export const PAGE_LOCK_FROM = '1.2.2';
 
 function semver(s) {
   const m = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:[-+].*)?$/.exec(typeof s === 'string' ? s.trim() : '');
@@ -972,8 +1019,130 @@ function semver(s) {
  * the phone must refuse to send it, never send and hope. An unknown version is refused too.
  */
 export function siteLockSupported(appVersion) {
+  return versionAtLeast(appVersion, SITE_LOCK_FROM);
+}
+
+/**
+ * May a PAGE lock be sent to a tablet on this app version? Before 1.2.2 the tablet reads a site lock
+ * without its grain, so a page request would lock the WHOLE site and be acknowledged as done. The
+ * phone therefore disables the page button below PAGE_LOCK_FROM, and for an unknown version too.
+ */
+export function pageLockSupported(appVersion) {
+  return versionAtLeast(appVersion, PAGE_LOCK_FROM);
+}
+
+/** Why a peek ENDED, in the parent's words — the activity log's line for it. The reasons are
+ *  peeklogic.PEEK_END_REASONS; a test pins that the two lists are the same. */
+export const PEEK_END_TEXT = Object.freeze({
+  parent: 'הסתיימה בעצירה של ההורים',
+  timeout: 'הסתיימה אחרי שתי דקות',
+  background: 'הסתיימה: האפליקציה ירדה מהמסך',
+  covered: 'הסתיימה: מסך אחר נפתח במכשיר',
+  disarmed: 'הסתיימה: ההצצה כובתה במכשיר',
+  error: 'הסתיימה בשגיאה'
+});
+
+export function peekEndText(reason) {
+  return hasOwn(PEEK_END_TEXT, reason) ? PEEK_END_TEXT[reason] : PEEK_END_TEXT.error;
+}
+
+/**
+ * What the parent's phone may offer for the overt peek on ONE tablet — decided here so the
+ * panel only draws it. `known` is false until a status has been read from that tablet: the
+ * honest answer then is "no word yet", never "off". An older app gets no peek at all.
+ * → { enabled, text }.
+ */
+export function peekOffer({ version = '', state = 'off', known = false } = {}) {
+  if (!peekSupported(version)) return { enabled: false, text: 'ההצצה זמינה מגרסה ' + PEEK_FROM + ' ומעלה של האפליקציה — עדכנו את הטאבלט' };
+  if (known !== true) return { enabled: false, text: 'עוד אין מידע מהטאבלט על ההצצה — פתחו את הלשונית כדי לקבל אותו' };
+  if (state === 'capturing') return { enabled: false, text: 'הצצה פועלת עכשיו בטאבלט' };
+  if (state === 'armed') return { enabled: true, text: 'ההצצה מאושרת בטאבלט — אפשר להתחיל' };
+  return { enabled: false, text: 'ההצצה לא מאושרת בטאבלט — ההורים צריכים להפעיל אותה שם, עם קוד ההורים' };
+}
+
+/* ---------------- the overt peek, in the parent's words (v1.3.0) ----------------
+ * Pure: the panel shows only what these say, and a test reads every one of them. None names a
+ * capture API — what the parent reads is what the tablet SHOWS (the banner, the chime), never
+ * what the app can do. */
+
+/* The viewer's own refusals: a start that never reached the tablet, or a tablet that did not answer.
+ * Every code the tablet can give a start is in ACK_CODES above — one set of words for every refusal. */
+const PEEK_LOCAL_REFUSAL = Object.freeze({
+  'no-ack': 'הטאבלט לא ענה, וייתכן שהוא לא מחובר. ההצצה לא התחילה',
+  write: 'הבקשה לא נשלחה. בדקו את החיבור ונסו שוב',
+  ended: 'ההצצה הסתיימה לפני שהתחילה',
+  error: 'ההצצה לא התחילה'
+});
+
+/** Why a peek did not start, in words. 'ok' is never a refusal; an unknown code reads as the plain "did not start". */
+export function peekRefusalText(code) {
+  if (code !== 'ok' && hasOwn(ACK_CODES, code)) return ACK_CODES[code];
+  return hasOwn(PEEK_LOCAL_REFUSAL, code) ? PEEK_LOCAL_REFUSAL[code] : PEEK_LOCAL_REFUSAL.error;
+}
+
+/** The viewer's phase in words. idle — and any phase not named here — says nothing. */
+export function peekPhaseText(phase, why = '') {
+  switch (phase) {
+    case 'starting': return 'מפעיל את ההצצה בטאבלט…';
+    case 'connecting': return 'מתחבר לתצוגה החיה…';
+    case 'live': return 'ההצצה חיה. הטאבלט מציג הודעה על המסך';
+    case 'nolink': return 'אין תצוגה חיה כרגע: מחוץ לרשת הבית, או שההצצה כבר נעצרה בטאבלט. ההקלטה תגיע ל-Drive ותופיע ברשימה';
+    case 'ended': return 'ההצצה הסתיימה. ההקלטה נשלחת ל-Drive ותופיע ברשימה כשתהיה מוכנה';
+    case 'refused': return peekRefusalText(why);
+    default: return '';
+  }
+}
+
+/** What the tablet's own switch answered (arm → 'armed', disarm → 'ok'), in words. */
+export function peekArmText(r) {
+  const code = r && typeof r === 'object' ? r.code : '';
+  if (code === 'armed') return 'ההצצה מאושרת במכשיר הזה. היא תישאר מאושרת עד כיבוי ידני, או עד הפעלה מחדש של האפליקציה';
+  if (code === 'ok') return 'ההצצה כובתה במכשיר הזה';
+  if (code === 'denied') return 'לא ניתנה הרשאה למצלמה ולמיקרופון, וההצצה לא אושרה';
+  if (code === 'native') return 'ההצצה לא נתמכת במכשיר הזה';
+  return 'לא בוצע. נסו שוב';
+}
+
+/** The tablet's switch and the last peek that ended on it, in words (this device's own row). */
+export function peekSelfText(state, why = null) {
+  if (state === 'capturing') return 'הצצה פועלת עכשיו. הטאבלט מציג הודעה על המסך ומשמיע צליל.';
+  const last = why ? ' ' + peekEndText(why) + '.' : '';
+  if (state === 'armed') return 'ההצצה מאושרת. ההורים יכולים להתחיל אותה מהטלפון שלהם.' + last;
+  return 'ההצצה כבויה במכשיר הזה. כדי להפעיל אותה, אשרו כאן: המערכת תבקש הרשאה למצלמה ולמיקרופון.' + last;
+}
+
+/** One clip's line in the parent's list: when it was made, how big, until when it is kept. */
+export function peekClipLine(clip) {
+  const at = clip && Number.isFinite(clip.at) && clip.at > 0 ? clip.at : 0;
+  const when = at ? new Date(at).toLocaleString('he-IL', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'בלי תאריך';
+  const size = clip && Number.isFinite(clip.size) && clip.size > 0 ? (clip.size / 1048576).toFixed(1) + ' MB' : '';
+  const keep = clip && Number.isFinite(clip.keepUntil) && clip.keepUntil > 0
+    ? 'נשמרת עד ' + new Date(clip.keepUntil).toLocaleDateString('he-IL') : '';
+  return [when, size, keep].filter(Boolean).join(' · ');
+}
+
+/** A clip that would not play: the download, or the family key that opens it. */
+export function peekClipErrorText(code) {
+  if (code === 'download') return 'לא הצלחנו להוריד את ההצצה מ-Drive. נסו שוב';
+  if (code === 'open') return 'ההצצה לא נפתחה, כי המפתח של המשפחה לא זמין עכשיו';
+  return 'לא ניתן להפעיל את ההצצה עכשיו';
+}
+
+/** The first app version that can run the overt peek (the tablet's `peek` command, and the
+ *  phone's section for it). Its release number is the user's to confirm at release. */
+export const PEEK_FROM = '1.3.0';
+
+/** May a peek be sent to a tablet on this app version? An unknown version is refused too —
+ *  an old tablet would answer `bad` (or nothing), and the parent would be told nothing about
+ *  a camera that was never asked. */
+export function peekSupported(appVersion) {
+  return versionAtLeast(appVersion, PEEK_FROM);
+}
+
+/** Is `appVersion` (x.y.z) at least `minVersion`? A version that cannot be read is at least nothing. */
+function versionAtLeast(appVersion, minVersion) {
   const v = semver(appVersion);
-  const min = semver(SITE_LOCK_FROM);
+  const min = semver(minVersion);
   if (!v || !min) return false;
   for (let i = 0; i < 3; i++) if (v[i] !== min[i]) return v[i] > min[i];
   return true;
@@ -1728,7 +1897,12 @@ export function auditLine(entry, nameOf = () => '') {
   try { who = clipText(nameOf(other), 40); } catch { who = ''; }
   const code = typeof entry.code === 'string' ? entry.code : '';
   let result;
-  if (entry.dir === 'in') {
+  // the tablet's own line when a peek ENDS (the parent did not ask for it, or the app stopped
+  // it): 'ended:<reason>' — so the log says why a camera went off, in the parent's words
+  const endReason = !isWant && type === 'peek' && entry.dir === 'in' && code.startsWith('ended:') ? code.slice(6) : null;
+  if (endReason !== null) {
+    result = peekEndText(endReason);
+  } else if (entry.dir === 'in') {
     result = isWant && isWantEnding(code) ? WANT_ENDINGS[code]
       : entry.ok === true ? 'בוצע' : refusalText(code);
   } else {

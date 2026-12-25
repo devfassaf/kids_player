@@ -101,6 +101,23 @@ function fakeDrive() {
       sessions.delete(rec.query.upload_id);
       return created(meta, new Uint8Array(await init.body.arrayBuffer()));
     }
+    if (u.pathname === '/drive/v3/files' && init.method === 'POST') {
+      // a folder, made from its metadata alone (clipFolder's own shape)
+      const meta = JSON.parse(init.body);
+      const id = '1Folder' + String(++seq).padStart(4, '0') + 'aaaaaaaaaaaaaaaaaaaa';
+      d.put({ id, name: meta.name, mimeType: meta.mimeType, appProperties: meta.appProperties, bytes: new Uint8Array(0) });
+      return json(200, { id });
+    }
+    if (u.pathname === '/drive/v3/files' && init.method === 'GET' && /kpPeek/.test(rec.query.q || '')) {
+      // the overt peek's clips and its folder: the two queries peeklogic builds, never the message sweep's
+      const folder = /kpPeekFolder/.test(rec.query.q);
+      const hits = [...store.values()]
+        .filter((f) => !f.trashed && (folder
+          ? f.mimeType === 'application/vnd.google-apps.folder' && f.appProperties && f.appProperties.kpPeekFolder === '1'
+          : f.mimeType !== 'application/vnd.google-apps.folder' && f.appProperties && f.appProperties.kpPeek === '1'))
+        .sort((a, b) => Date.parse(b.createdTime) - Date.parse(a.createdTime));
+      return json(200, { files: hits.map((f) => ({ id: f.id, name: f.name, mimeType: f.mimeType, createdTime: f.createdTime, appProperties: f.appProperties, size: String(f.bytes.length) })) });
+    }
     if (u.pathname === '/drive/v3/files' && init.method === 'GET') {
       const m = /^appProperties has \{ key='kpMsg' and value='1' \} and trashed = false and createdTime < '([^']+)'$/.exec(rec.query.q || '');
       if (!m) return json(400, { error: { message: 'Invalid Value' } });
@@ -157,7 +174,7 @@ test('the module imports only the pure rules, names no capture API, no proxy and
   const src = readFileSync(fileURLToPath(new URL('../www/js/drivemedia.js', import.meta.url)), 'utf8');
   const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '');
   const imports = [...code.matchAll(/from\s+'([^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(imports, ['./medialogic.js'], 'everything else is injected — that is what lets node run it');
+  assert.deepEqual(imports, ['./medialogic.js', './peeklogic.js'], 'everything else is injected — that is what lets node run it (peeklogic.js: the overt peek\'s pure rules, which import nothing)');
   assert.equal(/getUserMedia|mediaDevices|MediaRecorder|getDisplayMedia|ImageCapture|RTCPeerConnection|geolocation/.test(src), false);
   assert.equal(/corsproxy|allorigins|httpRequest|platform\.js/.test(code), false, 'a recording never leaves through a proxy or the native bridge');
   assert.equal(/kpApp|kpKind/.test(code), false, 'this module cannot tag, or search for, the family\'s backup');
@@ -544,6 +561,91 @@ test('a call that never answers is cut by its timer — and a body that stalls h
     'the token\'s wait is over; the transfer\'s timer — as long as 5000 bytes need — is still armed while the body is on its way');
   b.timers[1].fn();
   assert.deepEqual(await q, { ok: false });
+});
+
+/* ---------------- the overt peek's clips (v1.3.0): the same Drive door, the clip queries ---------------- */
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const KEPT_MS = 30 * 24 * 60 * 60 * 1000;
+const CLIP_NAME = (tag) => `kids-player-peek-${tag}.kpclip`;
+const clipRec = (id, tag, createdMs, bytes = bytesOf(10)) => ({
+  id, name: CLIP_NAME(tag), mimeType: 'application/octet-stream', appProperties: { kpPeek: '1' }, createdTime: iso(createdMs), bytes
+});
+
+test('a clip goes up as sealed bytes, tagged and named, into ONE clip folder that is reused — anything else is refused before the network', async () => {
+  const { drive, dm } = setup({ folderMime: FOLDER_MIME });
+  assert.deepEqual(await dm.uploadClip('not bytes', CLIP_NAME('a')), { ok: false, error: 'empty' });
+  assert.deepEqual(await dm.uploadClip(new Uint8Array(0), CLIP_NAME('a')), { ok: false, error: 'empty' });
+  assert.deepEqual(await dm.uploadClip(bytesOf(64), 'VID_20261223_101530.mp4'), { ok: false, error: 'refused' });
+  assert.equal(drive.calls.length, 0, 'nothing refused reached the network');
+
+  const sealed = bytesOf(900, 3);
+  const first = await dm.uploadClip(sealed, CLIP_NAME('20261223T101530'));
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const stored = drive.store.get(first.id);
+  assert.equal(stored.mimeType, 'application/octet-stream', 'the clip is an opaque file, never a video');
+  assert.deepEqual(stored.appProperties, { kpPeek: '1' }, 'the clip carries the clip tag');
+  assert.ok(sameBytes(stored.bytes, sealed), 'the sealed bytes go up as they were given');
+
+  const folders = [...drive.store.values()].filter((f) => f.mimeType === FOLDER_MIME);
+  assert.equal(folders.length, 1, 'the clip folder was made');
+  const upload = drive.calls.filter((c) => c.query.uploadType === 'multipart').pop();
+  assert.deepEqual(upload.parts.meta.parents, [folders[0].id], 'the clip is filed in that folder');
+
+  await dm.uploadClip(bytesOf(10, 9), CLIP_NAME('b'));
+  assert.equal([...drive.store.values()].filter((f) => f.mimeType === FOLDER_MIME).length, 1, 'the folder is reused, never made twice');
+});
+
+test('the clips list is what Drive keeps under the clip tag, newest first — and a file that only looks like a clip is not one', async () => {
+  const { drive, dm } = setup({ folderMime: FOLDER_MIME });
+  drive.put(clipRec('1ClipOldaaaaaaaaaaaaaaaaaaaa', 'old', T0 - 3 * 86400000));
+  drive.put(clipRec('1ClipNewaaaaaaaaaaaaaaaaaaaa', 'new', T0 - 3600000, bytesOf(200)));
+  // tagged, but not named as a clip: never listed
+  drive.put({ id: '1NotAClipaaaaaaaaaaaaaaaaaaa', name: 'VID_1.mp4', mimeType: 'video/mp4', appProperties: { kpPeek: '1' }, createdTime: iso(T0 - 60000), bytes: bytesOf(5) });
+  // a recording of the parent's: a different tag, so never a clip
+  drive.put({ id: '1MessageAaaaaaaaaaaaaaaaaaaa', name: CLIP_NAME('m'), mimeType: 'video/mp4', appProperties: { kpMsg: '1' }, createdTime: iso(T0 - 60000), bytes: bytesOf(5) });
+  const r = await dm.listClips();
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.files.map((f) => f.name), [CLIP_NAME('new'), CLIP_NAME('old')]);
+  assert.equal(r.files[0].id, '1ClipNewaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(r.files[0].size, 200, 'the size Drive listed is the one the list keeps');
+});
+
+test('a clip comes back only as the bytes Drive kept, and only at the size listed — a non-Drive id never reaches the network', async () => {
+  const { drive, dm } = setup({ folderMime: FOLDER_MIME });
+  const id = '1ClipDownaaaaaaaaaaaaaaaaaaaa';
+  const bytes = bytesOf(321, 5);
+  drive.put(clipRec(id, 'down', T0, bytes));
+  const got = await dm.downloadClip({ id, size: 321 });
+  assert.equal(got.ok, true);
+  assert.ok(sameBytes(got.bytes, bytes));
+  assert.equal((await dm.downloadClip({ id, size: 320 })).ok, false, 'a size Drive did not list is not the clip');
+  const before = drive.calls.length;
+  assert.equal((await dm.downloadClip({ id: '../evil', size: 1 })).ok, false);
+  assert.equal((await dm.downloadClip(null)).ok, false);
+  assert.equal(drive.calls.length, before, 'a non-Drive id never reaches the network');
+});
+
+test('the sweep removes clips past their keep period by DRIVE\'s stamp — never the backup, never a recording — and nothing at all when the backup cannot be read', async () => {
+  const OLD = '1SweepOldaaaaaaaaaaaaaaaaaaaaa';
+  const NEW = '1SweepNewaaaaaaaaaaaaaaaaaaaaa';
+  const MSG = '1SweepMsgaaaaaaaaaaaaaaaaaaaaa';
+  const { drive, dm } = setup({ folderMime: FOLDER_MIME });
+  drive.put(clipRec(OLD, 'o', T0 - KEPT_MS - 1000));
+  drive.put(clipRec(NEW, 'n', T0 - KEPT_MS + 60000));
+  // the backup is named like a clip and tagged like one: protectedIds is what keeps it
+  drive.put(clipRec(BACKUP, 'backup', T0 - KEPT_MS - 5000));
+  drive.put({ id: MSG, name: CLIP_NAME('m'), mimeType: 'video/mp4', appProperties: { kpMsg: '1' }, createdTime: iso(T0 - KEPT_MS - 5000), bytes: bytesOf(10) });
+
+  assert.equal(await dm.sweepClips(T0), 1, 'one clip is past its keep period');
+  assert.equal(drive.store.has(OLD), false);
+  assert.equal(drive.store.has(NEW), true, 'a clip inside its keep period stays');
+  assert.equal(drive.store.has(BACKUP), true, 'the backup is never removed');
+  assert.equal(drive.store.has(MSG), true, 'a recording is never a clip');
+
+  const blind = setup({ folderMime: FOLDER_MIME, protectedIds: async () => { throw new Error('unreadable'); } });
+  blind.drive.put(clipRec(OLD, 'o', T0 - KEPT_MS - 1000));
+  assert.equal(await blind.dm.sweepClips(T0), 0, 'an unreadable backup id removes nothing');
+  assert.equal(blind.drive.store.has(OLD), true);
 });
 
 const ID = '1AbCdEfGhIjKlMnOpQrStUvWxYz012345';

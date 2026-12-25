@@ -1171,7 +1171,7 @@
   <input id="rc-media-file" type="file" accept="video/*,audio/*" class="hidden" />
   <!-- …or one made right now, with the PHONE'S OWN CAMERA APP (`capture`): the system opens
        its camera, the person holding the phone presses record, and the app is handed the
-       finished clip. The app holds no camera permission and never sees the lens — which is
+       finished clip. CAMERA is declared since v1.3.0 (for the overt peek), and the app never sees the lens — which is
        why this is the ONE capture input the suite admits (test/remote-wiring.test.mjs). -->
   <input id="rc-media-cam" type="file" accept="video/*" capture="user" class="hidden" />
 

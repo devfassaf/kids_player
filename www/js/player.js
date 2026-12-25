@@ -29,12 +29,13 @@ let tvHud = null;   // v1.0.9: the live HUD's controls, for TV-remote keys (dpad
 
 /**
  * TV remote → player (v1.0.9): 'toggle' = play/pause, 'back'/'fwd' = ±SEEK_STEP,
- * 'reveal' = show the HUD. Returns false when no video is live (dpad ignores it).
+ * 'reveal' = show the HUD. Returns false when no video is live (dpad ignores it), and when
+ * the count to the next video is up (`over`: the video under it is over — see tvKeyIntent).
  */
-export function handleTvKey(action, { repeat = false } = {}) {
+export function handleTvKey(action, { repeat = false, over = false } = {}) {
   if (!tvHud) return false;
   const { ctl, reveal, renderProgress, flash, toggleWithFlash } = tvHud;
-  const intent = tvKeyIntent(action, { time: ctl.getTime(), duration: ctl.getDuration(), repeat });
+  const intent = tvKeyIntent(action, { time: ctl.getTime(), duration: ctl.getDuration(), repeat, over });
   if (intent.kind === 'ignore') return false;
   if (intent.kind === 'toggle') toggleWithFlash();
   if (intent.kind === 'seek') { ctl.seekTo(intent.to); flash(intent.flash); renderProgress(); }

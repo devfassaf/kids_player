@@ -68,6 +68,8 @@ The lane is deliberately separate from the Drive/sync lane above: Drive carries 
 | `ui/remotepanel.js` | the parent tab ("שליטה מרחוק"): `mountRemotePanel(root, deps)`. Device cards are keyed by device id and patched in place (a repaint must not close what the parent opened or eat what they are typing); live only while the tab is on screen — that is what starts and stops the "watching" leases. Its DOM outlives a visit, so the answer to a press is taken off when the tab is left and the two advanced forms (the same-press windows, the family's database address) are read again when it comes back; the address form is read again mid-visit too, with every engine the host builds (it builds one only when the address changed), and an answer leaves with the section or the address it was given for; the address has two fields and ONE writer (`saveUrl`). The recorded message's flow lives here too (choose → `mediaSendRefusal` → upload → sweep → the sealed `media` command); the picker and the Drive door are HANDED to it (`deps.media`), so the tab itself names no input and makes no request | remotehost, remotelogic, medialogic, db, search, ui/modal, ui/toast |
 | `medialogic.js` | **the pure half of "a recorded message from the parent"**: what may be sent (`mediaAccept` — type judged by the file's own type, else its extension; 64 MB) and when (`mediaSendRefusal`), the name and tag a recording carries in Drive (`mediaMetadata` — `kpMsg`, never the backup's tags), the multipart ends, what each answer of Drive means (`readUploadResult` — a full Drive told from a rate limit by Drive's own reason; `readMediaInfo` → ok / absent / foreign / unreadable), the tablet's answers (`mediaRefusal`, `mediaFirstAnswer`), the card (`mediaCardView`, `mediaPhaseOn`, `mediaShownKind` — a clip whose picture cannot be decoded is a voice message, `mediaCardFocus`), the waits (`MEDIA_ANSWER_WAIT_MS`, `mediaTransferTimeoutMs`) and ⚠️ `retentionPlan` — the ONE function that names files to DELETE in the Drive that holds the family's backup, written so the backup cannot be named | — (imports nothing) |
 | `drivemedia.js` | **the Drive door for recordings** — `makeDriveMedia(deps)` → `upload` / `info` / `download` (which a caller can give up: an `AbortSignal`) / `sweep`, over the WebView's own `fetch` (a recording is tens of megabytes; the native HTTP bridge would carry it as a base64 string). EVERYTHING is injected (fetch, a SILENT token, the ids it must never delete, clock, timers), so node drives this very module against an in-memory Drive. Nothing in it throws and nothing in it asks a person for anything: on the child's tablet a consent screen must never come up because a parent sent a video. One instance, built in `app.js` | medialogic |
+| `peeklogic.js` | **the pure half of the overt peek** (v1.3.0): the clip's constants (two minutes, a chime every 30 s, 30 days, the sweep's cap), `judgePeek` (the tablet's refusals in their order: native, not-armed, not-foreground, peeking, covered, no-permission, ok), `indicatorPlan`, `readPeekValue` (the command's value, shape-checked), `newPeekSession` / `isPeekSession` (the `sig` session's shape), the clip's name, tag and folder metadata, `peekRetentionPlan` — the ONE function that names clips to DELETE, and only ones it can date and that are not the backup's — and `peekClipType` (MP4 or WebM, by its bytes) | — (imports nothing) |
+| `peek.js` | **the ONLY module that names a capture API** (v1.3.0): `createPeekCapture(deps)` (arm and disarm behind the parent code, start and stop a clip, the banner and the chime, the two-minute cap, the answer to the phone's offer, the seal and the upload of the clip) and `createPeekViewer(deps)` (the phone's half: the command, the sealed offer and answer, the picture). Everything it touches is injected; the capture guard in `remote-wiring.test.mjs` admits this file and no other | peeklogic |
 
 What the feature added to existing modules: `keys.js` `remoteDbUrl()` (the build's database
 address, from the same gitignored `keys.local.js`; NOT a secret), `settings.js`
@@ -93,8 +95,9 @@ tablet: SSE on f/<fid>/to/<tablet> ─► open ─► commandVerdict / wantVerdi
         ─► commandGate (what is on screen) ─► app.js handler ─► seal(receipt) ─► pub/ack/…
 phone: SSE on f/<fid>/pub (only while the tab is open) ─► open ─► "בוצע ✓" / "לא בוצע — …"
 
-a recorded message (the ONLY thing of this feature that touches Drive besides the key):
+a recorded message and an overt-peek clip (the only things of these features that touch Drive besides the key):
 phone: a finished file ─► drivemedia.upload ─► the family's Drive (tag kpMsg) ─► sweep(older than a day)
+tablet: a sealed clip (peek.js) ─► drivemedia.uploadClip ─► its own folder (tag kpPeek) ─► sweepClips(older than 30 days, at launch)
        └─ sealed `media` { file id, auto } ─► tablet: drivemedia.info (is it one of ours?) ─► download ─► card #rc-media
 ```
 
@@ -113,8 +116,9 @@ VOLUME_CHANGED receiver; ONE percent→step mapping (floor, never below one audi
 positive percent) shared by the ceiling, the setter and the key gate — `setBrightness` (this
 window only, floored at 5%) and `speak`/`stopSpeaking`
 (TextToSpeech, which is why the manifest gained a `<queries>` entry — and a second one for
-the camera app that the parent's "צילום סרטון" hands over to — and NO permission: the app
-records nothing, it is given a finished file),
+the camera app that the parent's "צילום סרטון" hands over to — and no permission for that: the app
+records nothing, it is given a finished file; the camera and microphone permissions declared since v1.3.0 serve `peek.js`, and CAMERA also gates
+the camera-app button),
 `GoogleAuthPlugin.java` (AuthorizationClient drive.file), `KidsWebPlugin.java` (v1.0.45 —
 the restricted site viewer: the ONLY place a child's web navigation is enforced; see
 [docs/WEBSITES.md](docs/WEBSITES.md)), `PlaybackService.java` (v1.0.63 — the app's ONLY

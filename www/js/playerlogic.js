@@ -541,9 +541,12 @@ export function watchedFraction(posSec, durSec) {
  * clamp cannot drift between the touch and remote paths.
  * A HELD key auto-repeats at ~30/s on Android TV; scrubbing on every one of those jumped
  * minutes per second and could run past the end (see clampSeek), so a repeat only reveals.
+ * `over` = the count to the next video (or its retry) is up: the video under it is OVER, so
+ * nothing but the HUD may answer — a toggle would replay it, a seek would move it.
  */
-export function tvKeyIntent(action, { time = 0, duration = 0, repeat = false } = {}) {
+export function tvKeyIntent(action, { time = 0, duration = 0, repeat = false, over = false } = {}) {
   if (repeat) return { kind: 'reveal' };
+  if (over && action !== 'reveal') return { kind: 'ignore' };
   if (action === 'toggle') return { kind: 'toggle' };
   if (action === 'reveal') return { kind: 'reveal' };
   if (action === 'back') {

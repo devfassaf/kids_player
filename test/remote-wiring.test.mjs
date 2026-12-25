@@ -309,6 +309,12 @@ test('what could not be READ is never taken for empty: the identity, the key, th
     'a parent code that could not be SAVED opens the door as if it had been');
   assert.equal(count(app, /\bverifyPin\(/g), 1, 'the parent code is checked somewhere other than the pad');
   assert.equal(count(app, /\bsetPin\(/g), 1, 'the parent code is written somewhere other than the pad');
+  // …and an unlock is never missing: the pad's default is the parent screen (its declaration
+  // says so), and a door that hands over anything but a function gets that default — the one
+  // way left to strand the pad is "pinOnSuccess is not a function" on the correct code
+  assert.match(app, /let pinOnSuccess = enterParent;/, 'the pad has no default unlock before its first door opens it');
+  assert.match(fnBody(app, 'function startPin('), /pinOnSuccess = typeof onSuccess === 'function' \? onSuccess : enterParent;/,
+    'a door hands the pad an unlock that is not a function');
   const failed = fnBody(app, 'function pinStoreFailed(');
   assert.match(failed, /^\{\s*pinBuffer = '';/, 'a failed check leaves the digits in the pad — it accepts no further key');
   assert.doesNotMatch(failed, /pinOnSuccess|consumePinDone/, 'a store failure under the pad resolves the gate');
@@ -316,22 +322,36 @@ test('what could not be READ is never taken for empty: the identity, the key, th
 
 /* ------------------------------------------------------------------ nothing covert */
 
-test('the app itself can capture NOTHING — and the one door to the phone\'s own camera app is a parent\'s hand, never a command (v1.2.0)', () => {
+test('the app itself captures NOTHING outside peek.js — and the one door to the phone\'s own camera app is a parent\'s hand, never a command (v1.2.0)', () => {
   // The standing promise of this feature is that it contains no way to watch or listen to
   // a child — not "the command is refused", but "the capability does not exist". A capture
   // API anywhere in the app is the first half of a covert one. If an OVERT, on-device-
   // consented capture is ever added, this guard is reshaped deliberately — to one named
   // module behind a non-defeatable indicator — and never loosened to a list of exceptions.
   const CAPTURE = /getUserMedia|mediaDevices|MediaRecorder|getDisplayMedia|ImageCapture|RTCPeerConnection|geolocation|watchPosition|getCurrentPosition/;
+  // RESHAPED ON PURPOSE for the overt peek (docs/REMOTE_CONTROL.md §14.2): exactly ONE module
+  // may name a capture or peer-connection API — www/js/peek.js — and this guard names it. It
+  // is never a list of exceptions: every other module is still checked, and the one module may
+  // not name a screen, an image or a location API. Only app.js may import it.
+  const PEEK_MODULE = 'www/js/peek.js';
   for (const [file, src] of CODE) {
+    if (file === PEEK_MODULE) continue;
     assert.doesNotMatch(src, CAPTURE, `${file} uses a capture / location / peer-connection API`);
   }
+  assert.match(CODE.get(PEEK_MODULE), /getUserMedia/, 'the one capture module no longer captures — the reshape must follow the code');
+  assert.doesNotMatch(CODE.get(PEEK_MODULE), /getDisplayMedia|ImageCapture|geolocation|watchPosition|getCurrentPosition/,
+    `${PEEK_MODULE} names a screen, image or location API`);
+  for (const [file, src] of CODE) {
+    if (file === 'www/js/app.js' || file === PEEK_MODULE) continue;
+    assert.equal(importsOf(src).some((spec) => spec.endsWith('peek.js')), false, `${file} imports the capture module — only app.js builds it`);
+  }
   // RESHAPED ONCE, DELIBERATELY, for "a recorded message from the parent": the page holds
-  // exactly ONE `capture` attribute. It is not capture BY THE APP — the app declares no
-  // camera or microphone permission (test/remote-native.test.mjs pins the manifest's six)
-  // and no script above can open a lens. It asks the SYSTEM for the phone's own camera
-  // app, which records with its own shutter and its own indicator in the hands of whoever
-  // is holding the phone, and hands back a finished file. This is that one tag, whole:
+  // exactly ONE `capture` attribute. It is not capture BY THE APP — no script above can open
+  // a lens. It asks the SYSTEM for the phone's own camera app, which records with its own
+  // shutter and its own indicator in the hands of whoever is holding the phone, and hands
+  // back a finished file. (The overt peek is the one capture BY THE APP, and it lives in
+  // www/js/peek.js alone — see the guard above; test/remote-native.test.mjs pins the
+  // manifest's nine.) This is that one tag, whole:
   const html = read('www/index.html').replace(/<!--[\s\S]*?-->/g, '');
   const tags = html.match(/<[a-zA-Z][^<>]*>/g) || [];
   assert.deepEqual(tags.filter((t) => /\scapture(=|\s|\/|>)/.test(t)),
@@ -365,7 +385,7 @@ test('the app itself can capture NOTHING — and the one door to the phone\'s ow
   // in it is refused by the engine before any app code runs. (`media` SHOWS a recording a
   // parent made; it records nothing.)
   assert.deepEqual(Object.keys(COMMANDS).sort(),
-    ['exit', 'home', 'media', 'next', 'pause', 'ping', 'play', 'profile', 'refresh', 'rename', 'resume', 'ring', 'say', 'stop', 'volume'],
+    ['exit', 'home', 'media', 'next', 'pause', 'peek', 'ping', 'play', 'profile', 'refresh', 'rename', 'resume', 'ring', 'say', 'stop', 'volume'],
     'the command catalog changed — a new verb is a new thing a phone can do to a child\'s tablet, and belongs in a review');
   assert.deepEqual(Object.keys(WANTS).sort(), ['contain', 'dim', 'lock', 'volmax'],
     'the desired-state catalog changed — a new standing restriction belongs in a review');
@@ -486,10 +506,14 @@ test('a command is judged against the screen BEFORE it runs, and a late one is j
   const refusal = at(run, 'if (refuse) return { ok: false, code: refuse };', 'runRemoteCommand', 'a refused command still runs');
   const sw = at(run, 'switch (type) {', 'runRemoteCommand', 'lost the dispatch');
   assert.ok(gate < refusal && refusal < sw, 'runRemoteCommand: the gate no longer stands in front of the dispatch');
-  // the dispatch is closed: exactly these verbs, and an unknown one is refused, never guessed
+  // the dispatch is closed: exactly these verbs, and an unknown one is refused, never guessed.
+  // `peek` (v1.3.0) is judged by ITS door, not by commandGate: it is in no gate list (the
+  // remotelogic tests pin that), and its screen rules are peek.js's — foreground, covered, armed.
   const cases = [...block(run, sw).matchAll(/case '(\w+)':/g)].map((m) => m[1]).sort();
-  assert.deepEqual(cases, ['exit', 'home', 'media', 'next', 'pause', 'play', 'profile', 'refresh', 'resume', 'ring', 'say', 'stop', 'volume'],
+  assert.deepEqual(cases, ['exit', 'home', 'media', 'next', 'pause', 'peek', 'play', 'profile', 'refresh', 'resume', 'ring', 'say', 'stop', 'volume'],
     'the app executes a verb this guard does not know');
+  assert.match(run, /case 'peek': return remotePeekCommand\(cmd\);/,
+    'the overt peek is no longer dispatched — or it is dispatched through something else');
   // only a real `true` plays a recording without a child asking for it
   assert.match(run, /case 'media': return remoteMedia\(x\.file, x\.auto === true\);/,
     'the recorded message is no longer dispatched — or a junk "auto" plays it by itself');
@@ -1031,10 +1055,18 @@ test('a card from the parent leaves fullscreen, holds the video — and the sire
   const closeSite = fnBody(app, 'async function remoteCloseSiteForCard(');
   assert.match(closeSite, /^\{\s*if \(!siteViewerOpen\) return;/, 'a card "closes" a website that is not open — and remembers a page nobody was on');
   // remembered ONCE per run of cards: a second card must not overwrite the page with nothing
-  const remember = at(closeSite, 'if (!remoteSiteBack) remoteSiteBack = { url: lockCandidateSiteUrl, view, pid: activeProfileId };', 'remoteCloseSiteForCard',
+  // …the page the child is ON, read from the viewer BEFORE it closes (closing clears its page),
+  // as the padlock reads it. The opening page is only the fallback for a viewer that does not answer.
+  const read = at(closeSite, 'const here = (await siteViewerCurrentUrl()) || lockCandidateSiteUrl;', 'remoteCloseSiteForCard',
+    'the card gives the child back the page the viewer was OPENED on, not the one the child is on');
+  const remember = at(closeSite, 'if (!remoteSiteBack) remoteSiteBack = { url: here, view, pid };', 'remoteCloseSiteForCard',
     'the page a card closed is not remembered (or a second card forgets it)');
   const shut = at(closeSite, 'await closeSiteViewer();', 'remoteCloseSiteForCard', 'the website is no longer closed for a card');
-  assert.ok(remember < shut, 'the page is remembered after the viewer that knew it was closed');
+  // the profile is read BEFORE the wait for the page: a switch during that wait is not this site's
+  const pidAt = at(closeSite, 'const pid = activeProfileId;', 'remoteCloseSiteForCard', 'the profile the site was open under is read after the wait for its page');
+  assert.ok(pidAt < read, 'a profile switch during the wait for the page is stamped on the site a child had open under the previous one');
+  assert.ok(read < remember && remember < shut, 'the page is read, remembered, and only then is the viewer closed — closing clears its page');
+  assert.ok(closeSite.indexOf('if (REMOTE_PARENT_VIEWS.includes(view)) return;') < read, 'a parent\'s page is read as the child\'s');
   // never a PARENT's viewer: nothing moves under a parent's hands (the commandGate rule)
   assert.match(closeSite, /const view = cur \? cur\.name : '';\s*if \(REMOTE_PARENT_VIEWS\.includes\(view\)\) return;/,
     'a card closes the website a PARENT has open over the parent screen (a sign-in thrown away)');
@@ -1102,6 +1134,16 @@ test('the parent\'s cards stack in ONE order — recorded message, written messa
     'under a parent\'s card the remote drives the VIDEO — OK plays it under the card, and no arrow reaches the card\'s own button');
   assert.match(fnBody(dpad, 'function onViewChange(', 'dpad.js'), /^\{\s*if \(cardUp\(\)\) return;/,
     'a video opened under a card (a parent\'s "play") takes the focus off the card\'s button');
+  // …and while the count to the next video is up, the remote's OK and arrows never reach the video
+  // under it: that video is over. The watch view asks the DOM; the pure rule decides (player.test.mjs)
+  assert.match(dpad, /const countUp = \(\) => \{ const el = document\.getElementById\('autoplay-next'\); return !!el && !el\.classList\.contains\('hidden'\); \};/,
+    'the remote no longer knows that the count to the next video is up');
+  const keys = fnBody(dpad, 'function onKeyDown(', 'dpad.js');
+  const asked = at(keys, 'const over = countUp();', 'onKeyDown', 'the player keys never ask whether the count is up');
+  for (const call of ["handleTvKey('toggle', { over })", "handleTvKey('back', { over })", "handleTvKey('fwd', { over })"]) {
+    assert.ok(keys.includes(call) && asked < keys.indexOf(call),
+      `the remote reaches a finished video under the count: ${call} is not told that it is over`);
+  }
   // …and the app asks the same question the same way
   assert.match(fnBody(app, 'function topRemoteOverlay('),
     /^\{\s*const ups = document\.querySelectorAll\('\.rc-overlay:not\(\.hidden\)'\);\s*return ups\.length \? ups\[ups\.length - 1\] : null;\s*\}$/,
@@ -1265,7 +1307,42 @@ test('a recorded message: the tablet only PLAYS — a file the family\'s own Dri
     'the card\'s two buttons are no longer wired');
 });
 
-test('the Drive door for recorded messages: ONE, never a consent screen on a child\'s tablet, and only the PHONE uploads or deletes (v1.2.0)', () => {
+test('a running overt peek ends the moment the tablet is covered or left, and its status and clips are read from the places that own them (v1.3.0)', () => {
+  // a peek is a foreground act: leaving the foreground (the pause), a picture-in-picture window,
+  // and a full-screen video or a website over the app each end a running peek (peek.js: foreground, covered)
+  assert.match(block(app, app.indexOf('onAppPause(() => {')), /if \(inPipMode\) return;[\s\S]*peekCapture\.onBackground\(\);/);
+  assert.match(block(app, app.indexOf('onPipChanged((active) => {')), /if \(active\) peekCapture\.onBackground\(\);/);
+  assert.match(block(app, app.indexOf('const onFullscreenChange = () => {')), /if \(entering\) peekCapture\.onCovered\(\);/);
+  // every site the app opens OVER itself ends a running peek first: the banner is under the website
+  const opens = [...app.matchAll(/await openSiteViewer\(/g)].map((m) => m.index);
+  assert.ok(opens.length >= 5, 'the site openings are all still there');
+  for (const at of opens) {
+    assert.match(app.slice(Math.max(0, at - 400), at), /peekCapture\.onCovered\(\);/, `the site opening at ${at} ends a running peek first`);
+  }
+  // the tablet's status says whether a peek runs, and why the last one ended — and the leftover clips are swept at start-up
+  assert.match(fnBody(app, 'async function remoteAppStatus('), /out\.peek = peekCapture\.state\(\);[\s\S]*out\.peekWhy = peekCapture\.lastReason\(\);/);
+  assert.match(fnBody(app, 'function initRemote('), /sweepPeekClips\(\)/);
+  // the clips list shows when each one stops being kept (the 30 days), and the viewer's picture goes to the parent's live box
+  assert.match(app, /keepUntil: peekKeepUntil\(f\.at\)/);
+  assert.match(app, /attach: \(stream\) => /);
+});
+
+test('the parent tab shows the overt peek through what it is HANDED — never the engine, never a capture API (v1.3.0)', () => {
+  const rp = code('ui/remotepanel.js');
+  // the live picture is bound once, at mount; the kept clips are read when the tab comes on screen and leave with it
+  assert.match(rp, /deps\.peek\.bindPicture\(setLivePicture\)/);
+  assert.match(fnBody(rp, 'async function showPanel(', 'ui/remotepanel.js'), /if \(visible\) loadPeekClips\(\)/);
+  assert.match(fnBody(rp, 'function hidePanel(', 'ui/remotepanel.js'), /closePeekClip\(\);/);
+  // the members the panel reads from the handed peek are a closed list: nothing else of the engine is reachable from here
+  const allowed = new Set(['viewer', 'viewer.start', 'viewer.stop', 'viewer.phase', 'viewer.reason',
+    'self', 'self.state', 'self.why', 'self.arm', 'self.disarm', 'clips', 'openClip', 'bindPicture']);
+  const read = new Set([...rp.matchAll(/deps\.peek\.([\w.]+)/g)].map((m) => m[1]));
+  assert.ok(read.size > 0, 'the panel reads the handed peek');
+  for (const member of read) assert.ok(allowed.has(member), `the panel reads deps.peek.${member}, which is not on its list`);
+  assert.doesNotMatch(rp, /createPeekCapture|createPeekViewer|peekCapture|getDisplayMedia/);
+});
+
+test('the Drive door for recorded messages: ONE, never a consent screen on a child\'s tablet, a recording is uploaded and swept only by the PHONE, a clip only by the overt peek (v1.2.0, v1.3.0)', () => {
   assert.equal(count(app, /\bmakeDriveMedia\(/g), 1, 'a second Drive door for recordings — which one does the sweep protect the backup through?');
   const doorAt = app.indexOf('const driveMedia = makeDriveMedia(');
   assert.ok(doorAt >= 0, 'lost the Drive door for recorded messages — re-anchor this guard');
@@ -1281,12 +1358,21 @@ test('the Drive door for recorded messages: ONE, never a consent screen on a chi
   assert.match(door, /protectedIds: async \(\) => \{ const m = await db\.getMeta\('drive'\); return m && m\.dbFileId \? \[m\.dbFileId\] : \[\]; \}/,
     'the sweep no longer knows the family backup\'s id');
   assert.doesNotMatch(door, /catch/, 'a failed read of the backup\'s id is swallowed — the sweep runs with nothing protected');
-  // one caller per verb: the tablet's half READS (info, download); upload and sweep are
-  // handed to the parent's tab and to nothing a command can run
-  for (const verb of ['info', 'download', 'upload', 'sweep']) {
-    assert.equal(count(app, new RegExp('\\bdriveMedia\\.' + verb + '\\(', 'g')), 1, `driveMedia.${verb} is called from a place this guard does not know`);
+  // one caller per verb. A RECORDING: the tablet's half READS (info, download); upload and sweep
+  // are handed to the parent's tab and to nothing a command can run. A CLIP of the overt peek
+  // (v1.3.0): the tablet UPLOADS it — through the capture's own deps, once a peek has ended — and
+  // SWEEPS the clips at launch (sweepPeekClips, never a command); the PHONE lists and reads them.
+  // Nothing a command can reach writes to Drive: pinned right below.
+  const callers = { info: 1, download: 1, upload: 1, sweep: 1, uploadClip: 1, sweepClips: 1, listClips: 1, downloadClip: 1 };
+  for (const [verb, n] of Object.entries(callers)) {
+    assert.equal(count(app, new RegExp('\\bdriveMedia\\.' + verb + '\\(', 'g')), n, `driveMedia.${verb} is called from a place this guard does not know`);
   }
-  assert.equal(count(app, /\bdriveMedia\b/g), 5, 'the Drive door is used outside its four verbs');
+  assert.equal(count(app, /\bdriveMedia\b/g), 9, 'the Drive door is used outside its eight verbs');
+  assert.doesNotMatch(fnBody(app, 'async function runRemoteCommand('), /driveMedia\./, 'a command reaches the Drive door');
+  assert.doesNotMatch(fnBody(app, 'async function remotePeekCommand('), /driveMedia\./, 'the peek command reaches the Drive door directly');
+  assert.match(fnBody(app, 'function sweepPeekClips('), /driveMedia\.sweepClips\(Date\.now\(\)\)/, 'the clip sweep moved, or no longer sweeps with the clock');
+  assert.match(block(app, app.indexOf('const peekCapture = createPeekCapture(')), /uploadClip: \(sealed, name\) => driveMedia\.uploadClip\(sealed, name\),/,
+    'the capture uploads a clip some other way than the Drive door\'s own uploadClip');
   const init = fnBody(app, 'function initRemote(');
   assert.match(init, /media: \{ pick: remotePickMedia, upload: \(file\) => driveMedia\.upload\(file\), sweep: \(at\) => driveMedia\.sweep\(at\) \}/,
     'the parent tab is no longer handed its three verbs — or the upload and the sweep moved where a command could reach them');
@@ -1295,7 +1381,7 @@ test('the Drive door for recorded messages: ONE, never a consent screen on a chi
   // the layers: the pure half imports nothing, the door imports only it and is HANDED its
   // token (it never signs in), and app.js alone builds it
   assert.deepEqual(importsOf(code('medialogic.js')), [], 'medialogic.js imports something — the pure half must import nothing');
-  assert.deepEqual(importsOf(code('drivemedia.js')), ['./medialogic.js'], 'drivemedia.js imports beyond its pure half — it is tested in node against an in-memory Drive');
+  assert.deepEqual(importsOf(code('drivemedia.js')), ['./medialogic.js', './peeklogic.js'], 'drivemedia.js imports beyond its two pure halves — it is tested in node against an in-memory Drive');
   assert.doesNotMatch(code('drivemedia.js'), /gauth|getAccessToken|signIn|interactive|platform|httpRequest/,
     'the Drive door reaches for the sign-in or the native bridge itself instead of what it is handed');
   for (const [file, src] of CODE) {
@@ -1501,8 +1587,8 @@ test('a SITE lock is ONE approved site, by its id, checked before anything is wr
   // no rule for the site = nothing to hold the child to
   assert.match(want, /rulesForLockedSite\(siteRulePayload\(\), siteUrl\)\.length\) return \{ ok: false, code: 'no-site' \};/,
     'a site lock with no rule is applied — openLockedSite would then release it with a toast');
-  // the WHOLE site: the grain is written every time, so an earlier page lock cannot narrow it
-  assert.match(want, /if \(mode === 'site'\) \{[\s\S]*?await prefSet\(containSiteKey\(pid\), siteUrl\);\s*await prefSet\(containGrainKey\(pid\), 'host'\);\s*\}/,
+  // the grain is written every time ('host' = the whole site, 'prefix' = a page, v1.2.2), so an earlier page lock cannot narrow it
+  assert.match(want, /if \(mode === 'site'\) \{[\s\S]*?await prefSet\(containSiteKey\(pid\), siteUrl\);\s*await prefSet\(containGrainKey\(pid\), siteGrain\);\s*\}/,
     'a site lock keeps a grain left by an earlier page lock, or stores no site');
   // a site lock closes any viewer the child is in — the whole-app viewer is not a place inside the lock
   assert.match(want, /if \(siteViewerOpen && \(mode === 'folder' \|\| mode === 'site' \|\| wasSiteLock\)\) \{ await closeSiteViewer\(\); siteViewerOpen = false; \}/,
@@ -1566,7 +1652,7 @@ test('a lock that ends under the child closes the locked viewer; a release by th
   assert.match(want, /let landed = true;\s*if \(mode === 'site'\) \{\s*landed = await landOnLockedSite\(\);/,
     'the landing\'s outcome is no longer read — a site lock that did not open is announced as if the child were on it');
   const notLanded = at(want, "if (mode === 'site' && !landed) {", 'applyRemoteContainWant', 'a site lock that did not open is no longer told apart');
-  assert.ok(notLanded < at(want, "toast(mode === 'site' ? 'ההורים נעלו את הילד על האתר הזה", 'applyRemoteContainWant', 'the toast moved'),
+  assert.ok(notLanded < at(want, "toast(mode === 'site' ? (siteGrain === 'prefix' ? 'ההורים נעלו את הילד על הדף הזה", 'applyRemoteContainWant', 'the toast moved'),
     'the "on the site" toast comes before the check that the site did not open');
   assert.match(fnBody(app, 'async function landOnLockedSite('), /renderSitesView\(\);\s*return openLockedSite\(containState\.siteUrl\);/,
     'the landing no longer reports whether the locked site opened');
@@ -1600,6 +1686,45 @@ test('the phone names a site by its id from the profile\'s own list — it has n
     'a list read for one profile can be painted onto another profile\'s picker');
 });
 
+test('a PAGE lock (v1.2.2) names the page the child is on: read from the viewer BEFORE anything closes or is written, checked against THIS site, refused no-page when it is not on it', () => {
+  const want = fnBody(app, 'async function applyRemoteContainWant(');
+  assert.match(want, /if \(plan\.grain === 'page'\) \{/, 'a page lock is no longer told apart from a whole-site lock');
+  const read = at(want, 'const here = await siteViewerCurrentUrl();', 'applyRemoteContainWant', 'the page is no longer read from the viewer');
+  assert.match(want, /const pageRules = here \? rulesForLockedPage\(rulesForLockedSite\(siteRulePayload\(\), siteUrl\), here\) : \[\];/,
+    'the page is not checked against the chosen site, so a page of another approved site would be locked');
+  const refuse = at(want, "if (!pageRules.length) return { ok: false, code: 'no-page' };", 'applyRemoteContainWant', 'a page that is not on the chosen site is no longer refused');
+  const close = at(want, "if (siteViewerOpen && (mode === 'folder' || mode === 'site' || wasSiteLock)) { await closeSiteViewer(); siteViewerOpen = false; }", 'applyRemoteContainWant', 'the viewer close moved');
+  const stamp = at(want, 'await prefSet(containModeKey(pid), mode);', 'applyRemoteContainWant', 'the mode stamp moved');
+  assert.ok(read < close && close < stamp && refuse < stamp,
+    'the page is read after the viewer has closed (closing clears the tracked URL), or a refusal comes after the lock was written');
+  assert.ok(want.includes("siteGrain = 'prefix';"), 'a page lock is not stored with the prefix grain');
+  assert.match(want, /await prefSet\(containGrainKey\(pid\), siteGrain\);/, 'the grain stored is no longer the one decided above');
+});
+
+test('the padlock "this page" reads the page the child is on NOW, before the viewer closes (v1.2.2 correction)', () => {
+  const tap = fnBody(app, 'async function onSiteLockTap(');
+  const read = at(tap, 'const hereUrl = (await siteViewerCurrentUrl()) || lockCandidateSiteUrl;', 'onSiteLockTap', 'the padlock no longer reads the current page');
+  const close = at(tap, 'await closeSiteViewer().catch(() => {});', 'onSiteLockTap', 'the padlock closes the viewer before it reads the page');
+  assert.ok(read < close, 'the page is read AFTER the viewer closes, and the native close clears the tracked URL: the lock would fall back to the page the viewer was opened on');
+});
+
+test('the phone offers a PAGE lock on the picked site, sent with the page grain, and disables it for a tablet older than 1.2.2 (v1.2.2)', () => {
+  const panel = code('ui/remotepanel.js');
+  const section = fnBody(panel, 'function containSection(', 'remotepanel.js');
+  assert.match(section, /w\.containPageBtn = wantBtn\(c, 'contain', '🌐 נעילה לדף שהילד נמצא בו', \(\) => \{/, 'the page button is gone');
+  assert.match(section, /const siteId = w\.containSite\.value;/, 'the page button does not take its site from the picker');
+  assert.match(section, /return \{ mode: 'site', siteId, grain: 'page', durationMs: minutesToMs\(w\.containFor\.input\.value\) \};/,
+    'the page button no longer sends the page grain for the site it names');
+  assert.match(section, /\}, \{ act: 'contain-page' \}\);/, 'the page button has no act of its own');
+  assert.match(section, /h\('div', \{ class: 'row-btns' \}, \[w\.containSiteBtn, w\.containPageBtn\]\),/, 'the page button is not in the site row');
+  // the whole-site button still sends exactly what it always did: no grain key
+  assert.match(section, /return \{ mode: 'site', siteId, durationMs: minutesToMs\(w\.containFor\.input\.value\) \};/,
+    'the whole-site button gained a grain key, and every tablet would read it as a page lock');
+  const gate = fnBody(panel, 'function paintSiteLock(', 'remotepanel.js');
+  assert.match(gate, /const pageOk = pageLockSupported\(d\.rec\.app\);/, 'the page button does not ask the device\'s own version');
+  assert.match(gate, /w\.containPageBtn\.disabled = !pageOk;/, 'the page button stays pressable on a tablet that would lock the whole site instead');
+});
+
 test('a tablet on an older app is refused a site lock, not sent one — and the button says so (v1.2.1)', () => {
   const panel = code('ui/remotepanel.js');
   const gate = fnBody(panel, 'function paintSiteLock(', 'remotepanel.js');
@@ -1607,7 +1732,7 @@ test('a tablet on an older app is refused a site lock, not sent one — and the 
     'the site button no longer asks the device\'s own version — an old tablet would be sent a lock it reads as a release');
   assert.match(gate, /w\.containSiteBtn\.disabled = !ok;/, 'the site button stays pressable on an old tablet');
   assert.match(gate, /w\.containSite\.disabled = !ok;/, 'the site picker stays usable on an old tablet');
-  assert.match(gate, /setMsg\(w\.containSiteNote, ok \? null : \{/, 'an old tablet is not told why the button is off');
+  assert.match(gate, /setMsg\(w\.containSiteNote, !ok \? \{/, 'an old tablet is not told why the button is off');
   // and the gate is painted from the card, on every paint, with the device the card shows
   const update = fnBody(panel, 'function updateCard(', 'remotepanel.js');
   assert.match(update, /paintSiteLock\(c, d\);/, 'the gate is not painted with the card — a tablet updated later would keep an old verdict');

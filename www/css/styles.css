@@ -1379,6 +1379,15 @@ html.pip .rc-countdown { display: none; }
 .rc-diag.warn { color: #b26a00; }
 .rc-diag.err { color: var(--danger); font-weight: 800; }
 .rc-held { border-top: 1px solid #eeecf8; margin-top: 10px; padding-top: 4px; }
+/* The overt peek (v1.3.0): the parent's live view, this tablet's arming row, the list of kept clips.
+   None of them sets a display value, so the global .hidden class still hides each one. */
+.rc-peek-who { margin: 4px 0; font-weight: 700; overflow-wrap: anywhere; }
+.rc-peek-video { width: 100%; max-height: 52vh; margin: 8px 0; border-radius: 14px; background: #000; }
+.rc-peek-arm { border-top: 1px solid #eeecf8; margin-top: 10px; padding-top: 4px; }
+.rc-clip { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid #eeecf8; }
+.rc-clip:first-child { border-top: none; }
+.rc-clip-line { flex: 1 1 auto; min-width: 0; font-size: 15px; color: var(--ink); overflow-wrap: anywhere; }
+.rc-clip .btn { flex: 0 0 auto; }
 
 /* ---------- Toast (v1.0.26) ----------
    The only non-blocking feedback channel. Above everything (a share can land while the

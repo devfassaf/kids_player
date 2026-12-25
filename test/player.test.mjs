@@ -92,6 +92,19 @@ test('tvKeyIntent: a HELD remote key reveals, it does not scrub minutes', () => 
   assert.equal(tvKeyIntent(undefined, {}).kind, 'ignore');
 });
 
+test('tvKeyIntent: while the count to the next video is up, the remote never reaches the finished video', () => {
+  // The video under the count is OVER. A toggle replays an ended YouTube video from the start
+  // (and marks a person's pause that is not one), and a seek moves it: only the HUD may answer.
+  // Found in the v1.2.0 review and left as "noticed, not changed" (CLAUDE.md).
+  for (const action of ['toggle', 'back', 'fwd']) {
+    assert.deepEqual(tvKeyIntent(action, { time: 10, duration: 200, over: true }), { kind: 'ignore' }, action);
+  }
+  assert.deepEqual(tvKeyIntent('reveal', { over: true }), { kind: 'reveal' });
+  // …and with no count up the same keys are the player's, as before
+  assert.equal(tvKeyIntent('toggle', { over: false }).kind, 'toggle');
+  assert.equal(tvKeyIntent('fwd', { time: 10, duration: 200, over: false }).kind, 'seek');
+});
+
 test('the tap constants still make a slow double-tap unambiguous', () => {
   // Pinned in config.test.mjs too, restated here because playerlogic/player.js is what
   // consumes them: if the single-tap delay were shorter than the double-tap window, a slow

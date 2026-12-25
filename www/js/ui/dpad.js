@@ -18,6 +18,9 @@ const KEY_DIR = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDo
 /** A card from the parent's phone is on screen (v1.2.0): it owns the remote while it is up. */
 const cardUp = () => !!document.querySelector('.rc-overlay:not(.hidden)');
 
+/** The count to the next video (or its retry) is up — app.js countdownThen shows it. */
+const countUp = () => { const el = document.getElementById('autoplay-next'); return !!el && !el.classList.contains('hidden'); };
+
 /** Focusable, actually-visible controls of the current context (modal wins). */
 function candidates() {
   // v1.0.29: the preview bubble is an OVERLAY, not a view (that is its whole design —
@@ -81,14 +84,17 @@ function onKeyDown(e) {
   // Watch-view focus model: top buttons (🏠/🗑️) ↕ PLAYER (nothing focused) ↕ grid.
   if (watchMode && focusedIdx < 0) {
     // player mode — the remote drives the video
+    // The count to the next video is up: the video under it is OVER, so only the HUD may answer
+    // (tvKeyIntent's `over`). Up and down still move the focus, to the grid or to the top bar.
+    const over = countUp();
     // e.repeat is load-bearing: Android TV auto-repeats a HELD key at ~30/s, and each
     // event was a full ±10s seek. One second on the arrow jumped ~4 minutes and could
     // run past the end, where YouTube fires ENDED → onExit → the child is thrown out of
     // the video. A held key now reveals the HUD instead of scrubbing.
     if (e.repeat) { handleTvKey('reveal'); e.preventDefault(); return; }
-    if (isEnter) { if (handleTvKey('toggle')) e.preventDefault(); return; }
-    if (dir === 'left') { if (handleTvKey('back')) e.preventDefault(); return; }
-    if (dir === 'right') { if (handleTvKey('fwd')) e.preventDefault(); return; }
+    if (isEnter) { if (handleTvKey('toggle', { over })) e.preventDefault(); return; }
+    if (dir === 'left') { if (handleTvKey('back', { over })) e.preventDefault(); return; }
+    if (dir === 'right') { if (handleTvKey('fwd', { over })) e.preventDefault(); return; }
     if (dir === 'down') { if (focusFirst(els.filter((el) => el.closest('#watch-grid, #watch-pager')))) e.preventDefault(); return; }
     if (dir === 'up') { if (focusFirst(els.filter((el) => el.closest('.watch-top')))) e.preventDefault(); return; }
     return;

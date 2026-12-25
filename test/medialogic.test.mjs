@@ -273,6 +273,18 @@ test('mediaFileName / mediaMetadata: a recording is named for what it is, and ta
   assert.ok(meta.name.startsWith(MEDIA_NAME_PREFIX));
 });
 
+test('multipartEnds: the opaque type is the SEALED clip\'s alone — a recording is still a video or an audio, whatever the caller says', () => {
+  const meta = { name: 'kids-player-peek-x.kpclip' };
+  const b = 'kp' + '0123456789abcdef'.repeat(2);
+  assert.equal(M.OPAQUE_MIME, 'application/octet-stream');
+  assert.ok(M.multipartEnds(meta, M.OPAQUE_MIME, b, { opaque: true }), 'sealed bytes go up as the opaque type');
+  assert.equal(M.multipartEnds(meta, M.OPAQUE_MIME, b), null, 'a recording (no option) is never the opaque type');
+  assert.equal(M.multipartEnds(meta, M.OPAQUE_MIME, b, { opaque: false }), null);
+  assert.equal(M.multipartEnds(meta, M.OPAQUE_MIME, b, { opaque: 'yes' }), null, 'only a literal true opens the rule');
+  assert.equal(M.multipartEnds(meta, 'video/mp4', b, { opaque: true }), null, 'sealed bytes are never sent as a video');
+  assert.match(M.multipartEnds(meta, 'video/mp4', b, null).contentType, /^multipart\/related; boundary=/, 'junk options read as none');
+});
+
 test('multipartEnds: the two text ends of a one-request upload — and no header can be forged through them', () => {
   const meta = { name: 'n', mimeType: 'video/mp4', appProperties: { kpMsg: '1' } };
   const b = 'kp' + '0123456789abcdef'.repeat(2);
@@ -627,7 +639,7 @@ test('nothing in this module names a capture API — the feature PLAYS a file, i
   assert.equal(/getUserMedia|mediaDevices|MediaRecorder|getDisplayMedia|ImageCapture|RTCPeerConnection|geolocation/.test(src), false);
   assert.deepEqual(Object.keys(M).sort(), [
     'MEDIA_ANSWER_WAIT_MS', 'MEDIA_DECODE_WAIT_MS', 'MEDIA_KEEP_MS', 'MEDIA_MAX_BYTES', 'MEDIA_NAME_PREFIX', 'MEDIA_ONE_REQUEST_MAX',
-    'MEDIA_SWEEP_MAX', 'MEDIA_TAG_KEY', 'MEDIA_TAG_VALUE', 'MEDIA_TRANSFER_BASE_MS', 'MEDIA_TRANSFER_FLOOR_BPS',
+    'MEDIA_SWEEP_MAX', 'MEDIA_TAG_KEY', 'MEDIA_TAG_VALUE', 'MEDIA_TRANSFER_BASE_MS', 'MEDIA_TRANSFER_FLOOR_BPS', 'OPAQUE_MIME',
     'isDriveId', 'isUploadSession', 'mediaAccept', 'mediaCardFocus', 'mediaCardView', 'mediaChosenText',
     'mediaErrorText', 'mediaFileName', 'mediaFirstAnswer', 'mediaKeptAfterSend', 'mediaKind', 'mediaLoadedPhase', 'mediaMetadata', 'mediaMime', 'mediaPhaseOn',
     'mediaRefusal',

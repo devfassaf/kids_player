@@ -683,6 +683,22 @@ export async function closeSiteViewer() {
   if (kw && kw.close) { try { await kw.close(); } catch {} }
 }
 
+/**
+ * The URL of the page the child is on in the viewer, or '' when no viewer is open. A page lock needs
+ * it: the phone cannot see the child's page, so the tablet names it. A missing or throwing bridge
+ * answers '' ("no page"), never a guessed one.
+ */
+export async function siteViewerCurrentUrl() {
+  const kw = plugin('KidsWeb');
+  if (kw && kw.currentUrl) {
+    try {
+      const v = await kw.currentUrl();
+      return v && typeof v.url === 'string' ? v.url : '';
+    } catch {}
+  }
+  return '';
+}
+
 export async function isSiteViewerOpen() {
   const kw = plugin('KidsWeb');
   if (kw && kw.isOpen) {
@@ -814,6 +830,21 @@ export async function deviceStatus() {
     const r = await kids.getDeviceStatus();
     return r && typeof r === 'object' && !Array.isArray(r) ? r : null;
   } catch { return null; }
+}
+
+/**
+ * The camera and microphone grants the SYSTEM holds right now → { camera, microphone }, both
+ * booleans. READ, never asked for: the overt peek asks through the WebView (the parent sees the
+ * system's dialog on the tablet) and reads the outcome here before it arms. No bridge, a failed
+ * call or a junk answer → both false: the peek refuses on doubt, and never arms on it.
+ */
+export async function mediaPermissions() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.mediaPermissions) return { camera: false, microphone: false };
+  try {
+    const r = await kids.mediaPermissions();
+    return { camera: !!r && r.camera === true, microphone: !!r && r.microphone === true };
+  } catch { return { camera: false, microphone: false }; }
 }
 
 /**

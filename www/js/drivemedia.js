@@ -25,6 +25,11 @@ import {
   readUploadResult, readMediaInfo, sweepCutoff, sweepQuery, readSweepList, retentionPlan
 } from './medialogic.js';
 
+import {
+  PEEK_CLIP_MIME, PEEK_NAME_PREFIX, PEEK_SWEEP_MAX, peekClipsQuery, peekFolderQuery, peekFolderMetadata,
+  peekClipMetadata, pickPeekFolder, peekCutoff, peekRetentionPlan, readPeekList
+} from './peeklogic.js';
+
 const DRIVE = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 
@@ -43,6 +48,8 @@ const SLOW = false;
 const UPLOAD_FIELDS = 'id,createdTime';
 const INFO_FIELDS = 'id,mimeType,size,trashed,appProperties';
 const SWEEP_FIELDS = 'files(id,name,createdTime,appProperties)';
+/** The clips a parent sees: their id, name, Drive's own creation stamp, size and tag. */
+const CLIP_LIST_FIELDS = 'files(id,name,createdTime,size,appProperties)';
 
 /** A fresh, unguessable multipart boundary: the file's own bytes cannot contain it. */
 function randomBoundary() {
@@ -59,6 +66,9 @@ function randomBoundary() {
  *                      neither is the call's failure.
  * @param protectedIds  async → the ids sweep() must never remove (the family's backup).
  *                      THROWS when they could not be read — and then nothing is removed.
+ * @param folderMime    the Drive folder type, handed in (gdrivepub's DRIVE_FOLDER_MIME), so that
+ *                      no module but gdrivepub names it. Not a plain MIME type → no clips folder
+ *                      is searched for or made, and a clip goes to the Drive root instead.
  */
 export function makeDriveMedia({
   fetchFn,
@@ -68,7 +78,8 @@ export function makeDriveMedia({
   now = () => Date.now(),
   boundary = randomBoundary,
   setTimer = (fn, ms) => setTimeout(fn, ms),
-  clearTimer = (id) => clearTimeout(id)
+  clearTimer = (id) => clearTimeout(id),
+  folderMime = null
 } = {}) {
   /** `work()`, or `late` once `ms` have passed — whichever is first. What is still running
    *  is not cut here: every call it makes carries its own timer. */
@@ -154,8 +165,8 @@ export function makeDriveMedia({
     return why.error === 'auth' || why.error === 'quota' ? why : null;
   }
 
-  async function uploadInOne(tok, file, mime, meta) {
-    const ends = multipartEnds(meta, mime, boundary());
+  async function uploadInOne(tok, file, mime, meta, opts) {
+    const ends = multipartEnds(meta, mime, boundary(), opts);
     if (!ends) return { ok: false, error: 'refused' };
     const r = await call(tok, 'POST', `${UPLOAD}/files?uploadType=multipart&fields=${UPLOAD_FIELDS}`, {
       headers: { 'Content-Type': ends.contentType }, body: new Blob([ends.head, file, ends.tail]), timeoutMs: mediaTransferTimeoutMs(file.size)
@@ -259,5 +270,98 @@ export function makeDriveMedia({
     return removed;
   }
 
-  return { upload, info, download, sweep };
+  /* ---------------- the overt peek's clips (v1.3.0) — the same door, the same rules ----------------
+   * A clip is a SEALED file (remotecrypto.sealBytes) in the family's own Drive, tagged with the
+   * clip tag. Clips are listed, read and deleted by THAT tag and name prefix only (peeklogic),
+   * and the sweep removes nothing when the backup's ids cannot be read. */
+
+  let clipFolderId = null;
+
+  /** → the clips folder's id: found by its tag (the oldest), or made once. null when there is
+   *  none and none could be made. A failed LIST is never read as "no folder" — that is how a
+   *  second folder would be made beside the first. */
+  async function clipFolder() {
+    if (clipFolderId) return clipFolderId;
+    const query = peekFolderQuery(folderMime);
+    const meta = peekFolderMetadata(folderMime);
+    if (!query || !meta) return null; // no usable folder type: the clip goes to the root, still tagged
+    const tok = await token();
+    if (!tok || tok === SLOW) return null;
+    const found = await call(tok, 'GET', `${DRIVE}/files?q=${encodeURIComponent(query)}&spaces=drive&orderBy=createdTime&pageSize=10&fields=files(id,mimeType,trashed,appProperties,createdTime)`);
+    if (found.status !== 200 || !found.data || !Array.isArray(found.data.files)) return null;
+    const existing = pickPeekFolder(found.data.files, folderMime);
+    if (existing && isDriveId(existing)) { clipFolderId = existing; return existing; }
+    const made = await call(tok, 'POST', `${DRIVE}/files?fields=id`, {
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify(meta)
+    });
+    const id = made.status === 200 && made.data && typeof made.data.id === 'string' ? made.data.id : null;
+    if (id && isDriveId(id)) { clipFolderId = id; return id; }
+    return null;
+  }
+
+  /** Put a SEALED clip in the family's Drive → { ok: true, id, at } | { ok: false, error }.
+   *  A clip with no folder still goes up (to the root, still tagged): a clip that could not
+   *  be filed is never a clip that was dropped. */
+  async function uploadClip(sealed, name) {
+    if (!(sealed instanceof Uint8Array) || sealed.length === 0) return { ok: false, error: 'empty' };
+    if (typeof name !== 'string' || !name.startsWith(PEEK_NAME_PREFIX)) return { ok: false, error: 'refused' };
+    const tok = await token();
+    if (tok === SLOW) return { ok: false, error: 'network' };
+    if (!tok) return { ok: false, error: 'no-token' };
+    const folderId = await clipFolder();
+    const file = new Blob([sealed], { type: PEEK_CLIP_MIME });
+    const meta = peekClipMetadata({ name, folderId });
+    let r = file.size > MEDIA_ONE_REQUEST_MAX ? await uploadInSession(tok, file, PEEK_CLIP_MIME, meta) : null;
+    if (!r) r = await uploadInOne(tok, file, PEEK_CLIP_MIME, meta, { opaque: true });
+    if (!r.ok) return { ok: false, error: r.error };
+    const at = r.at === null ? await stampOf(tok, r.id) : r.at;
+    return { ok: true, id: r.id, at };
+  }
+
+  /** The newest clips (up to 100), read the way peeklogic.readPeekList reads them → { ok, files }. */
+  async function listClips() {
+    const tok = await token();
+    if (!tok || tok === SLOW) return { ok: false, files: [] };
+    const r = await call(tok, 'GET', `${DRIVE}/files?q=${encodeURIComponent(peekClipsQuery())}&spaces=drive&orderBy=createdTime%20desc&pageSize=100&fields=${CLIP_LIST_FIELDS}`);
+    if (r.status !== 200 || !r.data || !Array.isArray(r.data.files)) return { ok: false, files: [] };
+    return { ok: true, files: readPeekList(r.data.files) };
+  }
+
+  /** A clip's SEALED bytes (listClips' entry) → { ok, bytes } | { ok: false }. Only a 200 whose
+   *  size is the one Drive listed is the clip. */
+  async function downloadClip(clip) {
+    const c = clip && typeof clip === 'object' ? clip : {};
+    if (!isDriveId(c.id)) return { ok: false };
+    const tok = await token();
+    if (!tok || tok === SLOW) return { ok: false };
+    const r = await call(tok, 'GET', `${DRIVE}/files/${c.id}?alt=media`, { timeoutMs: mediaTransferTimeoutMs(Number(c.size) || 0), as: 'blob' });
+    if (r.status !== 200 || !r.data) return { ok: false };
+    const got = r.data;
+    if (Number(c.size) > 0 && got.size !== Number(c.size)) return { ok: false };
+    return { ok: true, bytes: new Uint8Array(await got.arrayBuffer()) };
+  }
+
+  /** Remove the clips older than the keep period, measured by DRIVE's creation stamp → how many
+   *  were removed. What may be named is peekRetentionPlan's decision; the backup's ids are passed
+   *  in as protected, and NOTHING is removed when they cannot be read (the message sweep's rule). */
+  async function sweepClips(nowMs = now()) {
+    const cutoff = peekCutoff(nowMs);
+    if (!Number.isFinite(cutoff)) return 0;
+    let protect;
+    try { protect = await protectedIds(); } catch { return 0; }
+    if (!Array.isArray(protect)) return 0;
+    const tok = await token();
+    if (!tok || tok === SLOW) return 0;
+    const list = await call(tok, 'GET', `${DRIVE}/files?q=${encodeURIComponent(peekClipsQuery())}&spaces=drive&orderBy=createdTime&pageSize=100&fields=${SWEEP_FIELDS}`);
+    if (list.status !== 200 || !list.data || !Array.isArray(list.data.files)) return 0;
+    let removed = 0;
+    for (const id of peekRetentionPlan(list.data.files, cutoff, { protect, max: PEEK_SWEEP_MAX })) {
+      const r = await call(tok, 'DELETE', `${DRIVE}/files/${id}`);
+      if (r.status === 204) removed += 1;
+      else if (r.status === 0 || r.status === 401) break; // no line, or no token: the rest would hear the same
+    }
+    return removed;
+  }
+
+  return { upload, info, download, sweep, uploadClip, listClips, downloadClip, sweepClips };
 }

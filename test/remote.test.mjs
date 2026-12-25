@@ -450,6 +450,41 @@ test('a lock that ends ON THE TABLET is reported as that — the phone never kee
   } finally { await w.down(); }
 });
 
+test('the overt peek\'s offer and answer cross the family mailbox SEALED, and open only under their own session and name (v1.3.0)', async () => {
+  const { w, fam, tab, phone } = await pair();
+  const session = 'sabcdefghijklmnopqrs'; // 's' + 19 base-36 characters: the shape peeklogic.isPeekSession accepts
+  // several kilobytes, as a real SDP is — and the rules admit a signalling node of this size
+  const sdp = { type: 'offer', sdp: 'v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n'.repeat(120) };
+  assert.deepEqual(await phone.engine.sigPut(session, 'phoneoffer', sdp), { ok: true });
+  assert.equal(JSON.stringify(w.db.dump()).includes('v=0'), false, 'the SDP never reaches the mailbox in the clear');
+  const got = await tab.engine.sigGet(session, 'phoneoffer');
+  assert.equal(got.ok, true);
+  assert.deepEqual(got.value, sdp, 'the tablet reads the offer the phone sealed');
+
+  // the same ciphertext moved under ANOTHER name is noise there: the node's own name is part of what it opens under
+  const sealed = await phone.net.get(fam.P.sig(session, 'phoneoffer'));
+  assert.equal(sealed.ok, true, 'the offer is readable in the mailbox');
+  assert.equal((await phone.net.put(fam.P.sig(session, 'tabanswer'), sealed.data)).ok, true, 'and it is copied under another name');
+  assert.deepEqual(await tab.engine.sigGet(session, 'tabanswer'), { ok: false, error: 'noise' });
+
+  // the answer comes back the same way, under its own name
+  const answer = { type: 'answer', sdp: 'v=0\r\nanswer\r\n' };
+  assert.deepEqual(await tab.engine.sigPut(session, 'tabanswer', answer), { ok: true });
+  assert.deepEqual(await phone.engine.sigGet(session, 'tabanswer'), { ok: true, value: answer });
+
+  // a name outside the rules' shape never reaches the mailbox at all
+  const before = w.db.log.length;
+  for (const [s, k] of [['../x', 'phoneoffer'], [session, 'Phone Offer'], ['sshort', 'phoneoffer'],
+    ['abcdefghijklmnopqrst', 'phoneoffer'], ['S0123456789abcdefghi', 'phoneoffer']]) {
+    assert.equal((await phone.engine.sigPut(s, k, sdp)).ok, false, `${s}/${k} is not a signalling node`);
+  }
+  assert.equal(w.db.log.length, before, 'nothing malformed was sent');
+
+  // an exchange that is over is removed from the mailbox
+  tab.engine.sigRemove(session, 'phoneoffer');
+  await until(() => getAt(w.db.dump(), ['f', fam.fid, 'sig', session, 'phoneoffer']) === null, 'the offer is removed from the mailbox');
+});
+
 test('a command that arrives LATE does not act; a desired state that is still valid does', async () => {
   const { w, tab, phone } = await pair();
   try {
@@ -3892,6 +3927,34 @@ test('state().listed: the registry was read THROUGH by this subscription — a c
       await new Promise((r) => setImmediate(r));
     }
     assert.equal(whole, true, 'the registry read through again');
+  } finally { await w.down(); }
+});
+
+test('a PAGE lock (v1.2.2) reaches the tablet as a page request for one approved site; a refused page is answered, never taken for a release; a grain the phone should not send is never sent', async () => {
+  const { w, tab, phone } = await pair();
+  try {
+    const SITE = 'sc:0a1b2c3d';
+    await phone.engine.setWant(tab.id(), 'contain', { mode: 'site', siteId: SITE, grain: 'page', durationMs: 10 * MIN });
+    await until(() => tab.wants.some((x) => x.name === 'contain'), 'the page lock reaches the tablet');
+    assert.deepEqual(tab.wants.find((x) => x.name === 'contain').plan,
+      { kind: 'set', mode: 'site', folderId: null, remainingMs: 10 * MIN, forever: false, siteId: SITE, grain: 'page' },
+      'the tablet is told WHICH site, for how long and that it is a PAGE, and nothing else');
+    await until(() => phone.engine.wantInfo(tab.id(), 'contain').settled, 'the tablet answers the page lock');
+    assert.equal(phone.engine.wantInfo(tab.id(), 'contain').ack.st, 'applied', 'a page the tablet holds is acknowledged as applied');
+
+    // the child is not on a page of that site: the tablet refuses, and the phone says why
+    tab.wantRespond = () => ({ ok: false, code: 'no-page' });
+    await phone.engine.setWant(tab.id(), 'contain', { mode: 'site', siteId: SITE, grain: 'page', durationMs: MIN });
+    await until(() => phone.engine.wantInfo(tab.id(), 'contain').settled && phone.engine.wantInfo(tab.id(), 'contain').ack.st === 'no-page',
+      'the page refusal reaches the phone');
+    assert.equal(tab.engine.noteWant('contain', 'released'), false, 'a refused page lock is not a lock that ended');
+
+    // a grain the tablet does not know is refused by the phone before anything is sent
+    const before = tab.wants.length;
+    const r = await phone.engine.setWant(tab.id(), 'contain', { mode: 'site', siteId: SITE, grain: 'prefix' });
+    assert.deepEqual(r, { ok: false, error: 'bad' }, 'an unknown grain was sent to the tablet');
+    await sleep(20);
+    assert.equal(tab.wants.length, before, 'a malformed grain reached the tablet');
   } finally { await w.down(); }
 });
 

@@ -4,12 +4,14 @@
 > the encrypted mailbox, the transport, the engine, every foreground command and desired
 > state in §7–§8, the parent's tab — and **a recorded message from the parent** (§7.1): a
 > video or a voice note the parent makes on their own phone, shown on the child's screen.
-> **Approved for Phase 1, designed, and NOT built:** the overt camera peek and the live
-> view (§14.2) — they need a camera permission on the child's device and a device to prove
-> them on. Nothing in the app captures a camera, a microphone or a location today — it
-> holds no permission for any of them — and a test fails if it starts to (§4.6).
-> Phase 2 (background wake, location) and Phase 3 (child-to-child calls) are future
-> sessions (§14.3, §16).
+> **The overt peek is BUILT in v1.3.0 and has NOT run on a device** (§7.2, §14.2): a clip of
+> up to two minutes and a live view, only while a parent has armed the device behind the
+> parent code, only in the foreground, and only under a banner. It is the one capture the app
+> contains: the camera and microphone permissions serve that module
+> alone, and a test fails if any other module names a capture API (§4.6). CAMERA also gates the
+> parent's camera-app button (§7.1). Nothing in the app
+> reads a location. The device checklist is in TESTING.md. Phase 2 (background wake, location)
+> and Phase 3 (child-to-child calls) are future sessions (§14.3, §16).
 >
 > Companions: [REMOTE_SETUP.md](REMOTE_SETUP.md) (the one-time database setup),
 > [ARCHITECTURE.md](../ARCHITECTURE.md) (module map), [TESTING.md](TESTING.md) (what is
@@ -252,15 +254,17 @@ the family is the one the app already has: **the remote tab is behind the parent
 (it is a tab of the parent screen). A device marked "this is a parent's device" opens no
 inbox at all, so nothing can be sent *to* it.
 
-### 4.6 The app captures nothing — and the one door to a camera is a parent's own hand
+### 4.6 Capture: one module, overt and armed — and the other door to a camera is a parent's own hand
 
-`remotelogic.COMMANDS` contains no camera, microphone or location entry, and that is
-pinned three ways: the catalog test (`isCommandType('peek') === false`, same for
-`locate`), the engine test (sending one is refused as `bad`), and a source guard that
-fails the suite if **any** capture, geolocation or peer-connection API appears anywhere
-under `www/js`. The manifest declares **no camera and no microphone permission** (its
-six permissions are pinned by name), so the app could not open a lens even if such a
-call were written.
+`remotelogic.COMMANDS` has exactly one capture verb, `peek` (§7.2), and no camera, microphone
+or location entry beyond it. That is pinned four ways: the catalog test (`isCommandType('peek')`
+is true, `locate` is still false), the engine test (a value other than
+`{action: 'start' | 'stop', session}` is refused as `bad`), a source guard that fails the suite
+if **any** capture, geolocation or peer-connection API appears under `www/js` **outside
+`peek.js`** (the one module the guard admits), and the manifest pin: CAMERA, RECORD_AUDIO and
+MODIFY_AUDIO_SETTINGS are declared for `peek.js`, and CAMERA also gates the parent's camera-app
+button (§7.1); the nine permissions are named one by one. So the app's own code opens a lens or a
+microphone from one file only, and only behind the on-device arming switch.
 
 **A recorded message (§7.1) is not capture by the app**, and the guard says exactly how
 far that goes. The page holds **one** `capture` attribute —
@@ -274,8 +278,8 @@ is holding the phone — and the app is handed a finished file, exactly as if a 
 been picked. No command can reach it: a phone cannot make a tablet open a camera. The
 verb a tablet obeys, `media`, only **plays** a file.
 
-When the overt peek is built (§14.2) the guard is reshaped *deliberately* again, to
-admit exactly one capture module — it is never loosened to a list of exceptions.
+The overt peek (§7.2, v1.3.0) reshaped the guard *deliberately*, to admit exactly one
+capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
 
 ### 4.7 Residual risks, stated plainly
 
@@ -312,6 +316,11 @@ admit exactly one capture module — it is never loosened to a list of exception
 - **The real database's behaviour is asserted by an emulator**, which enforces the
   shipped rules file (a test proves the two describe the same tree). The in-app
   self-check (§10) is what proves it on a real project.
+- **The overt peek puts a file and a picture outside the tablet, by design.** The clip is sealed
+  with the family key, but that key lives in the family's backup in the same Drive, so whoever can
+  open that Drive can open the clip too: the same trust as the backup and the recorded messages. The
+  live view runs only on the local network (no relay), so it cannot be reached from outside the
+  home. Whoever knows the parent code can arm the peek on that tablet until its next restart (§7.2).
 
 ## 5. Data layout
 
@@ -324,7 +333,7 @@ admit exactly one capture module — it is never loosened to a list of exception
   to/<device>/want/<name>      a desired state: lock | contain | volmax | dim          (envelope)
   to/<device>/watch            "a parent screen is watching", a 75-second lease        (envelope)
   to/<device>/clk              the server's own timestamp (the clock probe)            (number)
-  sig/<session>/<k>            reserved: signalling for the overt peek / calls         (envelope, larger)
+  sig/<session>/<k>            the overt peek's offer and answer (§7.2); calls will reuse it         (envelope, larger)
 ```
 
 - Ids: `^[a-z][0-9a-z]{7,39}$` — a device id is `d` + 19 random characters, minted once
@@ -401,6 +410,7 @@ admit exactly one capture module — it is never loosened to a list of exception
 | `ring` | `{ sec 3–60 }` | 60 s | 8 s | a siren at full volume with a card saying why. It ends by itself (the tab sends 10 s) or when "מצאנו" is tapped; the previous level is restored after — or the level a parent sent *while* it sounded, which is then the one put back — and the native side re-clamps by itself after two minutes whatever happens. A siren that never got to end is settled too: a remote `exit` ends it first (level put back, then the goodbye), and for an app closed or killed while it sounded the level owed is on disk (`remote:ring`) before the volume goes up — the next launch puts it back, only ever **downward** (pure `ringLeftover`), never on a level somebody has since turned down. While it rings nothing starts a video or changes the screen (`busy`) |
 | `say` | `{ text ≤300, speak }` | 2 min | 5 s | a card with the text, optionally read aloud; the video waits under it. A message that is NOT read aloud ends the voice of the one before it |
 | `media` | `{ file, auto }` | 2 min | 0 | a card with a recording the parent made — a video or a voice note — fetched from the family's Drive by its file id and played when the child presses ▶, or at once with `auto`. Refused when this device is not connected to the family's Drive, when Drive holds no such recording, or when it cannot be fetched or played here (§7.1) |
+| `peek` | `{ action: 'start' \| 'stop', session }` | 2 min | 0 | the overt peek (§7.2): on a tablet that is **armed** behind the parent code, a clip of up to two minutes under a banner and a chime, and a live view on the same network; `stop` ends it. Refused as `not-armed`, `not-foreground`, `peeking`, `covered`, `no-permission` or `native`; the phone does not offer it to a tablet below 1.3.0 (`peekSupported`) |
 | `profile` | `{ id }` | 30 s | 5 s | switch child — refused under a containment lock, judged against the screen again just before it happens, and answered `error` if the switch did not take |
 | `rename` | `{ name ≤40 }` | 5 min | 0 | the device's display name (engine) |
 
@@ -414,8 +424,10 @@ admit exactly one capture module — it is never loosened to a list of exception
   not lock the phone out of the tablet.
 - **A card must be seen.** A card is drawn in the app, and the website viewer is a
   native view laid over the whole app — so a card first closes a website the child has
-  open (and leaves a fullscreen video), and when the last card is gone the page reopens
-  if the screen under it is still the one it was opened from; a tablet locked to one
+  open (and leaves a fullscreen video), and when the last card is gone the website reopens
+  on the page the child was on (read from the viewer before it closes; the page the viewer was
+  opened on only when the viewer does not answer), if the screen under it is still the one it was
+  opened from; a tablet locked to one
   site reopens that site, locked (`remotelogic.siteReturnPlan`). A viewer a **parent**
   opened from the parent screen is never closed — nothing moves under a parent's hands;
   the card waits under it.
@@ -625,12 +637,65 @@ request): the rest of up to 64 MB is not fetched for nobody.
   app's to decide. A camera or a picker that was left without an answer simply never
   answers, until the next press replaces it.
 
+### 7.2 The overt peek (v1.3.0) — a clip, and a live view on the home network
+
+The one capture the app contains, and the only one the user approved (2026-12-25: overt only).
+Built in v1.3.0; not yet run on a device (TESTING.md, "Overt peek (v1.3.0)").
+
+- **Who starts it.** Only the parent's tab, behind the parent code, sends `peek {action: 'start',
+  session}`; a stop is `peek {action: 'stop'}`. `session` is `s` followed by 19 lowercase letters or
+  digits (`SIG_SESSION_RE` in `remotelogic.js`; the rules admit the same shape under `sig`). The engine
+  refuses any other value as `bad`, so the tablet never acts on a malformed one.
+- **Arming (device-local).** A switch in the tablet's own remote tab, behind the parent code. It is
+  held in memory only, so it is **off after every restart of the app**, and it is never synced or
+  sent over the wire. Arming asks Android for the camera and the microphone; both must be granted,
+  or it stays off. Taking it away ends a running peek
+  first (`disarmed`).
+- **Refusals, in order** (`judgePeek`, `peeklogic.js`): `native` (no capture on this device),
+  `not-armed`, `not-foreground`, `peeking` (one at a time), `covered` (a website or a full-screen
+  video is over the banner), `no-permission`, then `ok`. A refusal reaches the phone as its sentence
+  (`ACK_CODES`); nothing is recorded and no camera is opened.
+- **While it records.** A banner across the top of the screen (`PEEK_BANNER_ID`: styled in `peek.js` itself;
+  pointer events pass through it); a chime at the start and every
+  30 s (`PEEK_CHIME_EVERY_MS`); and a cap of two minutes (`PEEK_MAX_MS`), after which the clip ends by
+  itself. The parent may stop it sooner.
+- **How a peek ends.** Each end is an activity-log line on the tablet, `ended:<reason>`: `parent` (the
+  stop), `timeout` (the cap), `background` (the app left the foreground: pause, or PiP), `covered`
+  (`onCovered`, called before every website opens and on full-screen entry), `disarmed`, or `error`.
+- **The clip.** Recorded by `MediaRecorder` in the WebView at 640×480 and 15 fps (video 400 kbit/s,
+  audio 64 kbit/s, sliced every second). The finished clip is sealed with the family key
+  (`clipSeal` → `sealBytes`, the file name as the associated data) and uploaded by the TABLET into one
+  folder of its own, "הצצות KidsPlayer", under its own tag (`kpPeek`) and name prefix
+  (`kids-player-peek-`, extension `.kpclip`), as opaque bytes (`application/octet-stream`). Only a
+  sealed clip may use that type (`multipartEnds`, `OPAQUE_MIME`). At the stated bitrates a two-minute
+  clip is about 7 MB, so it goes through an upload session, as recordings above 5 MB do.
+- **Playback.** The phone lists the folder's clips by tag, downloads one, checks its size, opens it
+  with the family key and plays it. The playback type is read from the bytes (`peekClipType`: MP4 by
+  its `ftyp` box, WebM otherwise).
+- **Retention.** 30 days by Drive's own creation stamp (`PEEK_KEEP_MS`). The app sweeps the clips at
+  launch, 1.5 s after the remote control starts, on whichever device opens it; one sweep removes at
+  most 25. `peekRetentionPlan` names a file only if it carries the clip tag AND the clip name prefix,
+  is older than the cutoff, and is not in the protected set; a sweep that cannot read the backup's id
+  removes nothing. No server runs a clock, so a clip can outlive 30 days when no device is opened in
+  that time (§14.2).
+- **Live view.** WebRTC between the two devices with `iceServers: []`: host candidates only, so the
+  picture needs the same local network, and nothing relays it. The phone creates a receive-only
+  connection and writes its offer, sealed, to `sig/<session>/phoneoffer`; the tablet answers into
+  `sig/<session>/tabanswer` after ICE gathering (at most 3 s). AAD = the node's identity (§4.2), so a
+  ciphertext copied to another node opens nowhere. The phone waits up to 15 s for the picture;
+  otherwise it shows "no link", and the clip still comes. The phone's stop removes the offer; the
+  tablet's end removes the answer.
+- **Limits by design.** Mobile data cannot carry the live view (there is no relay). Without the new
+  database rules (REMOTE_SETUP.md) the live view cannot connect; the clip still records and uploads.
+- **What the database operator can see** of a peek: what any message shows (§4.4 and the privacy page): a random session
+  id, that an offer and an answer exist, when they were written, and how large they are.
+
 ## 8. Desired state ("wants") — anything that lasts
 
 | Want | Value | On the tablet |
 |---|---|---|
 | `lock` | `on`, `afterMs` (0–12 h), `durationMs` (0 = until released), `tablet` | "N more minutes, then rest": a countdown chip, then the app's own rest screen. `tablet: true` also asks Android to pin the screen (best effort) |
-| `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs` | the app's own padlock: held in the app, in one folder, or on one approved website (v1.2.1, §8.1) |
+| `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs`, `grain` (site only: `page` = the page the child is on when the lock arrives, named by the tablet; absent = the whole site) | the app's own padlock: held in the app, in one folder, on one approved website, or on the page the child is on (v1.2.1, §8.1; `grain` v1.2.2) |
 | `volmax` | `max` 0–100, `lockKeys` | a ceiling on the media volume; optionally the volume buttons do nothing (the level is held where it is). A percent maps DOWN to the device's own steps and a positive one never to silence; what the phone is shown never reads above the ceiling. On a fixed-volume device (a TV box behind a television) a real ceiling **and a button lock** are refused ("not supported") rather than stored — the system handles those keys there; removing a limit always works |
 | `dim` | `pct` 0–100 (0 = off) | the app window's brightness, never below 5% — below that a tablet looks switched off, and a child who cannot see the screen cannot be shown why |
 
@@ -697,8 +762,9 @@ the app and folder locks, with `mode: 'site'`. Four decisions, taken with the us
   that skips the approval the list already records. The tablet resolves the id against its OWN
   rows for the active profile and is the authority: a row it does not hold, a row that is not
   `https`, or a site with no allowed rule is refused `no-site` before anything is written.
-- **The whole site, never a page.** The grain is always `host`. A page-level lock is a different
-  feature and is not built.
+- **The whole site unless the page is asked for (v1.2.2).** The phone sends a grain only for a PAGE
+  lock (`grain: 'page'`). Without one the grain is `host`, the whole site, exactly as in 1.2.1. The
+  page is named by the TABLET, the only device that can see it: see *Page lock* below.
 - **It replaces an app or folder lock on the same profile.** One containment slot per profile, as
   before. When the new lock is a folder or site lock, or replaces a site lock, an open viewer is closed first.
 - **Released in the same release (1.2.1), not earlier.** The tablet's own padlock releases it with
@@ -707,6 +773,28 @@ the app and folder locks, with `mode: 'site'`. Four decisions, taken with the us
 **Version gate.** The phone reads the tablet's app version from its device record. Below
 `SITE_LOCK_FROM` (1.2.1), or when the version is unknown, the button and the picker are disabled
 and a note says why. It never sends a lock that an older tablet would ignore.
+
+**Page lock (v1.2.2).** The phone's site section has a second button, "נעילה לדף שהילד נמצא בו". It
+sends the same want with `grain: 'page'`. The tablet names the page, because the phone cannot see it:
+the native viewer reports the URL it tracks (`KidsWeb.currentUrl`, the URL its history hooks keep), or
+an empty answer when no viewer is open. The page must lie on the chosen approved site (that site's own
+rules must match it). If it does, the lock is written the way the local page lock of v1.0.76 writes it:
+the page's URL under `containSiteKey` and grain `prefix` under `containGrainKey`. The child is then held
+inside that page's prefix, and no address goes back to the phone. Otherwise the want is refused
+`no-page` before anything is written, and the lock that was there stays. The page is read BEFORE the
+viewer is closed, because closing it clears the tracked URL. A page lock needs a tablet on
+`PAGE_LOCK_FROM` (1.2.2) or later: an older tablet would read the request as a lock on the whole site,
+so the phone disables the button below that version and says why.
+
+**Correction, found while building it.** The local page lock of v1.0.76 (the padlock in the viewer)
+took its page from `lockCandidateSiteUrl`, which is set only when a viewer OPENS. A child who had
+navigated on was locked to the page the viewer was opened on, while the parent was offered the page on
+the screen. The padlock now reads the current page the same way the remote lock does, before it closes
+the viewer.
+
+The site a remote card closes (§7, the cards) had the same fault: it came back on the page the viewer
+was opened on. `remoteCloseSiteForCard` reads the page before it closes the viewer now, with the same
+fallback, so the site returns where the child was (1.3.0 tree, not yet released).
 
 **On the tablet, under the lock.** The child lands on the websites screen with the locked site
 open. A tile tap on any other site opens the locked site instead. An approval of a blocked page
@@ -814,6 +902,8 @@ line a parent reads is produced by the pure layer (`remotelogic.linkText`, `want
 | `remotehost.js` | builds the one engine, reads the settings, owns enable / rotate / disable | remote, rtdb, remotecrypto, remotelogic, settings, platform, keys (and `update.js`, dynamically, for the app version) |
 | `medialogic.js` | the pure half of a recorded message (§7.1): what may be sent, what a tablet may play, what each answer of Drive means, the card's phases, the retention plan | nothing |
 | `drivemedia.js` | the Drive door for recordings — upload, info, download, sweep — over the WebView's own `fetch`; it is **handed** its token and never signs in | `medialogic` |
+| `peeklogic.js` | the pure half of the overt peek (§7.2): the session's shape, the refusal order, the clip's name and ownership, the retention plan, the Drive queries, the playback type | nothing |
+| `peek.js` | the overt peek (§7.2): the arming switch, the banner and the chime, the one module that names a capture API, the clip's seal and upload, the live view | `peeklogic`; everything else is injected |
 | `ui/remotepanel.js` | the tab | remotehost, remotelogic, medialogic, search, db, modal, toast |
 | `app.js` | the handlers: what "pause" does on this screen; the cards and the recorded message's player; the status; the wiring (the one `driveMedia` door is built here) | all of the above |
 
@@ -822,8 +912,9 @@ Native (`KidsNativePlugin`, both copies): device status, media volume, the volum
 and by a volume-changed receiver), window brightness, text-to-speech. The manifest gains
 two package-visibility `<queries>` entries — the speech engine, and the camera app that
 "צילום סרטון" hands the parent (without it the button quietly opens the file picker on
-Android 11+) — and **no permission**: the list is pinned to exactly those two actions,
-and the permissions to the same six.
+Android 11+). The manifest declares **nine** permissions since v1.3.0: the six of v1.2.x, and
+CAMERA, RECORD_AUDIO and MODIFY_AUDIO_SETTINGS for the overt peek (§7.2), pinned by name in
+`test/remote-native.test.mjs`. The `<queries>` list is pinned to exactly those two actions.
 
 `tools/fake-rtdb.mjs` is the in-process database emulator (it enforces the shipped
 rules); `npm run serve` mounts it at `/__rtdb` so two browser tabs can be a phone and a
@@ -960,7 +1051,7 @@ does not count as a connection, an open stream does.)
 
 Everything in §3–§13 — the foundation, and the first of the two media features: **a
 recorded message from the parent to the child** (§7.1). It was built so that it needs
-**no camera or microphone permission at all**: the recording is made by the phone's own
+**no camera or microphone permission at all** (true of v1.2.0; since v1.3.0 the parent's camera-app button needs CAMERA, §16): the recording is made by the phone's own
 camera app (or picked as a file) in the parent's hands, and the tablet only plays.
 
 ### 14.1a Shipped in v1.2.1
@@ -971,10 +1062,10 @@ of the existing `contain` want. The public privacy page already names what the d
 request exists, without its details, and when and how big it is. A site lock is that same kind of
 record; its site id stays inside the encrypted envelope. The pre-release review's findings are in §8.1.
 
-### 14.2 Approved for Phase 1, designed, not built — needs a device
+### 14.2 The overt peek — built in v1.3.0, not yet run on a device
 
 **Overt peek** — a short clip (video + sound) to Drive on demand, and a live view over
-the home Wi-Fi (WebRTC, device to device, signalled through the reserved `sig/` nodes).
+the home Wi-Fi (WebRTC, device to device, signalled through the `sig/` nodes, §7.2).
 
 **Why it is its own step.** It is the first thing that would make the app *able* to
 capture. It needs `CAMERA` and `RECORD_AUDIO` on the child's device — a change to the
@@ -982,10 +1073,11 @@ manifest's permission list, a runtime grant, Android's own indicators — and it
 safety argument (the indication cannot be defeated, capture stops with the foreground,
 the on-device switch really is local) is about behaviour only a device shows. This
 version was written with no Android SDK and no device. Shipping capture code that has
-never run on one would be the opposite of the rule in §4.6, so it waits for a session
-that has a device at hand.
+never run on one would be the opposite of the rule in §4.6. It was built in v1.3.0 on the
+user's instruction (2026-12-25) without a device session: the device checklist in TESTING.md is
+what is open.
 
-Design constraints already fixed:
+Design constraints (all implemented in v1.3.0, §7.2):
 
 - **armed on the tablet**: a device-local switch behind the parent code, **off by
   default, never synced** — a stolen key cannot turn it on from afar;
@@ -997,6 +1089,26 @@ Design constraints already fixed:
   clip of a child must never be listed, kept or swept as "a message from the parent");
 - the capture code lives in **one** module, and the no-capture guard (§4.6) is narrowed
   to exactly that module in the same change.
+
+**Decided with the user on 2026-12-25** (parameters; all implemented in v1.3.0):
+
+- **Clip:** up to 2 minutes, stopped automatically; the parent may stop it sooner.
+- **Retention:** clips sit in their own Drive folder, with their own tag, and are deleted for good after
+  30 days by whichever device next opens the app. No server runs a clock, so a clip can outlive 30 days
+  if no device is opened in that time. Accepted.
+- **Arming:** the device switch is off after every restart of the tablet's app. Turning it on again needs
+  the parent code on the tablet.
+- **Permissions:** `CAMERA` and `RECORD_AUDIO` approved, for video and sound. The manifest's six-permission
+  pin became nine (MODIFY_AUDIO_SETTINGS is the third, which the WebView's audio grant requests
+  with RECORD_AUDIO), changed on purpose, with the guards reshaped for the one module. Since v1.3.0
+  CAMERA also gates the camera-app button of §7.1 (§16).
+- **Viewing:** clips play on the parents' phones only. A live view works on the home Wi-Fi; otherwise only
+  the Drive clip is available.
+- **Order of the two stage-1 features (Claude's proposal, not the user's words):** the page lock (§8.1) first, because it needs no permission and no
+  capture code; then the peek.
+- **Decided in the build:** the capture route is the WebView's `getUserMedia` with `MediaRecorder`, and
+  the live view is WebRTC over the `sig/` nodes on the local network, with no relay. The device session
+  confirms both.
 
 ### 14.3 Later phases (new sessions)
 
@@ -1123,7 +1235,7 @@ that the feature does nothing until a parent switches it on.
 
 ## 16. Handoff for the next session
 
-Start from §14.2 (if still open), then §14.3. Read §2 and §4 first; they are the
+Start from the device checklist for §14.2 (TESTING.md, the v1.3.0 section), then §14.3. Read §2 and §4 first; they are the
 contract. Things that will bite:
 
 - The engine is deliberately dependency-injected — keep it that way; it is the only
@@ -1136,11 +1248,10 @@ contract. Things that will bite:
   to the tab — and to the tests that enumerate the catalog (they fail until you do).
 - The permission count in the manifest is test-pinned. Changing it is supposed to be
   loud.
-- **Declaring `CAMERA` changes "צילום סרטון" on the parent's phone.** Today the app
-  declares no camera permission, so the WebView may open the camera app for the page's
-  one `capture` input without a grant. Once `CAMERA` is in the manifest (the peek), the
-  WebView demands that grant first — the peek's permission flow must cover the parent's
-  button too, or it starts failing on phones that never granted it.
+- **`CAMERA` gates "צילום סרטון" on the parent's phone (since v1.3.0).** The WebView needs that
+  grant before it opens the camera app for the page's one `capture` input, so the first press on a
+  phone may show Android's camera prompt. What a refusal leaves behind is a device item
+  (TESTING.md, the v1.3.0 section).
 - **A new way to start a video is a new door under the cards.** Shut it where it is —
   the count to the next video and the play nudge both ask `remoteHolds` before they
   act — and do not lean on the backstop (`remoteVideoStarted`): it pauses a video

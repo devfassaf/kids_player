@@ -1200,6 +1200,31 @@ public class KidsNativePlugin extends Plugin {
     }
 
     /**
+     * v1.3.0 — the camera and microphone grants the SYSTEM holds right now: READ, never asked for.
+     * The overt peek (docs/REMOTE_CONTROL.md §14.2) asks for them through the WebView, where the
+     * parent sees the system's own dialog on this tablet, and reads the outcome here before it
+     * arms. → { camera, microphone }, each a boolean. Any failure answers false for both: the
+     * peek then refuses to arm, which is the one direction that is always safe. Never rejects.
+     * ContextCompat, not Context.checkSelfPermission: minSdkVersion is 22 and the latter is API 23.
+     */
+    @PluginMethod
+    public void mediaPermissions(PluginCall call) {
+        JSObject ret = new JSObject();
+        boolean camera = false;
+        boolean microphone = false;
+        try {
+            Context ctx = getContext();
+            camera = androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED;
+            microphone = androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) { }
+        ret.put("camera", camera);
+        ret.put("microphone", microphone);
+        call.resolve(ret);
+    }
+
+    /**
      * Set the media volume -> { volume } (what the stream actually is afterwards).
      * CLAMPED TO THE CEILING unless `force` is explicitly true — and force exists for one
      * caller only, "find the tablet", which must be heard from under a sofa cushion

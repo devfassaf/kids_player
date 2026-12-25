@@ -153,7 +153,10 @@ test('the LENGTH of an envelope does not say which button was pressed, or what t
     play: { key: 'yt:dQw4w9WgXcQ' }, volume: { pct: 30 }, ring: { sec: 10 }, say: { text: 'בואו לאכול', speak: true },
     profile: { id: 'p_1' }, rename: { name: 'הטאבלט של נועם' },
     // …and the one that names a FILE, at the longest a file's name is allowed to be
-    media: { file: 'A'.repeat(100), auto: true }
+    media: { file: 'A'.repeat(100), auto: true },
+    // …and the overt peek's start, which carries a 20-character session id (the longest value a
+    // command has): it must hide in the same block as everything else
+    peek: { action: 'start', session: 's' + 'a'.repeat(19) }
   };
   const sizes = new Map();
   const note = (what, env) => { sizes.set(what, env.c.length); };
@@ -164,6 +167,8 @@ test('the LENGTH of an envelope does not say which button was pressed, or what t
     assert.deepEqual(await open(encKey, 'kp1/cmd/x/y', env), cmd, 'padding is invisible to the reader: ' + t);
     note('cmd:' + t, env);
   }
+  // the peek's STOP is a second shape of the same verb: a stop must not be told apart by its length either
+  note('cmd:peek:stop', await seal(encKey, 'kp1/cmd/x/y', makeCommand('peek', { action: 'stop' }, { at, from, dedupSec: 5 })));
   // …every answer a tablet can give…
   for (const code of Object.keys(ACK_CODES)) note('ack:' + code, await seal(encKey, 'a', makeAck({ at, ok: code === 'ok', code, from })));
   // …and every standing request, set and released, and the watch lease

@@ -5,7 +5,7 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
-    <!-- v1.2.0 — NOT a permission (the count at the bottom of this file stays SIX): a
+    <!-- v1.2.0 — NOT a permission (the permission count, nine since v1.3.0, does not change for it): a
          package-VISIBILITY declaration. Since API 30 an app cannot even SEE another
          package's services unless it names what it means to look for, and TextToSpeech
          works by binding to the speech engine's service. Without this entry the bind finds
@@ -16,11 +16,10 @@
          VIDEO_CAPTURE, for the same reason: "צילום סרטון" in the remote tab hands the PARENT
          the phone's own camera app (a file input with `capture`), and the WebView opens it
          only if it can SEE an app that answers this action - without the entry the button
-         quietly opens the file picker instead. The app holds NO camera permission and
-         never sees the lens: the camera app records, the person holding the phone presses
-         the button, and the app is handed the finished clip. If a CAMERA permission is ever
-         declared in this file, that same button starts demanding the grant first (the
-         WebView then refuses to open the camera app without it). -->
+         quietly opens the file picker instead. The camera app records, the person holding the phone
+         presses the button, and the app is handed the finished clip. CAMERA has been declared
+         since v1.3.0 (for the overt peek), so this button needs that grant too: without it the
+         WebView refuses to open the camera app. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
@@ -87,7 +86,7 @@
             android:foregroundServiceType="mediaPlayback" />
     </application>
 
-    <!-- Permissions: SIX DECLARED HERE since v1.0.95. Three (v1.0.63) belong to ONE opt-in
+    <!-- Permissions: NINE DECLARED HERE since v1.3.0 (SIX before it, the sixth since v1.0.95). Three (v1.0.63) belong to ONE opt-in
          feature (keep playing with the screen off), and REORDER_TASKS (v1.0.95) to another —
          the TV kiosk key guard's re-front watchdog; it is a NORMAL install-time permission,
          no prompt. Before v1.0.63 there were exactly two, and that is still what a family
@@ -115,4 +114,15 @@
          app-shortcut button that launched another app is pulled straight back by
          moveTaskToFront. Normal (install-time) permission; no dialog, no runtime prompt. -->
     <uses-permission android:name="android.permission.REORDER_TASKS" />
+    <!-- v1.3.0: the OVERT PEEK (docs/REMOTE_CONTROL.md §7.2). A parent asks for a short clip or a live
+         look at THIS tablet, and a red banner stays on screen for as long as it runs. CAMERA and
+         RECORD_AUDIO are RUNTIME permissions: the app asks when a parent arms the peek on the
+         tablet itself, behind the parent code, and the peek cannot start without both (the recorded
+         message's camera button needs CAMERA too: see the VIDEO_CAPTURE note above). The
+         arming switch is device-local and is OFF after every restart of the app. MODIFY_AUDIO_SETTINGS
+         is a normal permission (no prompt): the WebView grants a microphone request only when every
+         permission in its combined audio request is held, and that request names this one. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 </manifest>

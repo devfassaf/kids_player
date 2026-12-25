@@ -166,3 +166,43 @@ export async function open(encKey, aad, env) {
     return JSON.parse(td.decode(plain));
   } catch { return undefined; }
 }
+
+/* ---------------- a binary: the overt peek's clip (v1.3.0) ----------------
+ * A clip is a FILE in the family's own Drive, not a database node: it has no 24 KB ceiling
+ * and is not JSON. It is sealed with the same key and the same AES-GCM, with a four-byte
+ * magic in front so anything that is not a sealed clip is refused before a byte is decrypted,
+ * and the file's NAME as the associated data — a clip renamed or moved to another name does
+ * not open. Layout: "KPB1" | nonce (12) | ciphertext + tag (16).
+ * Every failure is the same answer (null), for the reason `open` gives: the caller may not
+ * learn which check failed. */
+const BYTES_MAGIC = te.encode('KPB1');
+const BYTES_HEAD = BYTES_MAGIC.length + NONCE_BYTES;
+
+/** Seal a Uint8Array → the sealed bytes, or null (empty input, no WebCrypto, a failure). */
+export async function sealBytes(encKey, aad, bytes) {
+  try {
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0) return null;
+    const nonce = new Uint8Array(NONCE_BYTES);
+    globalThis.crypto.getRandomValues(nonce);
+    const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: te.encode(String(aad)), tagLength: 128 }, encKey, bytes));
+    const out = new Uint8Array(BYTES_HEAD + ct.length);
+    out.set(BYTES_MAGIC, 0);
+    out.set(nonce, BYTES_MAGIC.length);
+    out.set(ct, BYTES_HEAD);
+    return out;
+  } catch { return null; }
+}
+
+/** Open sealed bytes made for `aad` → the plain Uint8Array, or null for anything else. */
+export async function openBytes(encKey, aad, data) {
+  if (!(data instanceof Uint8Array) || data.length <= BYTES_HEAD + 16) return null;
+  for (let i = 0; i < BYTES_MAGIC.length; i++) if (data[i] !== BYTES_MAGIC[i]) return null;
+  const nonce = data.subarray(BYTES_MAGIC.length, BYTES_HEAD);
+  const ct = data.subarray(BYTES_HEAD);
+  try {
+    const plain = await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: te.encode(String(aad)), tagLength: 128 }, encKey, ct);
+    return new Uint8Array(plain);
+  } catch { return null; }
+}

@@ -10,7 +10,7 @@ and data model before touching sync/db/player code.
 
 ```bash
 npm run serve        # dev server http://localhost:5173 (fixed port, no-store, /__proxy CORS helper)
-npm test             # node:test suite (~1150 tests) — MUST stay green; pure logic only, no DOM
+npm test             # node:test suite (~1250 tests) — MUST stay green; pure logic only, no DOM
 npm run apk          # cap copy + DEBUG apk → installs as com.assaf.kidsplayer.DEV (never collides with release)
 npm run apk:release  # cap copy + SIGNED release apk (fails loudly if ~/.keystores/kids-player.properties missing)
 npm run apk:verify   # apksigner — mandatory before publishing anything
@@ -318,17 +318,23 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
 
 **Remote control (v1.2.0 — [remotelogic.js](www/js/remotelogic.js), [remote.js](www/js/remote.js),
 [remotehost.js](www/js/remotehost.js); design and threat model: [docs/REMOTE_CONTROL.md](docs/REMOTE_CONTROL.md)):**
-- ⚠️ **NOTHING IN THE APP CAN CAPTURE, AND A COVERT CAPTURE IS NEVER TO BE BUILT.** No camera,
-  microphone, location, screen or peer-connection API exists anywhere under `www/js`, the
-  manifest declares no camera and no microphone permission (its SIX are pinned by name),
-  and the protocol has no verb for it (`test/remote-wiring.test.mjs` and
-  `test/remote-native.test.mjs` pin all three; `isCommandType('peek')` is false). A request
+- ⚠️ **ONLY ONE MODULE CAN CAPTURE, AND A COVERT CAPTURE IS NEVER TO BE BUILT.** No camera,
+  microphone, location, screen or peer-connection API exists anywhere under `www/js` EXCEPT in
+  ONE module, [peek.js](www/js/peek.js) — the overt peek (v1.3.0), the one capture the user
+  approved. The guard was reshaped deliberately to admit exactly that file
+  (`test/remote-wiring.test.mjs` applies its capture regex to every other module). The manifest
+  declares CAMERA, RECORD_AUDIO and MODIFY_AUDIO_SETTINGS for the peek (CAMERA also gates the
+  recorded message's camera button, below; its
+  NINE are pinned by name in `test/remote-native.test.mjs`), and the protocol has ONE capture
+  verb, `peek`, whose value is only `{action: 'start' | 'stop', session}`
+  (`isCommandType('peek')` is true). A request
   for HIDDEN recording of a child from afar was **declined with the user** (2026-12): it is the
   stalkerware primitive, in a publicly distributed APK. What IS approved is an **overt** peek —
   an on-device opt-in behind the parent code, a non-defeatable on-screen indicator, foreground
-  only. When it is built, that guard is reshaped DELIBERATELY to admit exactly one module;
-  it is never loosened to a list of exceptions, and "the command is refused" is not the bar —
-  "the capability does not exist" is.
+  only; the arming switch is off after every restart of the app. The guard was reshaped
+  DELIBERATELY to admit exactly that one module: it is never loosened to a list of exceptions,
+  and for every other module the bar is still "the capability does not exist", not "the
+  command is refused".
 - **THE PAGE'S ONE `capture` ATTRIBUTE IS A PARENT'S HAND ON THE PHONE'S OWN CAMERA APP — NOT
   CAPTURE BY THE APP.** The no-capture guard was reshaped ONCE, deliberately, for "a recorded
   message": the page holds exactly one capture input (`<input id="rc-media-cam" type="file"
@@ -341,8 +347,10 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
   verb a tablet obeys (`media`) only PLAYS a file. The manifest's `<queries>` entry for
   `VIDEO_CAPTURE` is package visibility, not a permission (without it the button silently
   becomes a file picker on Android 11+), and `<queries>` is pinned to exactly its two
-  actions. ⚠️ Declaring `CAMERA` one day (the overt peek) CHANGES this button: the WebView
-  then demands that grant before it opens the camera app (REMOTE_CONTROL.md §16).
+  actions. ⚠️ `CAMERA` IS declared since v1.3.0 (for the overt peek, and it gates this button too), so the WebView asks
+  for that grant before it opens the camera app for this button: the first press on a phone may
+  show Android's camera prompt (what a refusal leaves behind is a device item; REMOTE_CONTROL.md §16; the
+  device items are in TESTING.md, the v1.3.0 section).
 - **THE CATALOGS ARE THE WHITELIST** (`remotelogic.COMMANDS` / `WANTS`, both frozen, both
   pinned by name). A new verb is a new thing a phone can do to a child's tablet and belongs
   in a review; a type outside the catalog is refused by the engine before any app code runs.
@@ -395,8 +403,10 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
 - **A CARD MUST BE SEEN, AND NOTHING IS DRAWN OVER A LOCK.** The website viewer is a native
   view over the whole app, so a card first closes a site the CHILD has open
   (`remoteCloseSiteForCard` — never one a parent opened from the parent screen; nothing
-  moves under a parent's hands) and the site returns when the last card goes
-  (`remoteSiteReturn`, pure `siteReturnPlan`). The lock screen and every remote navigation
+  moves under a parent's hands) and the site returns, ON THE PAGE THE CHILD WAS ON, when the last
+  card goes (`remoteSiteReturn`, pure `siteReturnPlan`). That page is read from the viewer BEFORE it
+  closes (closing clears it); `lockCandidateSiteUrl`, the page the viewer was OPENED on, is only the
+  fallback for a viewer that does not answer. The lock screen and every remote navigation
   leave a video's fullscreen first, and `activateProfile` asks the lock AGAIN after its own
   landings (two `await tickScheduledLock();`, pinned) instead of leaving the gallery over a
   lock for five seconds.
@@ -434,9 +444,11 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
   app created in the family's own account; and only a `200` of exactly the stated size is
   the file. **ONE Drive door** (`makeDriveMedia(` once and `getAccessToken(` once in
   `app.js`), its token asked NON-INTERACTIVELY — a recorded message never raises a Google
-  consent screen on a child's tablet — and **only the PHONE's tab uploads or deletes**
+  consent screen on a child's tablet — and **only the PHONE's tab uploads or deletes recordings**
   (`upload` / `sweep` exist only behind `deps.media`; the tablet's half calls `info` and
-  `download`). It is the WebView's own `fetch`, not `platform.httpRequest`: the native
+  `download`). The one exception is the overt peek's clip (v1.3.0): the TABLET uploads it
+  (`uploadClip`) and sweeps its own clips (`sweepClips`), under the clip's tag and name prefix,
+  never the backup's ids. It is the WebView's own `fetch`, not `platform.httpRequest`: the native
   bridge carries a body as a base64 string, and a recording is tens of megabytes — which
   is also why no CORS-proxy fallback exists in that file, or ever may.
 - **EVERY WAIT ON DRIVE IS BOUNDED, AND THE TABLET'S ANSWER NEVER RIDES ON A SLOW DRIVE.** A
@@ -449,8 +461,11 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
   transfer's wait grows with its size (`mediaTransferTimeoutMs`). **The newer recording
   wins** (`remoteMediaSeq`, bumped FIRST in `remoteMedia`).
 - ⚠️ **THE SWEEP CAN NEVER NAME THE BACKUP.** Recordings older than a day are DELETED FOR
-  GOOD by the next upload — this is the app's only `DELETE` against Drive, in the Drive that
-  holds the family's library. `medialogic.retentionPlan` names a file only if it carries
+  GOOD by the next upload — these are the only `DELETE`s the app sends to Drive for media, in the
+  Drive that holds the family's library. Overt-peek clips older than 30 days go the same way
+  (v1.3.0), at launch on whichever device opens the app: `sweepClips` and `peekRetentionPlan`
+  name only clips carrying the clip tag AND the clip name prefix, never a file in the protected
+  set, and a sweep that cannot read the backup's id removes nothing. `medialogic.retentionPlan` names a file only if it carries
   the recording tag AND the recording name prefix AND none of the backup's tags AND is
   older than the cutoff by DRIVE's own stamp AND is not the backup's id — every condition
   checked in the plan itself, never left to the search — and `sweep` removes NOTHING when
@@ -506,8 +521,10 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
   field. The tablet resolves the id against ITS OWN rows for the active profile
   (`applyRemoteContainWant`) and refuses before it writes anything: `native` where the website
   viewer is absent, `no-site` when the row is missing, is not `https`, or has no allowed rule (the
-  same fail-open check `openLockedSite` makes). A refusal never ends a lock. The grain is ALWAYS
-  `host` — the whole site, never a page. Under the lock a tile tap and an approval hand-back both
+  same fail-open check `openLockedSite` makes). A refusal never ends a lock. The grain is `host` (the
+  whole site) unless the phone asks for `page`: then the TABLET reads the page the child is on
+  (`KidsWeb.currentUrl`) and locks that page's prefix as grain `prefix`, or refuses `no-page`
+  (v1.2.2; the phone gates it at `PAGE_LOCK_FROM`). Under the lock a tile tap and an approval hand-back both
   open the locked site (`openSiteForKid`, `reopenForKid`); the owed landing and a card's website
   return (`siteReturnPlan`) keep to it. The phone refuses a tablet whose app is older than
   `SITE_LOCK_FROM` ('1.2.1') or unknown (`siteLockSupported`), so it never sends a lock an old
@@ -563,6 +580,17 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
 > back, so ONE release carries both: 1.0.92 → **1.0.94**. The rule stands: cut the HIGHEST
 > label in the tree, so no comment in the source names a version that has not shipped.
 
+- v1.3.0 — **THE OVERT PEEK: A CLIP OF UP TO TWO MINUTES, AND A LIVE VIEW ON THE HOME NETWORK, FROM AN ARMED TABLET** (user decisions 2026-12-25; design in [docs/REMOTE_CONTROL.md](docs/REMOTE_CONTROL.md) §7.2 and §14.2). **BUILT, NOT RELEASED, NOT RUN ON A DEVICE.** `package.json` says 1.3.0 in the working tree since 25.12 (see the version gate).
+  - **THE ONE CAPTURE MODULE**: [peek.js](www/js/peek.js) is the only file under `www/js` that names a capture API; [peeklogic.js](www/js/peeklogic.js) is its pure half and imports nothing. `test/remote-wiring.test.mjs` admits that one file and fails on any other. The manifest declares CAMERA, RECORD_AUDIO and MODIFY_AUDIO_SETTINGS (Capacitor's audio grant requests it along with RECORD_AUDIO), and `test/remote-native.test.mjs` pins the NINE permissions by name.
+  - **ARMING**: a switch in the tablet's remote tab, behind the parent code, held in memory only, so it is **off after every restart of the app**. Arming asks for the camera and the microphone; a refusal leaves it off. Taking it away ends a running peek first (`disarmed`).
+  - **A PEEK**: the phone sends `peek {action: 'start', session}`. The tablet judges it in a fixed order (`judgePeek`: `native`, `not-armed`, `not-foreground`, `peeking`, `covered`, `no-permission`, then `ok`), refuses with the first failing word, and opens no camera. A judged start records under a banner that cannot be switched off, with a chime at the start and every 30 s, and a two-minute cap after which the clip ends by itself; the parent may stop it earlier (`{action: 'stop'}`). It ends on `background`, `covered`, `disarmed`, `error`, `timeout` or `parent`, each one an activity-log line.
+  - **THE CLIP**: sealed with the family key (`clipSeal` → `sealBytes`, the file name as the associated data) and uploaded by the TABLET to its own Drive folder ("הצצות KidsPlayer") under its own tag (`kpPeek`) and name prefix (`kids-player-peek-`), as opaque bytes (`application/octet-stream`). Only a SEALED clip may use that type (`multipartEnds`, `OPAQUE_MIME`). The phone lists by tag, downloads, checks the size, opens and plays it; the type is read from the bytes (`peekClipType`). Clips older than 30 days by Drive's stamp are deleted for good at launch on whichever device opens the app (`sweepPeekClips`, at most 25 per sweep).
+  - **LIVE VIEW**: WebRTC between the two devices, signalled through the sealed `sig/<session>/phoneoffer` and `sig/<session>/tabanswer` nodes (AAD = the node's identity, so a copied ciphertext opens nowhere). `iceServers: []`: host candidates only, so the picture works on the same local network and nowhere else. Outside it only the clip is available.
+  - **THE RULES CHANGED**: `firebase/database.rules.json` gained the `sig` node, and the emulator (`tools/fake-rtdb.mjs`) and `test/rtdb.test.mjs` agree with it. **The live database must be given the new rules** (REMOTE_SETUP.md, a user action). Until then the live view cannot connect; the clip still records and uploads.
+  - **VERSION GATE**: `PEEK_FROM = '1.3.0'` (`remotelogic.js`). A phone offers the peek only to a tablet that reports 1.3.0 or later. `package.json` is 1.3.0 in the working tree, so a build of this tree reports 1.3.0 and is offered the peek; a `-dev` build counts too (`semver` reads the three numbers). The RELEASE of 1.3.0 is a separate decision, not made here.
+  - **FOUND BY A TEST, NOT BY READING**: the multipart encoder admitted only `video/*` and `audio/*`, so every clip under 5 MB would have been refused before it left the tablet. Fixed by `OPAQUE_MIME`, admitted only with `{opaque: true}`.
+  - **TESTS**: `peek.test.mjs` and `peeklogic.test.mjs` (new); `remote.test.mjs` (the offer and the answer cross the mailbox sealed and open only under their own session and name; malformed names are refused before any network call); `drivemedia.test.mjs` (the clip's upload, listing, download and sweep); `remotelogic.test.mjs` (the `remotePaths` shape equals the rules).
+  - **NOT VERIFIED**: the banner and the chime on a device, the arming prompts, the camera opening, a real WebRTC link on a LAN, the upload from the tablet's WebView, the playback on the phone, the launch sweep, and the recorded-message camera button's first-use prompt (CAMERA is declared now, so the WebView may ask for it on first use). The device items are in [docs/TESTING.md](docs/TESTING.md), section "Overt peek (v1.3.0)".
 - v1.2.1 — **A RECORDED MESSAGE SURVIVES THE TRIP TO THE CAMERA APP** (field report on v1.2.0,
   the family's own phone: "after recording (or picking) the send section closes, the recording is
   gone, and send says none was chosen"). Cause: the trip to the background empties the engine's
@@ -825,9 +853,11 @@ Version single source of truth = `package.json "version"` (gradle + JS derive fr
       count waits under a card, a card could leave while the ENDED video was still
       "current" — and its release pressed play on a player that was over. What finished
       is not held.
-    **Noticed, not changed** (older than this feature, and outside it): a TV remote's OK
-    during the count to the next video still calls the play toggle on the player that has
-    just finished.
+    **Noticed earlier, FIXED in the 1.3.0 tree** (older than this feature; it was left for its own
+    change): a TV remote's OK — and its left/right — during the count to the next video no
+    longer reach the player that has just finished. `tvKeyIntent`'s `over` answers `ignore` for those
+    keys while the count is up, and `ui/dpad.js` supplies it from `#autoplay-next`. Pinned by
+    `player.test.mjs` and `remote-wiring.test.mjs`; the device item is in TESTING.md (Continuous play).
   - ⚠️ **…AND A THIRD, OF THE WHOLE FEATURE ONCE IT WAS COMPLETE** (the user: "בצע code
     review מעמיק, תבדוק את הפיצאר טוב טוב ותוסיף טסטים") — the whole diff read again, hunk
     by hunk and file by file, under the same rule. ⚠️ By the session that WROTE the code
