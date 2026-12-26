@@ -162,10 +162,11 @@ public class MainActivity extends BridgeActivity {
 
     /** A PiP window dismissed with its X, or the screen turning off over it, lands here —
         with NO appStateChange (the activity already paused at PiP entry), so the plugin
-        tells JS to bank the playhead and fall silent. */
+        tells JS to bank the playhead and fall silent. A DISMISSAL also closes the app
+        (v1.3.0, KidsNativePlugin.closeDismissedPip) — the Activity is passed for that. */
     @Override
     public void onStop() {
-        KidsNativePlugin.onPipActivityStopped();
+        KidsNativePlugin.onPipActivityStopped(this);
         super.onStop();
         // v1.0.95 — TV kiosk key guard, layer 2: a firmware-launched app button never
         // reaches dispatchKeyEvent, so losing the foreground with the guard armed and no

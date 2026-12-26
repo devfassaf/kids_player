@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.3.0: the ONLY device-admin policy the app holds - lock the screen now (KidsAdminReceiver).
+     No wipe, no password rules, no camera control. -->
+<device-admin>
+    <uses-policies>
+        <force-lock />
+    </uses-policies>
+</device-admin>

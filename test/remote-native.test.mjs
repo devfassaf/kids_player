@@ -858,11 +858,17 @@ test('the overt peek reads the camera and microphone grants and asks for neither
   }
 });
 
-test('both manifests declare the TTS and camera-app <queries> actions, nothing else, and exactly NINE permissions (six from v1.2.0, the overt peek\'s three from v1.3.0)', () => {
+test('both manifests declare the TTS and camera-app <queries> actions, nothing else, and exactly TWELVE permissions (six from v1.2.0, the overt peek\'s three, Phase 2\'s two location grants and the wake\'s full-screen grant from v1.3.0)', () => {
   // the overt peek's three are the ONLY additions since v1.2.0, and they are named here so that a
   // fourth can never slip in beside them unreviewed (docs/REMOTE_CONTROL.md §14.2)
-  const NINE = ['CAMERA', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'INTERNET', 'MODIFY_AUDIO_SETTINGS',
-    'POST_NOTIFICATIONS', 'RECORD_AUDIO', 'REORDER_TASKS', 'REQUEST_INSTALL_PACKAGES'];
+  // v1.3.0 Phase 2 (docs/REMOTE_CONTROL.md §14.3) DELIBERATELY added ACCESS_COARSE_LOCATION and
+  // ACCESS_FINE_LOCATION for the on-demand location read (foreground only: no BACKGROUND grant).
+  // The wake's notification rides on POST_NOTIFICATIONS, declared since v1.0.63; its full-screen
+  // intent needs USE_FULL_SCREEN_INTENT on Android 14+ (a special app access the user allows).
+  const TWELVE = ['ACCESS_COARSE_LOCATION', 'ACCESS_FINE_LOCATION', 'CAMERA', 'FOREGROUND_SERVICE',
+    'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'INTERNET', 'MODIFY_AUDIO_SETTINGS',
+    'POST_NOTIFICATIONS', 'RECORD_AUDIO', 'REORDER_TASKS', 'REQUEST_INSTALL_PACKAGES',
+    'USE_FULL_SCREEN_INTENT'];
   for (const { f, xml } of manifests) {
     // What this app may SEE of other packages — each entry there for one named reason.
     const blocks = xml.match(/<queries>[\s\S]*?<\/queries>/g) || [];
@@ -891,21 +897,24 @@ test('both manifests declare the TTS and camera-app <queries> actions, nothing e
     assert.equal(blocks.length, 1, `${f}: a second <queries> element appeared`);
     assert.equal(blocks[0].replace(ENTRY, '').replace(/<\/?queries>|\s/g, ''), '',
       `${f}: <queries> holds something besides its two actions`);
-    // …the permissions are the NINE named above, and no more: a permission is the one thing this
+    // …the permissions are the TWELVE named above, and no more: a permission is the one thing this
     // feature may not add without a review. \b also catches <uses-permission-sdk-23>.
     const names = (xml.match(/<uses-permission\b[^>]*>/g) || [])
       .map((tag) => (/android:name="android\.permission\.([A-Z_]+)"/.exec(tag) || [])[1] || tag).sort();
-    assert.deepEqual(names, NINE,
+    assert.deepEqual(names, TWELVE,
       `${f}: the declared permissions changed — only a review may add one (docs/REMOTE_CONTROL.md §14.2)`);
   }
   // …and the plugin asks Capacitor for nothing new either
   for (const { f, plug } of plugins) {
-    assert.equal(count(plug, /@Permission\(/g), 1, `${f}: the plugin declares a new runtime permission alias`);
-    // v1.3.0: the plugin names THREE runtime permissions — the notification prompt it always had, and
-    // the overt peek's camera and microphone, which mediaPermissions only READS and never requests.
-    const named = [...plug.matchAll(/Manifest\.permission\.([A-Z_]+)/g)].map((m) => m[1]).sort();
-    assert.deepEqual(named, ['CAMERA', 'POST_NOTIFICATIONS', 'RECORD_AUDIO'],
-      `${f}: the plugin names a permission beyond those three — a new runtime prompt belongs in a review`);
+    // v1.3.0 Phase 2: a SECOND alias, deliberately — LOC, the location grant locationRequest asks for.
+    assert.equal(count(plug, /@Permission\(/g), 2, `${f}: the plugin declares a new runtime permission alias`);
+    // v1.3.0: the plugin names FIVE runtime permissions — the notification prompt it always had, the
+    // overt peek's camera and microphone (mediaPermissions only READS them and never requests), and
+    // Phase 2's fine and coarse location (asked through the LOC alias, read by hasLocationGrant).
+    const named = [...new Set([...plug.matchAll(/Manifest\.permission\.([A-Z_]+)/g)].map((m) => m[1]))].sort();
+    assert.deepEqual(named, ['ACCESS_COARSE_LOCATION', 'ACCESS_FINE_LOCATION', 'CAMERA', 'POST_NOTIFICATIONS', 'RECORD_AUDIO'],
+      `${f}: the plugin names a permission beyond those five — a new runtime prompt belongs in a review`);
+    assert.doesNotMatch(plug, /ACCESS_BACKGROUND_LOCATION/, `${f}: a background location grant — the app is never a silent locator`);
     assert.match(plug, /@CapacitorPlugin\(name = "KidsNative"/, `${f}: the plugin's bridge name changed — every platform.js wrapper is dead`);
   }
 });
@@ -938,7 +947,8 @@ test('every device-lever wrapper and its native method agree on name, argument k
       answers: ['volume', 'volumeMax', 'volumeKeysLocked'] },
     { js: 'setScreenBrightness', native: 'setBrightness', args: { percent: 'getInt' }, answers: ['brightness'] },
     { js: 'speakText', native: 'speak', args: { text: 'getString' }, answers: [] },
-    { js: 'stopSpeaking', native: 'stopSpeaking', args: {}, answers: [] }
+    { js: 'stopSpeaking', native: 'stopSpeaking', args: {}, answers: [] },
+    { js: 'setExitHold', native: 'setExitHold', args: { on: 'getBoolean' }, answers: [] }
   ];
   const platform = stripComments(read('www/js/platform.js'));
   for (const c of CONTRACT) {
@@ -979,4 +989,130 @@ test('every device-lever wrapper and its native method agree on name, argument k
   // the one answer that is not put by its own method: speak's verdict goes through
   // resolveSpoken, and the wrapper accepts nothing but a literal true
   assert.match(wrapper(platform, 'speakText'), /\.ok === true/, 'platform.speakText accepts something other than ok === true');
+});
+
+/* ---------------- v1.3.0 Phase 2: screen-off, location, the wake ---------------- */
+
+test('Phase 2\'s new native files are byte-identical to their rebuild copies (v1.3.0)', () => {
+  for (const [a, b] of [
+    [JAVA + 'KidsAdminReceiver.java', 'native-reference/KidsAdminReceiver.java'],
+    [JAVA + 'KidsMessagingService.java', 'native-reference/KidsMessagingService.java'],
+    ['android/app/src/main/res/xml/device_admin.xml', 'native-reference/device_admin.xml']
+  ]) {
+    assert.equal(read(a), read(b), `${a} and ${b} drifted — native-reference is the rebuild copy`);
+  }
+});
+
+test('the device admin holds ONE policy, force-lock, and screenOff only ever locks (v1.3.0)', () => {
+  const xml = stripXmlComments(read('android/app/src/main/res/xml/device_admin.xml'));
+  const policies = [...xml.replace(/<\/?uses-policies>|<\/?device-admin>|<\?xml[^>]*\?>/g, '').matchAll(/<([a-z-]+)\s*\/>/g)].map((m) => m[1]);
+  assert.deepEqual(policies, ['force-lock'], 'the device admin asks for a policy beyond force-lock — no wipe, no password rules');
+  for (const { f, xml: m } of manifests) {
+    assert.match(m, /android:name="\.KidsAdminReceiver"\s+android:permission="android\.permission\.BIND_DEVICE_ADMIN"/,
+      `${f}: the admin receiver is not guarded by BIND_DEVICE_ADMIN`);
+    assert.match(m, /android:resource="@xml\/device_admin"/, `${f}: the admin receiver lost its policy file`);
+    assert.match(m, /android:name="\.KidsMessagingService"\s+android:exported="false"/, `${f}: the messaging service is exported`);
+  }
+  for (const { f, plug } of plugins) {
+    const off = method(plug, 'public void screenOff(PluginCall call)', f);
+    assert.ok(off.indexOf('if (!adminActive())') >= 0 && off.indexOf('if (!adminActive())') < off.indexOf('lockNow()'),
+      `${f}: screenOff locks without checking the admin first`);
+    assert.doesNotMatch(plug, /wipeData|resetPassword|setPasswordQuality|setCameraDisabled/, `${f}: a device-admin power beyond lockNow`);
+    for (const sig of ['public void adminRequest(PluginCall call)', 'public void screenOff(PluginCall call)', 'public void locationRead(PluginCall call)']) {
+      assert.doesNotMatch(method(plug, sig, f), /stopLockTask/, `${f}: ${sig} unpins — that raises the keyguard`);
+    }
+    const req = method(plug, 'public void adminRequest(PluginCall call)', f);
+    assert.ok(req.indexOf('refuseUnderLockTask(call)') >= 0 && req.indexOf('refuseUnderLockTask(call)') < req.indexOf('startActivity('),
+      `${f}: adminRequest opens a window over a pinned screen`);
+    assert.match(req, /noteLegitLeave\(\)/, `${f}: adminRequest does not note the legit leave — the TV watchdog would fight it`);
+  }
+});
+
+test('locationRead settles its call once and leaves no callback behind (v1.3.0)', () => {
+  for (const { f, plug } of plugins) {
+    const body = method(plug, 'public void locationRead(PluginCall call)', f);
+    assert.ok(body.indexOf('if (!hasLocationGrant())') < body.indexOf('getSystemService'), `${f}: the grant is not checked first`);
+    assert.match(body, /LOC_FRESH_MS/, `${f}: a cached fix is no longer accepted`);
+    assert.match(body, /requestSingleUpdate\(provider, listener, android\.os\.Looper\.getMainLooper\(\)\)/, `${f}: the single update left the main looper`);
+    // v1.3.0 review: every enabled provider is asked (network first: an indoor tablet answers in about
+    // a second), each with its OWN listener (one listener's second request replaces its first)
+    assert.match(body, /if \(netOn\) providers\.add\(NET\);\s*if \(gpsOn\) providers\.add\(GPS\);/, `${f}: a provider that is on is not asked`);
+    assert.doesNotMatch(body, /gpsOn \? GPS : NET/, `${f}: GPS alone is asked while GPS is on`);
+    assert.match(body, /for \(final String asked : providers\) \{\s*listeners\.add\(new android\.location\.LocationListener\(\)/, `${f}: providers share one listener`);
+    // a refusal keeps its code: call.reject(code, code), never the one-argument form
+    assert.doesNotMatch(body, /call\.reject\([^,()]*\);/, `${f}: a rejection without its code`);
+    // one provider that throws must not refuse the read while another can answer: each request has
+    // its own catch, and the read is refused only when none was made (v1.3.0 review)
+    assert.match(body, /try \{\s*lm\.requestSingleUpdate\(provider, listener, android\.os\.Looper\.getMainLooper\(\)\);\s*asked\+\+;\s*\} catch \(Throwable t\) \{\s*if \(firstCode == null\) firstCode =/,
+      `${f}: a provider's failure is not caught on its own`);
+    assert.match(body, /if \(asked > 0\) \{ h\.postDelayed\(timeout\[0\], LOC_TIMEOUT_MS\); return; \}/, `${f}: the read is refused while a provider was asked`);
+    assert.match(body, /postDelayed\(timeout\[0\], LOC_TIMEOUT_MS\)/, `${f}: the read has no timeout`);
+    // every settle goes through the one flag, and each path that settles removes what is still armed
+    assert.ok(count(body, /settled\.compareAndSet\(false, true\)/g) === 3, `${f}: a settle path that skips the once-only flag`);
+    assert.match(body, /h\.removeCallbacks\(timeout\[0\]\)/, `${f}: a fix leaves the timeout armed`);
+    assert.ok(count(body, /lm\.removeUpdates\(/g) === 3, `${f}: a settle path leaves the listener registered`);
+  }
+});
+
+test('a PiP close waits for a clip still on its way (bounded from the X), and a return to the foreground voids a close that has not ended the process (both copies)', () => {
+  for (const { f, plug } of plugins) {
+    // the hold: a volatile flag the JS sets (default off), read by the close and by nothing else
+    assert.match(plug, /private static volatile boolean exitHold\b/, `${f}: the clip hold is not a volatile flag`);
+    const set = method(plug, 'public void setExitHold(PluginCall call)', f);
+    assert.ok(set.includes('exitHold = call.getBoolean("on", false);'), `${f}: setExitHold no longer sets the hold from "on", off by default`);
+    assert.match(plug, /EXIT_HOLD_MAX_MS = 30_000L/, `${f}: the hold is no longer bounded at 30 s from the X`);
+    const close = method(plug, 'private static void closeDismissedPip(Activity a)', f);
+    assert.ok(close.includes('exitHold &&') && close.includes('EXIT_HOLD_MAX_MS'), `${f}: the close does not wait for a clip, bounded`);
+    assert.ok(close.indexOf('exitHold &&') < close.indexOf('a.finishAndRemoveTask();'), `${f}: the hold is checked AFTER the finish`);
+    assert.ok(close.includes('generation != pipGeneration'), `${f}: the finish does not check the generation its close was scheduled under`);
+    assert.ok(close.indexOf('generation != pipGeneration') < close.indexOf('a.finishAndRemoveTask();'),
+      `${f}: the generation is checked AFTER the finish — a relaunch in the window would still be finished`);
+    assert.match(close, /pipExitHandler\.postDelayed\(\(\) -> System\.exit\(0\), PIP_CLOSE_KILL_MS\)/,
+      `${f}: the process exit is no longer a cancellable handler's`);
+    // a return to the foreground voids the close: the count moves, and a scheduled exit is cancelled
+    const resumed = method(plug, 'static void onPipActivityResumed()', f);
+    assert.ok(resumed.includes('pipGeneration++;'), `${f}: a return to the foreground no longer voids the PiP close`);
+    assert.ok(resumed.includes('pipExitHandler.removeCallbacksAndMessages(null)'), `${f}: a return to the foreground no longer cancels the scheduled process exit`);
+  }
+});
+
+test('the wake: only k == wake raises the notification, and nothing in the service can throw out (v1.3.0)', () => {
+  const svc = stripComments(read(JAVA + 'KidsMessagingService.java'));
+  const recv = method(svc, 'public void onMessageReceived(RemoteMessage message)', 'KidsMessagingService.java');
+  assert.match(recv, /if \(data == null \|\| !"wake"\.equals\(data\.get\("k"\)\)\) return;/, 'a message other than the wake is acted on');
+  assert.match(recv, /catch \(Throwable ignored\)/, 'onMessageReceived can throw out of the callback');
+  assert.match(method(svc, 'public void onNewToken(String token)', 'KidsMessagingService.java'), /catch \(Throwable ignored\)/,
+    'onNewToken can throw out of the callback');
+  assert.match(svc, /PendingIntent\.FLAG_IMMUTABLE/, 'the wake\'s PendingIntent is mutable');
+  assert.match(svc, /setFullScreenIntent\(pi, true\)/, 'the wake lost its full-screen intent');
+  assert.doesNotMatch(svc, /startActivity\(/, 'the service opens the app by itself — only the notification may');
+  // the wake is a parent's request, not a phone call: CATEGORY_CALL is for calls
+  assert.doesNotMatch(svc, /CATEGORY_CALL/, 'the wake is filed as a phone call (CATEGORY_CALL)');
+  assert.match(svc, /\.setCategory\(NotificationCompat\.CATEGORY_MESSAGE\)/, 'the wake lost its notification category');
+  // Firebase stays optional at build time
+  const gradle = read('android/app/build.gradle');
+  assert.match(gradle, /com\.google\.firebase:firebase-messaging:/, 'the messaging library is gone');
+  assert.doesNotMatch(gradle.replace(/try \{[\s\S]*?\} catch\(Exception e\) \{[\s\S]*?\}/, ''), /apply plugin: 'com\.google\.gms\.google-services'/,
+    'the google-services plugin is applied unconditionally — a build without google-services.json would fail');
+});
+
+test('USE_FULL_SCREEN_INTENT is declared exactly once, and the service calls setFullScreenIntent only with it (v1.3.0)', () => {
+  const svc = stripComments(read(JAVA + 'KidsMessagingService.java'));
+  const calls = count(svc, /setFullScreenIntent\(/g);
+  for (const { f, xml } of manifests) {
+    const declared = count(xml, /<uses-permission\b[^>]*android:name="android\.permission\.USE_FULL_SCREEN_INTENT"/g);
+    assert.equal(declared, 1, `${f}: USE_FULL_SCREEN_INTENT is declared ${declared} times, not once`);
+    // the service's full-screen call and the grant travel together: one without the other is a
+    // dead permission or a wake that silently degrades on Android 14+
+    assert.equal(calls, declared, `${f}: setFullScreenIntent is called ${calls} times against ${declared} declaration(s) of its permission`);
+  }
+});
+
+test('the native read is bounded at the JS LOC_NATIVE_TIMEOUT_MS, well under the engine\'s 10 s answer (v1.3.0 review)', async () => {
+  const { LOC_NATIVE_TIMEOUT_MS } = await import('../www/js/locationlogic.js');
+  for (const { f, plug } of plugins) {
+    const m = plug.match(/private static final long LOC_TIMEOUT_MS = ([\d_]+)L;/);
+    assert.ok(m, `${f}: LOC_TIMEOUT_MS not found`);
+    assert.equal(Number(m[1].replace(/_/g, '')), LOC_NATIVE_TIMEOUT_MS, `${f}: the native wait is not the JS bound`);
+  }
 });

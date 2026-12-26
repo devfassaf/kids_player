@@ -1,11 +1,62 @@
-// pin.js — parent gate. Stores a hash of the 4-digit PIN (not the plaintext).
+// pin.js — parent gate. Stores a SALTED, slow hash of the 4-digit PIN (never the digits).
 // Threat model is a 4-year-old, not an attacker — hashing is just to avoid casual shoulder-surfing.
+// The record travels in the family's Drive document (the synced settings), so an OFFLINE guess is
+// the attack that matters: a salted PBKDF2 makes each guess real work, and a salt per record keeps
+// two stored copies of one PIN from matching (v1.3.0).
 import { prefGet, prefRemove } from './platform.js';
 import { getAllSettingsStrict, putSetting, ACCOUNT } from './settings.js';
 
 const K_PIN = 'pin';
 
-async function hash(str) {
+/** Records written from v1.3.0: `p2:<salt hex>:<iterations>:<hash hex>`. */
+const RECORD = 'p2';
+export const PIN_ITERATIONS = 200000;
+const SALT_BYTES = 16;
+// A record whose cost is outside this range was not written by this code: it is refused, never trusted.
+const ITERATIONS_MIN = 100000;
+const ITERATIONS_MAX = 10000000;
+
+const toHex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+const fromHex = (s) => Uint8Array.from(s.match(/../g).map((h) => parseInt(h, 16)));
+
+/** WebCrypto is required for the salted record. Without it nothing is written and nothing opens. */
+function webCrypto() {
+  const c = globalThis.crypto;
+  if (!c || !c.subtle) throw new Error('nocrypto');
+  return c;
+}
+
+/** PBKDF2-HMAC-SHA256 of the PIN's text. Numbers are coerced first: the keypad sends strings. */
+async function derive(str, salt, iterations) {
+  const c = webCrypto();
+  const key = await c.subtle.importKey('raw', new TextEncoder().encode(String(str ?? '')), 'PBKDF2', false, ['deriveBits']);
+  const bits = await c.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+  return new Uint8Array(bits);
+}
+
+/** A new record for a PIN, with a fresh random salt every time. */
+async function kdfRecord(str) {
+  const salt = webCrypto().getRandomValues(new Uint8Array(SALT_BYTES));
+  return `${RECORD}:${toHex(salt)}:${PIN_ITERATIONS}:${toHex(await derive(str, salt, PIN_ITERATIONS))}`;
+}
+
+/** Checks a `p2` record. Anything that is not a well-formed record of this code is a wrong code. */
+async function kdfMatches(record, str) {
+  const parts = record.split(':');
+  if (parts.length !== 4 || parts[0] !== RECORD) return false;
+  const [, saltHex, iterText, hashHex] = parts;
+  const iterations = Number(iterText);
+  if (!/^[0-9a-f]{32}$/.test(saltHex) || !/^[0-9a-f]{64}$/.test(hashHex)) return false;
+  if (!Number.isInteger(iterations) || iterations < ITERATIONS_MIN || iterations > ITERATIONS_MAX) return false;
+  return toHex(await derive(str, fromHex(saltHex), iterations)) === hashHex;
+}
+
+/**
+ * The records of EARLIER versions: an unsalted SHA-256 of 'kp:' + PIN, or a djb2 of the same text
+ * where WebCrypto was missing. They are still checked, so an installed family keeps its code, and
+ * verifyPin writes such a record again in the salted form the first time the right code is typed.
+ */
+async function legacyHash(str) {
   // Coerce FIRST. A numeric PIN has no `.length`, so the djb2 loop below never ran and
   // every number hashed to the same constant — any 4 digits would then open the gate.
   const s = String(str ?? '');
@@ -15,8 +66,6 @@ async function hash(str) {
       return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
     }
   } catch {}
-  // Fallback (insecure contexts only): simple djb2 — still fine for a toddler gate.
-  // Same 'kp:' salt as above so a PIN stays verifiable if the context changes.
   let h = 5381;
   const salted = 'kp:' + s;
   for (let i = 0; i < salted.length; i++) h = ((h << 5) + h + salted.charCodeAt(i)) | 0;
@@ -86,13 +135,20 @@ export async function pinGateMode() {
 }
 
 export async function setPin(pin) {
-  await writeHash(await hash(pin));
+  // the record is made BEFORE anything is written: without WebCrypto nothing is stored
+  await writeHash(await kdfRecord(pin));
 }
 
 export async function verifyPin(pin) {
   const stored = await storedHash();
   if (!stored) return false;
-  return stored === (await hash(pin));
+  if (stored.startsWith(RECORD + ':')) return kdfMatches(stored, pin);
+  // A record of an earlier version: checked as it always was…
+  if (stored !== (await legacyHash(pin))) return false;
+  // …and, once the RIGHT code has been typed, written again in the salted form. A write that fails
+  // leaves the old record, which still opens the gate: the migration is never a reason to refuse.
+  try { await writeHash(await kdfRecord(pin)); } catch {}
+  return true;
 }
 
 export async function clearPin() {

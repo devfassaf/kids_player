@@ -46,7 +46,9 @@ const pubLooks = (fid) => db.log.filter((e) => e.method === 'GET' && e.path.ends
 
 const host = await import('../www/js/remotehost.js');
 const { getSetting, putAllSettings, getAllSettingsStrict, ACCOUNT } = await import('../www/js/settings.js');
-const { isFamilyKey, deriveFamily, newFamilyKey } = await import('../www/js/remotecrypto.js');
+const { isFamilyKey, deriveFamily, newFamilyKey, ownerBinding } = await import('../www/js/remotecrypto.js');
+// the Drive permission id of the account this device is signed into (app.js hands it over as accountId)
+const ACCOUNT_ID = 'permission-id-of-the-family-account';
 
 /* ---- what app.js hands over: the backup, and what a command does ---- */
 const calls = { pull: 0, push: 0 };
@@ -56,6 +58,7 @@ const changes = [];
 host.configureRemote({
   pullBackup: async () => { calls.pull += 1; return backup; },
   pushBackup: async () => { calls.push += 1; return pushOk; },
+  accountId: async () => ACCOUNT_ID,
   appStatus: async () => ({ view: 'home' }),
   runCommand: async () => ({ ok: true }),
   applyWant: async () => ({ ok: true }),
@@ -134,6 +137,7 @@ test('enable: a key is NEVER minted without a backup that was read — and never
   host.configureRemote({
     pullBackup: async () => { calls.pull += 1; return backup; },
     pushBackup: async () => { calls.push += 1; return pushOk; },
+    accountId: async () => ACCOUNT_ID,
     appStatus: async () => ({ view: 'home' }),
     runCommand: async () => ({ ok: true }),
     applyWant: async () => ({ ok: true }),

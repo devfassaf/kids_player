@@ -84,17 +84,20 @@ export function readPeekValue(x) {
  *   armed     — the parent switched the peek on, on THIS device, since the app last started;
  *   foreground— the app is the one on the screen (not paused, not in picture-in-picture);
  *   capturing — a peek is already running;
+ *   callActive — a video call is on this device: its lens is the call's, and a peek opened
+ *               beside it would be a second camera on the same device at once (C8);
  *   covered   — another screen is up that would hide the indication (a site viewer, a
  *               fullscreen video);
  *   permitted — the camera AND the microphone are granted to the app right now.
  */
-export function judgePeek({ action, supported = false, armed = false, foreground = false, capturing = false, covered = false, permitted = false } = {}) {
+export function judgePeek({ action, supported = false, armed = false, foreground = false, capturing = false, callActive = false, covered = false, permitted = false } = {}) {
   if (action === 'stop') return { ok: true, code: 'ok' };
   if (action !== 'start') return { ok: false, code: 'bad' };
   if (supported !== true) return { ok: false, code: 'native' };
   if (armed !== true) return { ok: false, code: 'not-armed' };
   if (foreground !== true) return { ok: false, code: 'not-foreground' };
   if (capturing === true) return { ok: false, code: 'peeking' };
+  if (callActive === true) return { ok: false, code: 'in-call' };
   if (covered === true) return { ok: false, code: 'covered' };
   if (permitted !== true) return { ok: false, code: 'no-permission' };
   return { ok: true, code: 'ok' };

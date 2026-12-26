@@ -148,6 +148,7 @@ an in-memory Drive inside its own test file.
 | `medialogic.test.mjs` | the recorded message's pure rules: what may be sent (a video or a sound recording, not empty, at most 64 MB) and what a file is taken for — its TYPE first, its extension only when the type says nothing; the name and the ONE tag a recording carries (never the backup's); the two text ends of a one-request upload (no header can be forged through a file name); which address may be sent the bytes (Drive's own upload endpoint, nothing else); every way Drive answers an upload — "full" told apart from a rate limit; what the tablet accepts as "a recording this app made"; what the phone is told; the card in every phase, a clip shown as a voice message where its picture cannot be decoded, where a TV remote's OK lands; a transfer's wait growing with its size; **and the retention plan** — a file is named for deletion only if EVERY condition holds (the tag, the name prefix, none of the backup's tags, older than the cutoff by Drive's own stamp, not the backup's id), checked in the plan itself and never left to the search |
 | `drivemedia.test.mjs` | the Drive door against an in-memory Drive that records every request: one request up to 5 MB, a session above it — a session Drive did not open is never sent to, an address that is not Drive's never gets the bytes, an unreadable address costs a slower upload and not the feature, a failed session is not a second upload; what may not be sent is refused before anything leaves the device; the type that was judged and the tag that was promised; **every wait is bounded** — a token that never arrives, a call that never answers, a body that stalls half-way, and `info`'s ONE deadline for the token and the question together; `download` — only a `200` is the file, the whole of it, under the type Drive holds, and a transfer the caller gave up ends at once; the round trip (what one device uploads is what another plays); and **the sweep** — old recordings go, the backup, the young and the untagged stay; a list that NAMES the backup still cannot make it delete the backup; NOTHING is removed when the backup's id could not be read, when there is no clock to measure from, when the list could not be read or after a dead line; only a real removal is counted |
 | `peek.test.mjs` | the overt peek's capture and viewer (`peek.js`) against stubbed devices: arming (both grants, or nothing; taking it away ends a running peek), the refusal order with the camera never opened on a refusal, the banner and the chime, the two-minute cap, every way a peek ends (each one in the activity log), the clip's seal, name and upload (and what a failed upload or seal says), the tablet's answer to the phone's offer (its own session only, host candidates only, none when no offer comes), and the phone's viewer (a refusal keeps its reason; no picture is called live without one) |
+| `call-stun.test.mjs` | the family's STUN switch for calls outside the home network (`callstun.js`): the value's shape (exactly `on`), the one server, a fresh list per call; the peer link reads the switch when it is made, drops every TURN server, and the live view stays host-only; `app.js` (the getter, the boot read, the settings listener, the write value, fail-to-OFF) and the remote tab (the box, its repaint, the visit's read) by source guard. 11 tests. |
 | `peeklogic.test.mjs` | the overt peek's pure rules (`peeklogic.js`): the session's shape, the refusal order (`judgePeek`), the banner's time, a clip's name and ownership (its tag AND its name), the retention plan (old clips of ours only, bounded, and it fails toward keeping), the Drive queries and the folder choice, the playback type read from the bytes, and the one list of end reasons |
 | `remote-wiring.test.mjs` | the DOM/app wiring node cannot run, pinned at source level (35 guards): the website lock (the tablet's refusals in their order and the whole-site grain, the tile and approval redirects, the owed landing, the phone's picker by id with no address field, the version gate), the handlers, the gates, the foreground rule, the release-on-device promise, the cards (fullscreen left, the website viewer closed and returned, the siren's level put back exactly once — also when the app is closed from the phone mid-siren, and at the next launch when it died under one; **every** card pauses the video, the count to the next video and the play nudge wait under one, a video that ended is not held, nothing plays under the siren, a written message ends the voice of the one before it), the three cards' ONE stacking order and what the TV remote, BACK and the focus do with it, the lock (drawn over nothing, re-asserted after a launch, stamped as a rest where it is written), the parent tab's texts, the recorded message from end to end (the tablet only PLAYS a file the family's own Drive vouches for; ONE Drive door, never a consent screen on a child's tablet, only the phone uploads or deletes; the picker opened by a person's press, the send refused BEFORE anything is uploaded, the sweep only after the upload arrived, a download given up with its card), the tab's two fields for the family's ONE database address (one `saveUrl`, one answer on screen; the advanced forms read again once per visit and the address form with every engine the host builds — never over text being typed, and a field that was only tapped is not one; answers gone with the tab, with a section that left the screen and with the address they were given for) — **and that nothing under `www/js` but `peek.js` can capture a camera, a microphone, a location or the screen**: the page's single `capture` input (the door to the phone's own camera app) is pinned whole, and so is the list of the page's four file pickers |
 | `page-lock.test.mjs` | the page lock (v1.2.2): a `page` grain is read, any other grain is refused, and a whole-site want is unchanged; a whole-site plan carries no grain key; `PAGE_LOCK_FROM` (unknown and junk versions refused); the `no-page` answer is in the catalog and never reported as done; the platform's read of the viewer's page (`siteViewerCurrentUrl`: "" with no viewer, a failing bridge, or a URL that is not text); the native `currentUrl` (answers the page only while the viewer is visible; both java copies byte-identical) |
@@ -1265,10 +1266,13 @@ or carry a picture between two real devices.
 - [ ] **Rules**: paste `firebase/database.rules.json` into the live database again (REMOTE_SETUP.md).
       Before that, the live view fails with a stated reason, and the clip still records and uploads.
 - [ ] **Build and permissions**: `npm run apk` succeeds; `aapt2 dump badging` on the debug APK lists
-      the nine declared in the manifest (INTERNET, REQUEST_INSTALL_PACKAGES, FOREGROUND_SERVICE,
+      the TWELVE declared in the manifest (INTERNET, REQUEST_INSTALL_PACKAGES, FOREGROUND_SERVICE,
       FOREGROUND_SERVICE_MEDIA_PLAYBACK, POST_NOTIFICATIONS, REORDER_TASKS, CAMERA, RECORD_AUDIO,
-      MODIFY_AUDIO_SETTINGS), plus the ones the libraries merge in (the manifest's own note names
-      them), and no location permission; the two `<queries>` actions are unchanged.
+      MODIFY_AUDIO_SETTINGS, and since Phase 2 ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION,
+      USE_FULL_SCREEN_INTENT), plus the ones the libraries merge in (the manifest's own note names
+      them — `firebase-messaging` adds WAKE_LOCK, `c2dm.permission.RECEIVE` and
+      ACCESS_NETWORK_STATE), and no ACCESS_BACKGROUND_LOCATION; the two `<queries>` actions are
+      unchanged.
 - [ ] **Arming**: on the tablet's remote tab, behind the parent code, arming asks for the camera and
       the microphone. Refuse one: it stays off. Grant both: it is armed. Restart the tablet's
       app: it is off again.
@@ -1300,3 +1304,93 @@ or carry a picture between two real devices.
       Record what the phone shows after a grant and after a refusal.
 - [ ] **A force-stop mid-clip**: record what remains afterwards (a banner, a file in Drive, an audit
       line), so the next launch can be judged from the device.
+
+### v1.3.0 device checklist (Phase 2, the PiP X, and what carries over — not run yet)
+
+Nothing here has been run on a device, and nothing here is ticked. The node tests cover the rules
+(`wakelogic`, `wakeclient`, `wakesettings`, `wake-relay`, `locationlogic`, `locationsession` and
+their wiring tests) and the native half as text (`remote-native`); they cannot deliver an FCM
+message, show a notification, activate a device admin or read a GPS fix. Setup steps:
+REMOTE_SETUP.md, "v1.3.0 setup: wake, location, device admin". Record what each device shows,
+with its Android version and maker.
+
+- [ ] **PiP X closes the app**: play a video, HOME into the floating window, press its X → the app
+      closes (`KidsNativePlugin.closeDismissedPip`), the media notification goes with it, and the
+      next launch is a cold start with no leftover floating layer. Repeat ×3. EXPAND (not X) must
+      still return to the video.
+- [ ] **FCM token on the card**: a build with `google-services.json`; open the app on the tablet →
+      the phone's remote tab can offer a wake for it (the card carries a token). A build without
+      the file: no wake is ever attempted for that tablet.
+- [ ] **Wake with the app closed (cold)**: close the tablet's app normally (not force-stop); from the
+      phone, send a command → the phone's log says the wake was sent, the tablet shows the
+      "KidsPlayer — ההורה מחכה לחיבור" notification, opening it brings the app up, and the command
+      then runs (or is refused) by the usual rules. Measure the delay.
+- [ ] **The notification after a wake**: with the screen ON and the tablet in use, the wake is a
+      heads-up notification that opens the app on a tap; it disappears after the tap.
+- [ ] **Force stop**: force-stop the app in Android's settings, then send a command → Android
+      delivers no FCM message to a force-stopped app until it is opened again, so NO notification is
+      expected. Record what the phone's log says.
+- [ ] **Full-screen intent on Android 14+**: with the screen off and "Full screen notifications"
+      NOT allowed, a wake → an ordinary notification only. Allow it (Settings → Apps → Special app
+      access → Full screen notifications) and repeat → the app comes up over the lock screen.
+- [ ] **Wake failures**: a wrong secret in the app → "קוד ההשכמה לא תואם"; a second wake inside a
+      minute → none sent; a fifth wake to one tablet within 10 minutes
+      (one a minute, the tablet kept offline) → `rate` from the relay. A command still goes out each time.
+- [ ] **Device admin activation**: on the tablet's remote tab, "הפעלת מנהל המכשיר" → Android's own
+      activation screen, with the app's explanation. Confirm → the tab says it is active. Under a
+      pinned screen the screen does not open and the tab says so. While active, try to uninstall
+      the app → Android refuses until the admin is deactivated; deactivate → uninstall works.
+- [ ] **Screen off**: from the phone, "screen off" → the tablet's screen locks at once; the tablet
+      wakes and works normally after it (nothing re-locks it). Without the admin → the phone shows
+      the `noadmin` sentence.
+- [ ] **Location prompt**: arming "איתור מיקום במכשיר הזה" asks for the location grant (`locationRequest`,
+      Android's own dialog). Refusing it leaves the switch OFF; allowing it turns the switch ON. Write
+      down which precision the dialog offered. Without
+      the grant, a read → "אין הרשאת מיקום במכשיר שהתבקש". Grant it in Android's settings, approximate
+      and then precise.
+- [ ] **Location banner and read**: armed, granted, app on screen → the banner appears before the
+      read and says "saved" after; the phone's history gains one point with a sensible accuracy.
+      With the app in the background → `not-foreground`; switch off → `not-armed`; location
+      services off → `disabled`; indoors with no fix for 20 s → `timeout`. Restart the app → the
+      switch is still on (it is kept on the device).
+- [ ] **Location history**: the phone lists the points newest first; the map link opens Google Maps
+      at the point; the point files are in the family's Drive (`kids-player-loc-…kploc`) and are
+      unreadable outside the app. A point older than 30 days (or a planted one) is removed at the
+      next launch; the backup, the recordings and the peek clips are untouched.
+- [ ] **Camera and microphone prompts**: arming the overt peek on the tablet asks for both; a refusal
+      leaves it off (the "Overt peek (v1.3.0)" section above has the rest).
+- [ ] **Live view over the home Wi-Fi**: both devices on one Wi-Fi → a picture within 15 s; on mobile
+      data → no link, the clip still comes (details in the section above).
+- [ ] **Cold-start sound** (carried over from Playback → Boot resume): with "המשך ניגון בעת כניסה"
+      on, ~5 cold opens per engine; each must be PLAYING with sound within ~2–3 s. Repeat once after
+      a PiP-X close, which now ends in a cold start.
+- [ ] **Kiosk**: the items in "TV kiosk key guard (v1.0.95)" stay as listed; in addition, with the
+      kiosk on, the device-admin button and the wake's notification must not open a way out.
+
+### Calls outside the home network — the family's STUN switch (v1.3.0) — device items (not run yet)
+
+Nothing here is ticked by a build. Each item says what to do and what to write down.
+
+- [ ] **Switch OFF (the default), two networks**: the phone on mobile data and the tablet on home Wi-Fi (or two different Wi-Fi networks) → a call does not connect and ends with its connect timeout. That is the expected result; write it down.
+- [ ] **Switch ON on one device, the other reads it by sync**: turn "שיחות מחוץ לבית (ניסוי)" on in the phone's remote tab → the tablet shows "דולק במשפחה" after its next sync or pull, and the switch reads the same on both. Write down how long the tablet took to show it.
+- [ ] **Switch ON, two networks**: the phone on mobile data, the tablet on home Wi-Fi → the call connects, picture and sound both ways. Write down the seconds from accept to the first picture, and the network type on each side.
+- [ ] **Switch ON, a network that blocks UDP 3478**: the call does not connect and ends with its timeout. Write down how long it took to give up, and whether the setup felt slower than with the switch OFF (ICE gathering waits for the STUN answer, bounded by `CALL_GATHER_MAX_MS`).
+- [ ] **The switch changed during a call**: change it while a call is live → the call keeps its own peer link, and the next call follows the new value.
+- [ ] **Privacy page**: the Hebrew and English calls paragraphs say what the switch discloses (the public address to the STUN server and to the other device). Check that the page reads correctly on the phone.
+
+### Calls, key ownership, PIN and idle cadence (v1.3.0) — device items (not run yet)
+
+Nothing here is ticked by a build. Each item says what to do and what to write down.
+
+- [ ] **The home call button**: a phone and a tablet with a camera show the call button on the home screen only while another family device can be called; a TV box never shows it. Turn calls off in the device's own remote-tab card → the button goes, and a call to that device is refused with the sentence "השיחות כבויות במכשיר שהתבקש". Turn them on again → it returns (the default is on).
+- [ ] **A call on the home Wi-Fi, phone → tablet**: the tablet rings only while its app is on the screen; the phone shows "מתקשר…" and the tablet "שיחה נכנסת…". Tap "✅ לענות" on the tablet → picture and sound both ways; write down the seconds from accept to the first picture. Hang up from either side → both screens end with a sentence that names the reason.
+- [ ] **Tablet → phone and phone → phone**: the same. With two phones in one room, write down whether there is an echo.
+- [ ] **A device that cannot take the call**: with the tablet's app in the background, or a fullscreen video or the website viewer open on it, a call to it is refused (`not-foreground`, or the covered end); a call already running ends with `background` or `covered` on both screens.
+- [ ] **Two networks**: a phone on mobile data and a tablet on the home Wi-Fi → no picture; the app says so; nothing stays stuck (the database console shows no `sig/…` values left behind).
+- [ ] **Camera and microphone prompts**: the first call (or the calls switch turned on) asks for both. A refusal leaves the calls switch off (the first turn-on); a call to a device without the grants is refused with its own sentence. The remote tab's button "בקשת הרשאות מצלמה ומיקרופון" asks again.
+- [ ] **Nothing recorded**: while a call is live, the "הצצות KidsPlayer" folder in the family's Drive gains no file (compare before and after).
+- [ ] **Another Google account**: a tablet signed in to a different account must not use the family's key. The remote tab shows no reason (a known gap, REMOTE_CONTROL.md §4.1). Switching it off there ("⏻ כיבוי השליטה מרחוק", then "כיבוי") should answer: "השליטה מרחוק במכשיר הזה קשורה לחשבון Google אחר, ולכן לא כובתה מכאן. שום דבר לא השתנה במכשירי המשפחה הנוכחית." Write down what the screen really shows. The family's own devices are unaffected.
+- [ ] **An existing key after the update**: the first start of 1.3.0 on a device that already has the key claims it (the `remoteOwner` setting appears in the Drive document); a second device on the same account adopts it and keeps working. A device still on 1.2.x keeps working, because the key did not change.
+- [ ] **PIN**: set a new PIN on an updated device, close and reopen the parent gate → it accepts the PIN, and the synced setting holds a `p2:` record. A legacy (unsalted) PIN from an older build is accepted once and rewritten as `p2:`. A device on an older build cannot check a `p2:` record: update every device before a PIN is set.
+- [ ] **PIN timing**: the first check on the family's oldest tablet takes about one second or less (`PIN_ITERATIONS` = 200 000 in `pin.js`). If it is slower, write down the time. Each record stores its own iteration count, so a lower default would apply to new records only.
+- [ ] **Idle cadence** (only when the remote tab's "🔍 הרצת הבדיקה" shows "ערוץ עדכונים חי — פועל במצב גיבוי"): with the tablet untouched on the home screen for two minutes, a command from the phone is answered within about 12 s; after a touch on the tablet, within about 5 s. Write down both times. The battery saving is measured over an hour with the screen on and no touch (battery statistics before and after).

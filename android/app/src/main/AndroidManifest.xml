@@ -4,8 +4,19 @@
          touchscreen optional so TV devices (no touch) accept the install. -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <!-- v1.3.0 (approved 26.12): a camera, a microphone and a location are features a family's
+         device may LACK (a TV box has no camera; a tablet without GPS has no fine location).
+         Without these lines the permissions below imply each feature as REQUIRED, and Google
+         Play would hide the app from every device without one. The app checks at run time: the
+         call button needs a camera, the peek and the call need a granted camera and microphone,
+         and the location read is refused without a grant. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.hardware.location.network" android:required="false" />
 
-    <!-- v1.2.0 — NOT a permission (the permission count, nine since v1.3.0, does not change for it): a
+    <!-- v1.2.0 — NOT a permission (the permission count, twelve since v1.3.0, does not change for it): a
          package-VISIBILITY declaration. Since API 30 an app cannot even SEE another
          package's services unless it names what it means to look for, and TextToSpeech
          works by binding to the speech engine's service. Without this entry the bind finds
@@ -84,15 +95,40 @@
             android:name=".PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <!-- v1.3.0 (docs/REMOTE_CONTROL.md §14.3) — device admin for ONE policy, force-lock
+             (res/xml/device_admin.xml): a parent can turn the screen off from afar. A person
+             switches it on by hand on the device and can switch it off in the settings. -->
+        <receiver
+            android:name=".KidsAdminReceiver"
+            android:permission="android.permission.BIND_DEVICE_ADMIN"
+            android:exported="true">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+        <!-- v1.3.0 — the wake: a content-free FCM data message ({k: 'wake'}) puts up a notification
+             that opens the app. Not exported; it does anything only in a build that carries
+             google-services.json. -->
+        <service
+            android:name=".KidsMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
     </application>
 
-    <!-- Permissions: NINE DECLARED HERE since v1.3.0 (SIX before it, the sixth since v1.0.95). Three (v1.0.63) belong to ONE opt-in
+    <!-- Permissions: TWELVE DECLARED HERE since v1.3.0 (SIX before it, the sixth since v1.0.95; the overt peek's three, Phase 2's two location grants and the wake's USE_FULL_SCREEN_INTENT came with v1.3.0). Three (v1.0.63) belong to ONE opt-in
          feature (keep playing with the screen off), and REORDER_TASKS (v1.0.95) to another —
          the TV kiosk key guard's re-front watchdog; it is a NORMAL install-time permission,
          no prompt. Before v1.0.63 there were exactly two, and that is still what a family
-         who never enables either setting effectively uses. Still no WAKE_LOCK (F7 uses a
-         window flag), no storage (app-scoped dirs only), no WRITE_SETTINGS, no
-         READ_PHONE_STATE (v1.0.57 reads the audio MODE instead).
+         who never enables either setting effectively uses. This file still declares no
+         WAKE_LOCK (F7 keeps the screen on with a window flag), no storage (app-scoped dirs
+         only), no WRITE_SETTINGS, no READ_PHONE_STATE (v1.0.57 reads the audio MODE instead).
+         But since v1.3.0 the APK DOES hold WAKE_LOCK: firebase-messaging merges WAKE_LOCK,
+         com.google.android.c2dm.permission.RECEIVE and ACCESS_NETWORK_STATE into it (the wake's
+         push delivery). The app does not declare them itself.
 
          ⚠️ THE SHIPPED APK SHOWS MORE, and that is not a mistake — measured on the real
          v1.0.63 build with `aapt2 dump badging`. Gradle merges library manifests in:
@@ -125,4 +161,17 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- v1.3.0 Phase 2 (docs/REMOTE_CONTROL.md §14.3): the ON-DEMAND location read. RUNTIME
+         permissions, asked on the device itself (KidsNative.locationRequest); either grant is
+         enough (Android 12's "approximate" is COARSE alone). FOREGROUND only: there is no
+         ACCESS_BACKGROUND_LOCATION, so the app is never a silent locator. POST_NOTIFICATIONS
+         (declared above since v1.0.63) also carries the wake's notification. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- v1.3.0 Phase 2: the parent's WAKE (KidsMessagingService) shows the app full-screen through
+         setFullScreenIntent, and on Android 14 and later that needs this permission. It is a
+         special app access there: the person holding the device must allow it in Settings,
+         Special app access, Full screen notifications (docs/REMOTE_SETUP.md says so). Without the
+         grant the wake still arrives as an ordinary heads-up notification. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 </manifest>

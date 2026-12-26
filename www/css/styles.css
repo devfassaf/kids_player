@@ -1598,3 +1598,162 @@ html.pip .player-wrap {
 }
 /* the page behind must not paint a scrollbar-width sliver beside the fixed player */
 html.pip, html.pip body { overflow: hidden; }
+
+/* ---------- The live video call (v1.3.0, ui/callpanel.js) ----------
+   STACKING, decided against the three-cards rule: none of these carries .rc-overlay, so the
+   parent's three cards keep their order and level (80, the siren 81). The call's screens come
+   AFTER the siren's card in index.html and are lifted by CLASS above everything the app draws
+   (the toast at 90, the floating player at 500, the splash at 9999), so the document order and
+   the drawing order agree: the call screen, then the incoming ring on top of it. The banner is
+   above all of them and takes no tap — nobody can dismiss it. */
+.call-panel {
+  position: fixed; inset: 0; z-index: 10000;
+  display: flex; flex-direction: column; justify-content: flex-end;
+  background: #111018; color: #fff; overflow: hidden;
+  padding: calc(44px + env(safe-area-inset-top, 0px)) 10px calc(10px + env(safe-area-inset-bottom, 0px));
+}
+.call-remote {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; background: #111018;
+}
+/* the child's own picture, small, in the inline-start corner (right in Hebrew) */
+.call-local {
+  position: absolute; z-index: 2; inset-inline-start: 12px;
+  top: calc(52px + env(safe-area-inset-top, 0px));
+  width: 28vw; max-width: 180px; aspect-ratio: 3 / 4; object-fit: cover;
+  border-radius: 16px; border: 2px solid rgba(255, 255, 255, 0.8);
+  background: #2d2a4a; transform: scaleX(-1); /* a mirror, as every selfie view is */
+}
+.call-status {
+  position: absolute; z-index: 2; inset-inline-end: 12px;
+  top: calc(52px + env(safe-area-inset-top, 0px)); margin: 0;
+  padding: 6px 14px; border-radius: 999px; background: rgba(0, 0, 0, 0.55);
+  font-size: 17px; font-weight: 800; white-space: nowrap;
+}
+.call-status:empty { display: none; }
+.call-floats { position: absolute; inset: 0; z-index: 3; pointer-events: none; overflow: hidden; }
+.call-float {
+  position: absolute; bottom: 30%; font-size: 52px; line-height: 1;
+  animation: call-float-up 2.6s ease-out forwards;
+}
+@keyframes call-float-up {
+  from { transform: translateY(0) scale(0.6); opacity: 0; }
+  15% { transform: translateY(-20px) scale(1.1); opacity: 1; }
+  to { transform: translateY(-46vh) scale(1); opacity: 0; }
+}
+.call-chat-log {
+  position: relative; z-index: 2; align-self: stretch;
+  max-height: 28vh; overflow-y: auto; margin: 0 0 8px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.call-chat-line {
+  margin: 0; max-width: 78%; align-self: flex-start; padding: 8px 12px; border-radius: 16px;
+  background: rgba(255, 255, 255, 0.92); color: var(--ink);
+  font-size: 17px; font-weight: 700; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.call-chat-mine { align-self: flex-end; background: #d6f5dd; }
+.call-controls {
+  position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px;
+  padding: 10px; border-radius: 22px; background: rgba(0, 0, 0, 0.5);
+}
+.call-chips, .call-reactions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+.call-chip {
+  border: 2px solid rgba(255, 255, 255, 0.6); background: transparent; color: #fff;
+  border-radius: 999px; padding: 6px 14px; font: inherit; font-size: 15px; font-weight: 800; cursor: pointer;
+}
+.call-chip[aria-pressed="true"] { background: #fff; color: var(--ink); }
+.call-react {
+  border: none; background: rgba(255, 255, 255, 0.14); border-radius: 50%;
+  width: 46px; height: 46px; font-size: 26px; line-height: 1; cursor: pointer;
+}
+.call-react:active, .call-chip:active { transform: scale(0.92); }
+.call-chat-form { display: flex; gap: 8px; }
+.call-chat-input {
+  flex: 1 1 auto; min-width: 0; border: none; border-radius: 22px; padding: 10px 14px;
+  font: inherit; font-size: 17px;
+}
+.call-chat-send { flex: 0 0 auto; }
+.call-hangup {
+  align-self: center; min-height: var(--tap); padding: 12px 34px; font-size: 20px;
+  background: var(--danger); color: #fff;
+}
+
+/* the incoming ring: on top of the call screen and of every card */
+.call-overlay {
+  position: fixed; inset: 0; z-index: 10001; display: flex;
+  overflow-y: auto; overscroll-behavior: contain; padding: 14px;
+  background: rgba(31, 122, 70, 0.78);
+}
+.call-ring-card {
+  margin: auto; background: #fff; border-radius: 28px; box-shadow: var(--shadow);
+  padding: 26px 26px 24px; width: min(92vw, 480px); text-align: center; color: var(--ink);
+  animation: modalPop 0.18s ease-out;
+}
+.call-ring-emoji { font-size: 64px; line-height: 1.1; animation: splash-bob 0.7s ease-in-out infinite; }
+.call-ring-title { font-size: 24px; margin: 10px 0 6px; }
+.call-ring-name { font-size: 28px; font-weight: 800; margin: 0 0 6px; overflow-wrap: anywhere; }
+.call-ring-count { font-size: 17px; font-weight: 700; color: var(--muted); margin: 0 0 18px; }
+.call-ring-btns { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+.call-accept, .call-decline { font-size: 20px; min-height: var(--tap); padding: 12px 30px; }
+.call-accept { background: var(--green); color: #fff; }
+.call-decline { background: var(--danger); color: #fff; }
+
+/* the home picker: a sheet from the bottom, under the toast */
+.call-picker {
+  position: fixed; inset: 0; z-index: 85; display: flex; align-items: flex-end; justify-content: center;
+  background: rgba(45, 42, 74, 0.5);
+}
+.call-picker-sheet {
+  width: min(100%, 560px); max-height: 80vh; overflow-y: auto; background: #fff;
+  border-radius: 26px 26px 0 0; padding: 18px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  box-shadow: var(--shadow); text-align: center;
+}
+.call-picker-title { font-size: 22px; margin: 0 0 12px; color: var(--ink); }
+.call-picker-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.call-pick {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-height: var(--tap); padding: 10px 16px; border: none; border-radius: 18px;
+  background: var(--bg); color: var(--ink); font: inherit; cursor: pointer; text-align: start;
+}
+.call-pick-name { font-size: 19px; font-weight: 800; overflow-wrap: anywhere; }
+.call-pick-role { font-size: 14px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.call-picker-empty { font-size: 17px; color: var(--muted); margin: 8px 0; }
+
+/* while a lens may be on: across the top, above everything, and never in the way of a tap */
+.call-banner {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 2147483646;
+  margin: 0; padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px;
+  background: #1f7a46; color: #fff; text-align: center;
+  font: 700 16px/1.4 system-ui, sans-serif; pointer-events: none;
+}
+
+/* while the tablet reads its location (§14.3): across the top like the call banner, never in the
+   way of a tap, and BELOW the call ring (z-index 10001) */
+.loc-banner {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 10000;
+  margin: 0; padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px;
+  background: #1d5fa8; color: #fff; text-align: center;
+  font: 700 16px/1.4 system-ui, sans-serif; pointer-events: none;
+}
+.loc-banner[hidden] { display: none !important; }
+
+/* a landscape tablet or phone: the controls move to the inline-end side, the picture stays whole */
+@media (orientation: landscape) and (min-width: 700px) {
+  .call-panel { flex-direction: row; align-items: flex-end; justify-content: flex-end; gap: 10px; }
+  .call-controls { width: min(42vw, 400px); }
+  .call-chat-log { width: min(36vw, 340px); max-height: 50vh; align-self: flex-end; }
+}
+@media (orientation: landscape) and (max-height: 500px) {
+  .call-local { width: 18vw; aspect-ratio: 4 / 3; }
+  .call-react { width: 38px; height: 38px; font-size: 21px; }
+  .call-chip { padding: 4px 10px; font-size: 13px; }
+  .call-hangup { min-height: 48px; padding: 8px 24px; font-size: 17px; }
+}
+/* a narrow phone: smaller reactions so the bar stays one or two rows */
+@media (max-width: 560px) {
+  .call-react { width: 40px; height: 40px; font-size: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .call-float { animation-duration: 0.01s; }
+  .call-ring-emoji { animation: none; }
+}

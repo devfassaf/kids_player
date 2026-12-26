@@ -25,9 +25,12 @@
 // module touches is INJECTED, so node drives it with fakes (test/peek.test.mjs) — the defaults
 // are the page's own APIs and are only reached when the page provides them.
 //
-// TWO FACES, ONE MODULE:
+// THREE FACES, ONE MODULE:
 //   createPeekCapture — the TABLET: arms, starts, stops, records, answers the parent's offer.
 //   createPeekViewer  — the PARENT'S PHONE: asks for a peek, offers, plays the live view.
+//   createCallMedia   — EITHER SIDE of a live call: the lens, the outgoing filter canvas and the
+//                       peer link. It decides nothing — callsession.js (handed this through deps,
+//                       never importing it) says when the lens opens: only after a person's tap.
 
 import {
   PEEK_MAX_MS, PEEK_CHIME_EVERY_MS, PEEK_ANSWER_WAIT_MS, PEEK_GATHER_MAX_MS, PEEK_OFFER, PEEK_ANSWER, PEEK_POLL_MS,
@@ -64,6 +67,17 @@ export const PEEK_ACK_WAIT_MS = 12000;
 export const PEEK_LIVE_WAIT_MS = 15000;
 
 const MIME_CHOICES = ['video/webm;codecs=vp8,opus', 'video/webm'];
+
+/**
+ * The refusal for a start that a stop ended while the camera was opening, as the tablet's word for
+ * that stop. A parent's stop or a disarm is 'stopped' (the peek was stopped before it started), which
+ * the phone reads from ACK_CODES. The remaining reasons fall into the same word.
+ */
+function refusalAfterStop(reason) {
+  if (reason === 'background') return 'not-foreground';
+  if (reason === 'covered') return 'covered';
+  return 'stopped';
+}
 
 const safeCall = async (fn, fallback) => {
   try { return await fn(); } catch { return fallback; }
@@ -135,6 +149,10 @@ function makeEnv(deps) {
     supported: deps.supported || defaultSupported,
     foreground: deps.foreground || (() => true),
     covered: deps.covered || (async () => true),
+    // a call on this device holds the lens (C8). The dependency MUST be copied here: the factory builds
+    // its env from this list only, so a dep left out is undefined, and startPeek's safe read then refuses
+    // EVERY peek as "in-call" in the app. Fail-closed, as covered is
+    callActive: deps.callActive || (async () => true),
     permitted: deps.permitted || (async () => false),
     requestPermission: deps.requestPermission || (() => askForGrants(deps.readGrants)),
     audit: deps.audit || (() => {}),
@@ -143,6 +161,7 @@ function makeEnv(deps) {
     sigRemove: deps.sigRemove || (() => {}),
     clipSeal: deps.clipSeal || (async () => null),
     uploadClip: deps.uploadClip || (async () => ({ ok: false, error: 'unwired' })),
+    holdExit: deps.holdExit || (() => {}),
     random: deps.random || defaultRandom,
     now: deps.now || (() => Date.now()),
     setTimer: deps.setTimer || ((fn, ms) => setTimeout(fn, ms)),
@@ -151,6 +170,8 @@ function makeEnv(deps) {
     Recorder: deps.Recorder || globalThis.MediaRecorder,
     isTypeSupported: deps.isTypeSupported || ((m) => globalThis.MediaRecorder.isTypeSupported(m)),
     PeerConnection: deps.PeerConnection || globalThis.RTCPeerConnection,
+    // the ICE servers of a CALL's peer link, handed in by app.js from the family's switch (callstun.js). Absent = none
+    iceServers: deps.iceServers || null,
     doc: deps.doc || globalThis.document,
     AudioCtx: deps.AudioCtx || globalThis.AudioContext || globalThis.webkitAudioContext,
     attach: deps.attach || (() => {}),
@@ -337,18 +358,30 @@ export function createPeekCapture(deps = {}) {
     });
   }
 
+  /** Clips on their way to Drive (being sealed or sent). The tablet's exit waits for them: a close
+   *  that ends the process mid-upload loses the clip. The hold is on while any is in flight, and it
+   *  is told only at the two edges (0 → 1 and 1 → 0), so overlapping clips cost one call each way. */
+  let clipsInFlight = 0;
+  function holdFor(delta) {
+    clipsInFlight = Math.max(0, clipsInFlight + delta);
+    if ((delta > 0 && clipsInFlight === 1) || (delta < 0 && clipsInFlight === 0)) {
+      try { Promise.resolve(env.holdExit(clipsInFlight > 0)).catch(() => {}); } catch { /* no bridge: nothing to hold */ }
+    }
+  }
+
   /** Seal the clip under its file name and put it in the family's Drive. Never throws, and the
    *  only word it leaves is in the activity log, and only when it failed. */
   async function saveClip(c, blob) {
     const name = clipFileName(c.startedAt);
     const failed = () => env.audit({ at: env.now(), dir: 'in', t: 'peek', from: c.from, ok: false, code: 'clip-error' });
+    holdFor(+1);
     try {
       const bytes = new Uint8Array(await blob.arrayBuffer());
       const sealed = await env.clipSeal(bytes, name);
       if (!sealed) { failed(); return; }
       const r = await env.uploadClip(sealed, name);
       if (!r || r.ok !== true) failed();
-    } catch { failed(); }
+    } catch { failed(); } finally { holdFor(-1); }
   }
 
   /** The tablet's half of the live view: wait for the phone's offer for THIS session, answer
@@ -358,6 +391,8 @@ export function createPeekCapture(deps = {}) {
     const deadline = env.now() + PEEK_ANSWER_WAIT_MS;
     while (cap === c && !c.stopping && env.now() < deadline) {
       const got = await safeCall(() => env.sigGet(c.session, PEEK_OFFER), null);
+      // the peek may have ended while the offer was being fetched: no connection is made for it
+      if (cap !== c || c.stopping) return;
       if (got && got.ok === true && got.value && got.value.type === 'offer' && typeof got.value.sdp === 'string') {
         await answerWith(c, got.value.sdp);
         return;
@@ -456,6 +491,9 @@ export function createPeekCapture(deps = {}) {
       foreground: (await safeCall(() => env.foreground(), false)) === true,
       capturing: cap !== null,
       covered: (await safeCall(() => env.covered(), true)) !== false,
+      // a call on this device holds the lens: a peek beside it would be a second camera (C8). An unknown
+      // answer counts as "in a call", as covered does: the refusal is the safe one
+      callActive: (await safeCall(() => env.callActive(), true)) !== false,
       permitted: (await safeCall(() => env.permitted(), false)) === true
     });
     if (!verdict.ok) return { ok: false, code: verdict.code };
@@ -475,13 +513,22 @@ export function createPeekCapture(deps = {}) {
     if (!stream) {
       stopTracks(stream);
       if (cap === c) cap = null;
-      return { ok: false, code: c.stopping ? (c.reason === 'background' ? 'not-foreground' : 'covered') : 'no-media' };
+      return { ok: false, code: c.stopping ? refusalAfterStop(c.reason) : 'no-media' };
     }
     c.stream = stream;
+    // The screen is judged AGAIN here, once the camera is open and before anything is recorded or shown:
+    // a site viewer (its native view lies over the app before its flag is set) or a full-screen video may
+    // have come up while the camera opened, after judgePeek had passed the screen.
+    const covered = (await safeCall(() => env.covered(), true)) !== false;
     if (c.stopping) {
       // a stop (or the app leaving the screen) came while the camera was opening
       stopTracks(stream);
-      return { ok: false, code: c.reason === 'background' ? 'not-foreground' : (c.reason === 'covered' ? 'covered' : 'no-media') };
+      return { ok: false, code: refusalAfterStop(c.reason) };
+    }
+    if (covered) {
+      stopTracks(stream);
+      if (cap === c) cap = null;
+      return { ok: false, code: 'covered' };
     }
 
     let rec = null;
@@ -638,4 +685,262 @@ export function createPeekViewer(deps = {}) {
   }
 
   return { start, stop, phase, reason, session };
+}
+
+/* ---------------------------------------------------------------------------------------
+ * THE LIVE CALL — the media half (v1.3.0, docs/REMOTE_CONTROL.md §14.3 Phase 3)
+ * ------------------------------------------------------------------------------------- */
+
+/** The camera and microphone a call asks for: the peek's picture, and a voice with the
+ *  browser's own echo and noise handling (two devices in one room hear each other). */
+export const CALL_CONSTRAINTS = Object.freeze({
+  video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 15 } },
+  audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+});
+/** Non-trickle signalling: the offer and the answer travel once, with every candidate in them.
+ *  Host candidates come in well under a second; this bounds a WebView that never says complete. */
+export const CALL_GATHER_MAX_MS = 5000;
+/** The outgoing picture's frame rate when it is drawn through the filter canvas. */
+export const CALL_FPS = 15;
+/** A connection that says "disconnected" may come back (a Wi-Fi blip); it is gone after this. */
+export const CALL_DISCONNECT_GRACE_MS = 5000;
+/** The biggest data-channel message read (a chat line is at most 300 code points). */
+const CALL_MSG_MAX = 4096;
+
+/**
+ * The media of a live call: the lens, the outgoing picture's filter, and the peer link. Its
+ * caller is callsession.js (through deps — that module may not import this one), which decides
+ * WHEN the lens opens: on the caller's own tap, and on the callee only after the child's tap on
+ * ACCEPT. Nothing here decides anything; every page API is injected, defaulted lazily.
+ *
+ * @param deps  getUserMedia(c) · PeerConnection · doc · setTimer / clearTimer · supported() · iceServers()
+ * @returns { supported, openLens(constraints?), closeLens(), setFilterCss(css), filterActive(),
+ *            createPeer(), askGrants() }
+ *
+ * THE FILTER is applied to the OUTGOING picture only: the camera's frames are drawn onto a
+ * canvas with `ctx.filter`, and the canvas's own stream is what is sent (and previewed). Where
+ * the platform has no `ctx.filter` (probed once) or no canvas stream, the RAW camera track is
+ * sent instead and the filter chips change nothing — a picture without a filter is still a call,
+ * and drawing the frames by hand per pixel would cost the "no lag" that was asked for.
+ */
+export function createCallMedia(deps = {}) {
+  const env = makeEnv(deps && typeof deps === 'object' ? deps : {});
+  let lens = null; // { raw, out, video, canvas, ctx, timer }
+  let gen = 0; // bumped by every close: an open that resolves after a close is stopped at once
+  let probed = null; // null = not probed; true/false = ctx.filter works and the canvas streams
+  let css = 'none';
+
+  function supported() {
+    const nav = globalThis.navigator;
+    const gum = deps && typeof deps.getUserMedia === 'function'
+      ? true : !!(nav && nav.mediaDevices && typeof nav.mediaDevices.getUserMedia === 'function');
+    return gum && typeof env.PeerConnection === 'function';
+  }
+
+  /** ONE probe per media object: does this WebView honour a canvas filter and stream a canvas? */
+  function canFilter() {
+    if (probed !== null) return probed;
+    probed = false;
+    try {
+      const doc = env.doc;
+      const c = doc && typeof doc.createElement === 'function' ? doc.createElement('canvas') : null;
+      const x = c && typeof c.getContext === 'function' ? c.getContext('2d') : null;
+      if (x && typeof x.filter === 'string' && typeof c.captureStream === 'function') {
+        x.filter = 'grayscale(1)';
+        probed = x.filter === 'grayscale(1)';
+      }
+    } catch { probed = false; }
+    return probed;
+  }
+
+  function stopAll(stream) {
+    try {
+      if (stream && typeof stream.getTracks === 'function') for (const t of stream.getTracks()) t.stop();
+    } catch { /* a dropped stream records nothing */ }
+  }
+
+  /** The canvas pipeline around a raw camera stream, or the raw stream itself (no filter). */
+  function build(raw) {
+    const l = { raw, out: raw, video: null, canvas: null, ctx: null, timer: null };
+    if (!canFilter()) return l; // no ctx.filter here: the raw camera track is sent as it is
+    try {
+      const doc = env.doc;
+      const vt = raw.getVideoTracks()[0];
+      const s = vt && typeof vt.getSettings === 'function' ? vt.getSettings() : {};
+      const w = s && s.width > 0 ? s.width : 640;
+      const h = s && s.height > 0 ? s.height : 480;
+      const video = doc.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = raw;
+      const p = typeof video.play === 'function' ? video.play() : null;
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+      const canvas = doc.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      const out = canvas.captureStream(CALL_FPS);
+      for (const t of raw.getAudioTracks()) out.addTrack(t);
+      Object.assign(l, { out, video, canvas, ctx });
+      const draw = () => {
+        if (lens !== l) return;
+        try {
+          if (video.readyState >= 2) {
+            ctx.filter = css;
+            ctx.drawImage(video, 0, 0, w, h);
+          }
+        } catch { /* a frame that did not draw is a frame skipped */ }
+        l.timer = env.setTimer(draw, Math.round(1000 / CALL_FPS));
+      };
+      l.timer = env.setTimer(draw, 0);
+      return l;
+    } catch {
+      // the canvas path broke halfway: send the camera as it is
+      return { raw, out: raw, video: null, canvas: null, ctx: null, timer: null };
+    }
+  }
+
+  /** Open the lens → the OUTGOING stream (filtered when the platform can). Rejects on refusal,
+   *  on a camera slower than START_MEDIA_MS, or when a close came while it was opening. */
+  async function openLens(constraints) {
+    if (lens) return lens.out;
+    const my = ++gen;
+    const raw = await withTimeout(env, env.getUserMedia(constraints || CALL_CONSTRAINTS), START_MEDIA_MS, (late) => stopAll(late));
+    if (my !== gen || !raw || typeof raw.getTracks !== 'function') {
+      stopAll(raw);
+      throw new Error('closed');
+    }
+    lens = build(raw);
+    return lens.out;
+  }
+
+  /** Close the lens: the draw loop, the canvas's track, the camera and the microphone. Also
+   *  cancels an open still in flight. Idempotent; → whether a lens was open. */
+  function closeLens() {
+    gen++;
+    const l = lens;
+    lens = null;
+    if (!l) return false;
+    if (l.timer !== null) env.clearTimer(l.timer);
+    if (l.out !== l.raw) stopAll(l.out);
+    stopAll(l.raw);
+    try { if (l.video) l.video.srcObject = null; } catch { /* already detached */ }
+    return true;
+  }
+
+  /**
+   * The call's arming question (the same question as the peek's askForGrants): the WebView asks for
+   * the camera and the microphone, and the tracks it opened are stopped at once. NOT bounded by
+   * START_MEDIA_MS: the parent answering Android's permission dialogs is not a camera that is slow to
+   * open, and a bound here refused a grant the parent had just given. Never throws; the caller reads
+   * what the system holds afterwards.
+   */
+  async function askGrants() {
+    try { stopAll(await env.getUserMedia(CALL_CONSTRAINTS)); } catch { /* refused or cancelled: the read says what the system holds */ }
+  }
+
+  function setFilterCss(next) {
+    css = typeof next === 'string' && next ? next : 'none';
+    return canFilter();
+  }
+
+  const filterActive = () => !!lens && lens.out !== lens.raw;
+
+  /** The ICE servers of a CALL's peer link: what the caller's dependency offers, and only STUN. With no dependency,
+   *  or with the family's switch OFF, that is none (host candidates: the home network). A TURN server is refused
+   *  here as well as in callstun.js: it would carry the media, and the approved experiment never does. Total. */
+  function callServers() {
+    try {
+      const s = typeof env.iceServers === 'function' ? env.iceServers() : [];
+      if (!Array.isArray(s)) return [];
+      return s.filter((x) => x && typeof x.urls === 'string' && /^stun:/.test(x.urls));
+    } catch { return []; }
+  }
+
+  /**
+   * One peer link over the open lens. Host candidates only by default (iceServers: []): the call works on the home
+   * network and nowhere else. With the family's experiment switch ON (callstun.js, through deps.iceServers) the one
+   * public STUN server is added, so each device can learn its public address; the media still goes directly between
+   * the two devices. The chat and the reactions share ONE negotiated data channel (id 0 on both sides), so neither
+   * side has to wait for the other to announce it.
+   */
+  function createPeer() {
+    const pc = new env.PeerConnection({ iceServers: callServers() });
+    const out = lens ? lens.out : null;
+    if (out) for (const t of out.getTracks()) pc.addTrack(t, out);
+    const dc = pc.createDataChannel('call', { negotiated: true, id: 0, ordered: true });
+    const cbs = { connected: [], closed: [], remote: [], message: [] };
+    const fire = (k, v) => { for (const f of cbs[k]) { try { f(v); } catch { /* a listener never breaks the link */ } } };
+    let wasConnected = false;
+    let ended = false;
+    let grace = null;
+    const close = (why) => {
+      if (ended) return;
+      ended = true;
+      if (grace !== null) env.clearTimer(grace);
+      fire('closed', why);
+    };
+    pc.onconnectionstatechange = () => {
+      const s = pc.connectionState;
+      if (s === 'connected') {
+        if (grace !== null) { env.clearTimer(grace); grace = null; }
+        if (!wasConnected) { wasConnected = true; fire('connected'); }
+      } else if (s === 'failed') close('error');
+      else if (s === 'closed') close('gone');
+      else if (s === 'disconnected' && grace === null) {
+        grace = env.setTimer(() => { grace = null; if (pc.connectionState !== 'connected') close('gone'); }, CALL_DISCONNECT_GRACE_MS);
+      }
+    };
+    pc.ontrack = (e) => {
+      const s = e && e.streams && e.streams[0] ? e.streams[0] : null;
+      if (s) fire('remote', s);
+    };
+    dc.onmessage = (e) => {
+      const d = e ? e.data : null;
+      if (typeof d !== 'string' || d.length > CALL_MSG_MAX) return;
+      let v = null;
+      try { v = JSON.parse(d); } catch { return; }
+      if (v && typeof v === 'object') fire('message', v);
+    };
+    // the other side's data channel closing is the other side GONE, at once: a call ended by a hang-up or
+    // by a closed app says so here, instead of waiting for ICE to give up (C6). Reported once, like every close
+    dc.onclose = () => close('gone');
+    const sdpOf = () => (pc.localDescription && typeof pc.localDescription.sdp === 'string' ? pc.localDescription.sdp : '');
+    return {
+      async offer() {
+        await pc.setLocalDescription(await pc.createOffer());
+        await gathered(env, pc, CALL_GATHER_MAX_MS);
+        return sdpOf();
+      },
+      async answer(offerSdp) {
+        await pc.setRemoteDescription({ type: 'offer', sdp: String(offerSdp) });
+        await pc.setLocalDescription(await pc.createAnswer());
+        await gathered(env, pc, CALL_GATHER_MAX_MS);
+        return sdpOf();
+      },
+      async acceptAnswer(answerSdp) {
+        await pc.setRemoteDescription({ type: 'answer', sdp: String(answerSdp) });
+      },
+      onConnected(cb) { if (typeof cb === 'function') cbs.connected.push(cb); },
+      onClosed(cb) { if (typeof cb === 'function') cbs.closed.push(cb); },
+      onRemoteStream(cb) { if (typeof cb === 'function') cbs.remote.push(cb); },
+      onMessage(cb) { if (typeof cb === 'function') cbs.message.push(cb); },
+      send(obj) {
+        try {
+          if (dc.readyState !== 'open') return false;
+          dc.send(JSON.stringify(obj));
+          return true;
+        } catch { return false; }
+      },
+      setFilterCss,
+      close() {
+        ended = true;
+        if (grace !== null) { env.clearTimer(grace); grace = null; }
+        try { dc.close(); } catch { /* closed already */ }
+        try { pc.close(); } catch { /* closed already */ }
+      }
+    };
+  }
+
+  return { supported, openLens, closeLens, setFilterCss, filterActive, createPeer, askGrants };
 }

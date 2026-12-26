@@ -8,7 +8,7 @@ import {
 } from './store.js';
 import * as wake from './wake.js';
 import { pinGateMode, setPin, verifyPin, clearPin } from './pin.js';
-import { getSetting, getSettings, putSetting } from './settings.js';
+import { getSetting, getSettings, putSetting, onSettingsWritten } from './settings.js';
 import { playItem, stop, playbackState, pauseCurrent, resumeCurrent, seekRelative, markUserToggle } from './player.js';
 import { clearCache } from './media.js';
 import { onAppResume, onAppPause, onBackButton, exitApp, prefGet, prefSet, prefRemove,
@@ -60,17 +60,29 @@ import { normalizeTitle, homeOf } from './normalize.js';
 import { burst } from './ui/confetti.js';
 import { playUnwrap, playRing, stopRing } from './ui/sound.js';
 import { mountRemotePanel } from './ui/remotepanel.js';
-import { configureRemote, remoteForeground, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow } from './remotehost.js';
+import { configureRemote, remoteForeground, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch } from './remotehost.js';
 import { makeDriveMedia } from './drivemedia.js';
 import { DRIVE_FOLDER_MIME } from './gdrivepub.js';
 // the overt peek (v1.3.0): the tablet's one capture (peek.js) and the phone's viewer, both wired below
-import { createPeekCapture, createPeekViewer } from './peek.js';
+import { createPeekCapture, createPeekViewer, createCallMedia } from './peek.js';
+// the live call (v1.3.0): its controller, its screens and its pure rules, wired below runRemoteCommand
+import { createCallSession } from './callsession.js';
+import { mountCallPanel } from './ui/callpanel.js';
+import { judgeRing, judgeCancel, callableDevices, callCapableRecords, endReasonText } from './calllogic.js';
 import { readPeekValue, peekClipType, peekKeepUntil } from './peeklogic.js';
 import {
   MEDIA_ANSWER_WAIT_MS, MEDIA_DECODE_WAIT_MS, mediaRefusal, mediaFirstAnswer, mediaLoadedPhase, mediaShownKind, mediaCardView, mediaPhaseOn,
   mediaCardFocus
 } from './medialogic.js';
 import { getAccessToken, invalidateToken } from './gauth.js';
+// Phase 2 (v1.3.0, §14.3): the location read, the device-admin screen-off and the wake relay
+import { LOC_TAG, LOC_PREFIX, locateAckCode, locationBannerText, decodePoint, pointToken } from './locationlogic.js';
+import { readLocationPoint, listLocationHistory, sweepLocationPoints } from './locationsession.js';
+import { WAKE_URL_KEY, WAKE_SECRET_KEY, readWakeSettings, validWakeUrl, validWakeSecret } from './wakesettings.js';
+import { CALL_STUN_KEY, callIceServers, readCallStun } from './callstun.js';
+import { ACCOUNT } from './settings.js';
+import { isNative as onNativePlatform, httpRequest, adminStatus, adminRequest, screenOff, locationPermission, locationRead,
+  openExternal, locationRequest, notifyPermission, setExitHold } from './platform.js';
 import {
   commandGate, evalRemoteLock, remoteLockRecord, remoteLockStarted, armedAfterRest, countdownText, clockText,
   overlayResume, cardHoldPlan, transportPlan, siteReturnPlan, fixedVolumeRefuses, dimLevel, ringLeftover
@@ -1087,6 +1099,7 @@ function hideIdlePrompt() {
 let idleSwallowGesture = false;
 
 function onUserInput(e) {
+  remoteTouch(); // R6: a touch keeps the tablet on the faster poll (remotehost.remoteTouch)
   const answeredPrompt = idlePromptAt > 0;
   idleLastInputAt = Date.now();
   idleParkedAt = 0; // v1.0.57: somebody IS here — the video is no longer app-parked
@@ -1864,7 +1877,7 @@ function registerViews() {
     // (home then falls back to the flat video grid).
     // v1.0.7: every home entry also refreshes content (3-min throttle in shouldSync)
     // and re-offers a pending update (6h check throttle; asked once per session).
-    onEnter: () => { renderHome(); homeEntryRefresh(); }
+    onEnter: () => { renderHome(); homeEntryRefresh(); callHomeEntered(); }
   });
   // v1.0.32: onEnter fires on BACK-restores too (nav.transition), so returning from a
   // video re-renders the page the child left — the tile they just watched must show its
@@ -2556,6 +2569,7 @@ async function openSiteForKid(rec) {
   await armScheduledLock();
   idleLastInputAt = Date.now();
   peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
+  callCovered(); // ...and it covers the call's screen: a call that is on ends with it (C1)
   const ok = await openSiteViewer({
     url: rec.url, rules: siteRulePayload(), title: rec.title || '', parentMode: false
   });
@@ -2622,6 +2636,7 @@ async function openLockedSite(url) {
   await armScheduledLock();
   idleLastInputAt = Date.now();
   peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
+  callCovered(); // ...and it covers the call's screen: a call that is on ends with it (C1)
   const ok = await openSiteViewer({ url, rules, title: siteHostLabel(url), parentMode: false, locked: true });
   if (ok) { siteViewerOpen = true; lockCandidateSiteUrl = url; }
   return !!ok;
@@ -2636,6 +2651,7 @@ async function reopenForKid(url) {
   await loadSiteEntries();           // the rule was just written; open with it in hand
   idleLastInputAt = Date.now();
   peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
+  callCovered(); // ...and it covers the call's screen: a call that is on ends with it (C1)
   const ok = await openSiteViewer({ url, rules: siteRulePayload(), title: '', parentMode: false });
   if (ok) siteViewerOpen = true;
 }
@@ -2736,6 +2752,7 @@ async function openLockedSiteOrPlain(url) {
   if (containState.active && containState.mode === 'site') return openLockedSite(url);
   await loadSiteEntries();
   peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
+  callCovered(); // ...and it covers the call's screen: a call that is on ends with it (C1)
   const ok = await openSiteViewer({ url, rules: siteRulePayload(), title: siteHostLabel(url), parentMode: false });
   if (ok) { siteViewerOpen = true; lockCandidateSiteUrl = url; }
   return !!ok;
@@ -2748,6 +2765,7 @@ async function openSiteForParent(url, title) {
     return;
   }
   peekCapture.onCovered(); // a website over the app covers the banner: a running peek ends (peek.js: covered)
+  callCovered(); // ...and it covers the call's screen: a call that is on ends with it (C1)
   const ok = await openSiteViewer({ url, rules: siteRulePayload(), title: title || '', parentMode: true });
   if (ok) siteViewerOpen = true;
 }
@@ -6264,10 +6282,19 @@ async function deleteCustomFolderFlow(cf) {
  * listing is reported, NEVER treated as an empty folder — that mistake is what deleted
  * families' libraries in the sheet era (interpretSheetResponse doctrine).
  */
-async function importDriveFolder(scope, driveFolderId, { folder = null, first = true, onNote = null } = {}) {
+// profileId: the profile the walk FILLS. The open one for a paste or a refresh; the target of a
+// links import, which may be another profile. Its deny sets and its un-deny are its own.
+// v1.3.0, for a links import's folder line (every other caller passes none of these):
+//  - tree: the walk the import already listed before its ONE denied question;
+//  - listAnswer: that question's answer for THIS walk — a Set of the removed keys the parent
+//    said yes to (empty for a no). Given, this walk asks NOTHING (one question per list);
+//  - refileLoose: false — a links walk never pulls a song out of the loose list;
+//  - skipKeys: the list's `# הוסר` keys — not added, not asked about, no tombstone written.
+async function importDriveFolder(scope, driveFolderId, { folder = null, first = true, onNote = null, profileId = activeProfileId,
+  tree: given = null, listAnswer = null, refileLoose = true, skipKeys = null } = {}) {
   const { fetchDriveFolderTree } = await import('./gdrivepub.js');
   const cls = await import('./classify.js');
-  const tree = await fetchDriveFolderTree(driveFolderId, {
+  const tree = given || await fetchDriveFolderTree(driveFolderId, {
     onProgress: (done, seen) => { if (onNote) try { onNote(done, seen); } catch {} }
   });
   if (!tree.ok) return { ok: false, message: driveFolderOutcome({ ok: false }), added: 0 };
@@ -6275,13 +6302,21 @@ async function importDriveFolder(scope, driveFolderId, { folder = null, first = 
   // v1.0.94 — `let`: the library as this walk sees it, read ONCE (the re-file below decides
   // from it; every move is re-checked against the live record when written — placeVideos)
   let index = await db.loadMergeIndex(scope);
-  const denySet = await db.loadDenySet(scope);
+  // both scopes of that profile, as applyLinksPlan reads them (a tombstone can sit in either)
+  const ownScopes = [...new Set([scope, profileId ? db.profScope(profileId) : null])].filter(Boolean);
+  const denyNow = async () => {
+    const out = new Set();
+    for (const sc of ownScopes) for (const k of await db.loadDenySet(sc)) out.add(k);
+    return out;
+  };
+  const denySet = await denyNow();
   const existingFolders = await db.listCustomFolders(scope);
   let plan = planDriveTreeImport({
     folders: tree.folders,
     existingFolders,
     existingKeys: new Set(index.keys()),
     denyKeys: denySet,
+    skipKeys,
     rootId: driveFolderId,
     // the icon URL gives a real mimeType keylessly; the filename is the fallback
     mediaKindOf: (f) => cls.mediaKindFromMime(f.mimeType) || cls.mediaKindFromName(f.name)
@@ -6299,15 +6334,22 @@ async function importDriveFolder(scope, driveFolderId, { folder = null, first = 
   if (plan.deniedKeys && plan.deniedKeys.length && first) {
     const { deniedReAddPrompt } = await import('./plan.js');
     const q = deniedReAddPrompt({ denied: true, exists: false, source: 'drive-folder', count: plan.deniedKeys.length });
-    if (q.ask && await confirmKid({ emoji: q.emoji, title: q.title, text: q.text, ok: q.ok, cancel: q.cancel })) {
-      const scopes = [...new Set([scope, activeProfileId ? db.profScope(activeProfileId) : null])].filter(Boolean);
-      for (const key of plan.deniedKeys) for (const sc of scopes) await db.unDeny(sc, key);
+    // v1.3.0 — a links import asked ONCE for its whole list; its answer comes in as
+    // listAnswer and this walk raises no dialog of its own (one question per list).
+    const yes = listAnswer ? listAnswer.size > 0
+      : (q.ask && await confirmKid({ emoji: q.emoji, title: q.title, text: q.text, ok: q.ok, cancel: q.cancel }));
+    if (yes) {
+      for (const key of plan.deniedKeys) {
+        if (listAnswer && !listAnswer.has(key)) continue; // only what the parent said yes to
+        for (const sc of ownScopes) await db.unDeny(sc, key);
+      }
       index = await db.loadMergeIndex(scope);
       plan = planDriveTreeImport({
         folders: tree.folders,
         existingFolders: await db.listCustomFolders(scope),
         existingKeys: new Set(index.keys()),
-        denyKeys: await db.loadDenySet(scope),
+        denyKeys: await denyNow(),
+        skipKeys,
         rootId: driveFolderId,
         mediaKindOf: (f) => cls.mediaKindFromMime(f.mimeType) || cls.mediaKindFromName(f.name)
       });
@@ -6390,11 +6432,11 @@ async function importDriveFolder(scope, driveFolderId, { folder = null, first = 
     // first version wrote whole snapshots back, stamped NOW, so they won on every device).
     const moves = planDriveRefile({
       keys: node.existingKeys || [], targetFolderId: target.folderId,
-      recordsByKey: index, rowsById: rowsNow, first
+      recordsByKey: index, rowsById: rowsNow, refileLoose, first
     });
     if (moves.length) {
       const moved = await db.placeVideos(scope, moves, {
-        accept: (cur) => refileEligible(cur, { targetFolderId: target.folderId, rowsById: rowsNow, first })
+        accept: (cur) => refileEligible(cur, { targetFolderId: target.folderId, rowsById: rowsNow, refileLoose, first })
       });
       restored += moved.length;
       if (moved.length) await stampSynced(target.folderId);
@@ -6433,8 +6475,17 @@ async function importDriveFolder(scope, driveFolderId, { folder = null, first = 
     // that back, a lost update now visible on every device since rows travel.
     if (rootId) await stampSynced(rootId);
   }
+  // v1.3.0 — what this walk SAW, for the links export (linksfile.driveFolderExportPlan): a
+  // device-local meta row that never travels. This root's record is REPLACED, so a file that
+  // left the tree loses its stamp; a truncated walk records nothing. Best-effort: a failed
+  // write leaves the previous walk's record, as stale as that walk (a stated bound).
+  try {
+    const { driveWalkMetaKey, driveWalkRecord } = await import('./linksfile.js');
+    await db.patchMeta(driveWalkMetaKey(scope), { [driveFolderId]: driveWalkRecord(plan, { truncated: tree.truncated }) });
+  } catch {}
   return {
     ok: true, added: plan.added, restored, folderId: rootFolderId,
+    truncated: !!tree.truncated, partial: !!tree.partial, skippedDenied: plan.skipped.denied | 0,
     message: driveFolderOutcome({
       ok: true, added: plan.added, skipped: plan.skipped, first, restored,
       folders: plan.folders.filter((n) => !n.isRoot || n.add.length).length,
@@ -8079,8 +8130,9 @@ async function buildLinksExport(list) {
     const version = await (await import('./update.js')).currentVersion().catch(() => '');
     const parts = [];
     for (const prof of list) {
-      const { subscriptions, channelMeta, videos } = await lf.collectLinksExport(prof.id);
-      parts.push({ profileName: prof.name || '', subscriptions, channelMeta, videos });
+      const { subscriptions, channelMeta, videos, folders, denied } = await lf.collectLinksExport(prof.id);
+      // folders: a Drive-imported tree travels as ONE link, not one line per song
+      parts.push({ profileName: prof.name || '', subscriptions, channelMeta, videos, folders, denied });
     }
     return lf.serializeLinksExport({ profiles: parts, appVersion: version || '' });
   });
@@ -8118,7 +8170,7 @@ async function linksCopy() {
   let built;
   try { built = await buildLinksExport(list); }
   catch { linksMsg('ההעתקה נכשלה — נסו שוב', 'err'); return; }
-  if (!(built.counts.channels + built.counts.playlists + built.counts.videos)) {
+  if (!(built.counts.channels + built.counts.playlists + built.counts.videos + (built.counts.folders | 0))) {
     linksMsg(linksCopyOutcome({ how: 'nothing' }).text, 'err');
     return;
   }
@@ -8152,7 +8204,7 @@ async function linksExport() {
   try { built = await buildLinksExport(list); }
   catch { linksMsg('הייצוא נכשל — נסו שוב', 'err'); return; }
 
-  const totalRows = built.counts.channels + built.counts.playlists + built.counts.videos;
+  const totalRows = built.counts.channels + built.counts.playlists + built.counts.videos + (built.counts.folders | 0);
   if (!totalRows) {
     const r = linksExportOutcome({ delivery: 'nothing' });
     linksMsg(r.text, 'err');
@@ -8317,14 +8369,35 @@ async function linksImportFromText(text) {
   // tombstones. A channel's removed backlog is a different question and reaches
   // offerDeniedRestore on its own — asking in both places is the "asked twice" bug.
   const { deniedReAddPrompt } = await import('./plan.js');
-  const hitsOf = new Map();
+  // v1.3.0 — the Drive FOLDER lines share that one question: every line is LISTED first
+  // (nothing written) and the files its walk finds removed before are asked about together
+  // with the video rows' — each against its own target's tombstones. At most
+  // LINKS_FOLDER_IMPORT_MAX lines and LINKS_FOLDER_FILES_MAX listed files per import
+  // (linksfile.listLinksFolderWalks); the rest are refused or stopped, and said.
   for (const t of targets) {
-    const deny = new Set([
+    t.deny = new Set([
       ...(await db.loadDenySet(t.scope)),
       ...(await db.loadDenySet(db.profScope(t.profileId)))
     ]);
-    hitsOf.set(t, t.plan.videos.filter((v) => deny.has(v.key)).map((v) => v.key));
+    t.folders = t.plan.folders || [];
+    t.have = new Set((await db.listCustomFolders(t.scope)).map((f) => f && f.driveFolderId).filter(Boolean));
+    t.removed = new Set(t.plan.removedKeys || []);
   }
+  const listing = targets.some((t) => t.folders.length)
+    ? await withChannelWait('importing', {}, async () => {
+      const { fetchDriveFolderTree } = await import('./gdrivepub.js');
+      const cls = await import('./classify.js');
+      return lf.listLinksFolderWalks(targets, {
+        fetchTree: (id) => fetchDriveFolderTree(id),
+        deniedOf: (tree, t, f) => planDriveTreeImport({
+          folders: tree.folders, denyKeys: t.deny, skipKeys: t.removed, rootId: f.driveFolderId,
+          mediaKindOf: (x) => cls.mediaKindFromMime(x.mimeType) || cls.mediaKindFromName(x.name)
+        }).deniedKeys
+      });
+    })
+    : targets.map(() => ({ walks: [], existed: 0, refused: 0, failed: 0, stopped: 0 }));
+  const hitsOf = new Map();
+  targets.forEach((t, i) => hitsOf.set(t, lf.linksDeniedHits({ videos: t.plan.videos, deny: t.deny, walks: listing[i].walks })));
   const hits = [...hitsOf.values()].flat();
   let revive = false;
   if (hits.length) {
@@ -8341,6 +8414,22 @@ async function linksImportFromText(text) {
         reviveKeys: new Set(revive ? hitsOf.get(t) : []),
         resolveRef: async (ref) => (await import('./yt.js')).resolveChannelRef(ref, key)
       });
+      // Drive FOLDER lines: the plan only CARRIES them (applyLinksPlan never touches the
+      // network). Each listed line takes the SAME path as pasting the folder link —
+      // importDriveFolder with first: true — into this target's library, over the tree it was
+      // listed with and under the list's ONE answer (listAnswer: it raises no dialog of its
+      // own), never re-filing a song out of the loose list, and skipping the `# הוסר` keys.
+      // A folder already here counts as existing; one that fails, is cut short, is refused or
+      // is stopped is counted and SAID (linksfile.walkLinksFolders).
+      const walked = await lf.walkLinksFolders(listing[targets.indexOf(t)], {
+        answer: new Set(revive ? hitsOf.get(t) : []),
+        walk: (w, yes) => importDriveFolder(t.scope, w.folder.driveFolderId, {
+          first: true, profileId: t.profileId, tree: w.tree, listAnswer: yes, refileLoose: false, skipKeys: t.removed
+        })
+      });
+      res.existed = (res.existed | 0) + walked.existed;
+      for (const k of ['folders', 'folderFiles', 'foldersFailed', 'foldersTruncated', 'foldersPartial',
+        'folderSkippedDenied', 'foldersStopped', 'foldersRefused']) res[k] = walked[k];
       results.push({ name: t.name, created: t.create, active: t.profileId === activeProfileId, res });
     }
   });
@@ -8357,7 +8446,7 @@ async function linksImportFromText(text) {
     if (touchesActive) backgrounded = !(await waitWithValve(refreshAfterAdd({ parent: true, wait: true })));
     try { pending = touchesActive ? await pendingTotal() : 0; } catch { pending = 0; }
     await loadGiftStates();
-    await Promise.all([refreshChannelsList(), refreshPendingList(), refreshParentList(), refreshLinksProfiles()]);
+    await Promise.all([refreshChannelsList(), refreshPendingList(), refreshParentList(), refreshLinksProfiles(), refreshFoldersList()]);
     renderHome();
     maybeSchedulePush();
   });
@@ -8369,7 +8458,7 @@ async function linksImportFromText(text) {
   } else {
     const res = results[0] && results[0].res;
     msg = linksImportOutcome({ ...res, pending, invalid: parsed.counts.invalid });
-    ok = !!(res && (res.channels + res.playlists + res.videos));
+    ok = !!(res && (res.channels + res.playlists + res.videos + (res.folders | 0)));
   }
   linksMsg(backgrounded ? msg + ' · הסנכרון ממשיך ברקע' : msg, ok ? 'ok' : 'err');
   await refreshGateDot();
@@ -9624,6 +9713,7 @@ function wire() {
     // TV (no sensor, landscape by construction) — then nothing is touched.
     const entering = !!(document.fullscreenElement || document.webkitFullscreenElement);
     if (entering) peekCapture.onCovered(); // a full-screen video covers the banner: a running peek ends
+    if (entering) callCovered(); // …and covers the call's screen: a call that is on ends with it (C1)
     const want = fullscreenOrientation({ fullscreen: entering,
       tv: document.documentElement.classList.contains('tv') });
     if (want) setOrientation(want).catch(() => {});
@@ -10378,7 +10468,7 @@ let remoteRingRestore = null;  // the volume to put back after "find the tablet"
 let remoteRingSeq = 0;         // bumped by every ring: a stop that waited on the bridge knows a new ring began
 let remoteSiteBack = null;     // { url, view, pid } — the website a card had to close, to reopen when the last card is gone
 let remoteHeldKey = null;      // the video a card (message / siren) paused, to carry on when the card is gone
-const remoteHolds = new Set(); // which cards hold it right now: 'msg' | 'ring' | 'media'
+const remoteHolds = new Set(); // which cards hold it right now: 'msg' | 'ring' | 'media' | 'call'
 let remoteMediaCard = null;    // the recorded message on screen now: { info, auto, phase, el, url, gone }
 let remoteMediaSeq = 0;        // bumped by every `media` command: an older recording never comes up over a newer one
 let remoteMediaPick = null;    // (the parent's side) the answer owed to the picker a parent is in
@@ -10431,6 +10521,9 @@ async function remoteGateState() {
     // …and the siren's card: nothing starts a video, or changes the screen under it, while
     // the volume is held at full — it ends by itself within a minute. (A MESSAGE is not
     // "busy": it waits for a child who may not be there, and must not lock the phone out.)
+    // (A CALL is not "busy" either: its own 'cancel' is a 'call' verb, and a busy screen refuses every
+    // 'call' verb, so the caller could not take its ring back. A video started under a call is stopped
+    // by remoteVideoStarted, which holds it for the call's card as it does for the siren's.)
     busy: view === 'loading' || isModalOpen() || remoteHolds.has('ring'),
     locked,
     hasProfile: !!activeProfileId
@@ -10464,6 +10557,9 @@ async function runRemoteCommand(cmd) {
     case 'media': return remoteMedia(x.file, x.auto === true);
     case 'profile': return remoteSwitchProfile(x.id);
     case 'peek': return remotePeekCommand(cmd); // the overt peek: judged in peek.js, never gated by a lock
+    case 'locate': return remoteLocate(x); // one location point: judged by locationlogic.judgeLocate
+    case 'screen': return remoteScreenOff(x); // the device admin's screen-off
+    case 'call': return remoteCallCommand(x); // the live call: judged by calllogic before any ring is shown
     default: return { ok: false, code: 'unsupported' };
   }
 }
@@ -10722,13 +10818,15 @@ function remoteHoldVideo(why) {
  * started it. ONE SOUND: a recorded message under way stops for it. And ⚠️ UNDER THE
  * SIREN NOTHING PLAYS: the level is at 100 for the siren alone, so the video waits again
  * and carries on when the siren is over, like the one that was playing when it began.
+ * UNDER A CALL NOTHING PLAYS either (C5): a call's ring and its live call are cards too, and a
+ * video under one would sound over the call's own audio.
  * This is the BACKSTOP behind every door that can start a video with no card in the way
  * (a headset key, the notification's ▶, a play nudge, the countdown): the known doors are
  * shut where they are, and this is what holds for the one nobody thought of.
  */
 function remoteVideoStarted() {
   pauseRemoteMedia();
-  if (!remoteHolds.has('ring') || !currentWatch || !isPlayerLive()) return;
+  if (!(remoteHolds.has('ring') || remoteHolds.has('call')) || !currentWatch || !isPlayerLive()) return;
   remoteHeldKey = currentWatch.key;
   pauseCurrent();
 }
@@ -10858,7 +10956,9 @@ const driveMedia = makeDriveMedia({
   // (db.getMeta) — and the sweep then removes nothing at all.
   protectedIds: async () => { const m = await db.getMeta('drive'); return m && m.dbFileId ? [m.dbFileId] : []; },
   // the clips folder's type, named once (gdrivepub) and handed in: the peek's pure rules never name it
-  folderMime: DRIVE_FOLDER_MIME
+  folderMime: DRIVE_FOLDER_MIME,
+  // the location points (§14.3): their own tag and name prefix, checked by the door itself
+  sealedKinds: { [LOC_TAG]: LOC_PREFIX }
 });
 
 /* ---- the overt peek (v1.3.0) — docs/REMOTE_CONTROL.md §14.2 ----
@@ -10871,6 +10971,8 @@ const driveMedia = makeDriveMedia({
 let peekPicture = null; // the phone panel's <video> setter (peekPanelDeps → bindPicture)
 const peekCapture = createPeekCapture({
   foreground: () => !document.hidden && !inPipMode,
+  // a call on this device holds the lens: a peek opened beside it would be a second camera (C8)
+  callActive: () => callActive(),
   covered: async () => siteViewerOpen || !!document.fullscreenElement,
   permitted: async () => { const p = await mediaPermissions(); return p.camera === true && p.microphone === true; },
   readGrants: () => mediaPermissions(),
@@ -10880,6 +10982,8 @@ const peekCapture = createPeekCapture({
   sigRemove: (session, k) => { const r = remoteNow(); if (r) r.sigRemove(session, k); },
   clipSeal: (bytes, name) => { const r = remoteNow(); return r ? r.clipSeal(bytes, name) : null; },
   uploadClip: (sealed, name) => driveMedia.uploadClip(sealed, name),
+  // a clip still on its way to Drive holds the PiP close open (see KidsNativePlugin.setExitHold)
+  holdExit: (on) => setExitHold(on),
   onState: () => { remoteStatusChanged(); if (typeof remotePanelRefresh === 'function') remotePanelRefresh(); }
 });
 const peekViewer = createPeekViewer({
@@ -10902,10 +11006,518 @@ async function remotePeekCommand(cmd) {
   return { ok: r.ok === true, code: r.code || 'error' };
 }
 
+/* ---- the live call (v1.3.0) — docs/REMOTE_CONTROL.md §14.4 ----
+ * ONE call session per process (callsession.js: every decision is calllogic's, every effect is
+ * handed in here), built lazily once the engine exists. The lens and the peer link are peek.js's
+ * (createCallMedia, page defaults); this block names no capture API. Calls are ON by default. A
+ * parent's switch on THIS device (the remote tab's row, behind the parent code) turns them OFF, and
+ * that choice is kept in prefs. A device whose switch is off neither rings nor is rung. A ring is
+ * judged first (calllogic.judgeRing) and its refusal is the command's answer; the lens opens on the
+ * callee only after the child's tap. */
+/** The parent's OFF switch for calls on this device, in its own preferences ('1' = off). Unset = ON. */
+const CALL_OFF_KEY = 'remote.call.off';
+/** How long the caller waits for the callee's receipt of a ring (its judge's answer). */
+const CALL_ACK_WAIT_MS = 12000;
+/** How often the home call button reads the family's registry again while the home screen is up. The
+ *  picker reads fresh on each tap, so this only decides how soon a new device shows the button: a
+ *  tablet that sits on its home screen all day must not read the registry every 30 s (quota). */
+const CALL_HOME_EVERY_MS = 5 * 60 * 1000;
+let callsOn = true;
+/** The family's experiment switch for calls OUTSIDE the home network (callstun.js, REMOTE_CONTROL.md §14.4): a SYNCED
+ *  ACCOUNT setting, read into memory because the peer link is built synchronously and reads this value. OFF until the
+ *  family turns it on; a read that fails is OFF (the home network only). */
+let callStun = false;
+let callMedia = null;   // peek.js createCallMedia — the lens and the peer link
+let callUi = null;      // ui/callpanel.js — mounted once
+let callSession = null; // callsession.js — null until the engine exists
+let callAckWait = null; // the receipt wait of a ring in flight (C10): its AbortController, stopped when the card closes
+
+function callMediaNow() {
+  if (!callMedia) { try { callMedia = createCallMedia({ doc: document, iceServers: () => callIceServers(callStun) }); } catch { callMedia = null; } }
+  return callMedia;
+}
+const callOnTv = () => document.documentElement.classList.contains('tv');
+function callHasCamera() {
+  const m = callMediaNow();
+  try { return !!m && m.supported() === true; } catch { return false; }
+}
+
+/**
+ * The callee's facts for calllogic.judgeRing. ASYNC: the camera and microphone grants are read
+ * here, and read again at the tap (callsession's accept — C7). The call's OWN card hold is not
+ * "busy": the ring being judged is the one that raised it (C4).
+ */
+async function callStatus() {
+  const p = await mediaPermissions();
+  return {
+    native: callOnTv(),
+    on: callsOn,
+    hasCamera: callHasCamera(),
+    foreground: !document.hidden && !inPipMode,
+    busy: peekCapture.state() === 'capturing' || [...remoteHolds].some((h) => h !== 'call') || callActive() || isModalOpen(),
+    permitted: p.camera === true && p.microphone === true
+  };
+}
+
+/** A call's activity-log line (calllogic.callLogLine) → the engine's activity log. */
+function callLog(line) {
+  if (!line) return;
+  try { const r = remoteNow(); if (r) r.noteAudit({ dir: 'in', t: 'call', ok: true, code: String(line) }); } catch { /* a log line */ }
+  try { remoteStatusChanged(); } catch { /* a status nudge */ }
+}
+
+/** The `call` command to another device AND its answer: the callee's judge code on a refusal. */
+async function callSend(to, type, value) {
+  const r = remoteNow();
+  if (!r) return { ok: false, code: 'error' };
+  const sent = await r.send(to, type, value);
+  if (!sent || sent.ok !== true) return { ok: false, code: 'write' };
+  if (value && value.action === 'cancel') return { ok: true, code: 'ok' };
+  // READ for it (remote.js pollAck): a tablet that rings another watches nothing, so the
+  // receipt never comes through a stream. 'no-ack' only after the deadline, in the foreground.
+  // The wait stops with the card (abortCallAckWait, C10): no read goes on for a screen that is gone.
+  const wait = new AbortController();
+  callAckWait = wait;
+  let ack = null;
+  try { ack = await r.pollAck(sent.cmdId, CALL_ACK_WAIT_MS, wait.signal); } finally { if (callAckWait === wait) callAckWait = null; }
+  if (!ack) return { ok: false, code: document.hidden ? 'background' : 'no-ack' };
+  return ack.ok === true ? { ok: true, code: 'ok' } : { ok: false, code: ack.code || 'error' };
+}
+
+/** The call's card closed: a receipt wait still going for a ring stops at once (C10) — no read goes
+ *  on for a screen nobody is looking at. (One ring at a time: callActive gates the next.) */
+function abortCallAckWait() {
+  const w = callAckWait;
+  callAckWait = null;
+  if (w) w.abort();
+}
+
+/** The call screens, mounted once; their taps reach the session that exists at tap time. */
+function callUiNow() {
+  if (callUi) return callUi;
+  const s = () => callSession;
+  callUi = mountCallPanel(document, {
+    onAccept: () => { if (s()) s().accept().catch(() => {}); },
+    onDecline: () => { if (s()) s().decline().catch(() => {}); },
+    onHangup: () => { if (s()) s().hangup('hangup').catch(() => {}); },
+    onChat: (text) => { if (s()) s().sendChat(text); },
+    onReaction: (emoji) => { if (s()) s().sendReaction(emoji); },
+    onFilter: (name) => { if (s()) s().setFilter(name); },
+    onPick: (deviceId) => { callDial(deviceId).catch(() => {}); }
+  });
+  return callUi;
+}
+
+/** The one call session — created the first time the engine exists, never before. */
+function callSessionNow() {
+  if (callSession) return callSession;
+  if (!remoteNow()) return null;
+  const media = callMediaNow();
+  const panel = callUiNow();
+  if (!media || !panel) return null;
+  // the call's screen is a CARD: every end hides it through hideCall, and that is where the video
+  // held under it is released (C4) and a receipt wait still going for it is stopped (C10). The
+  // panel's API is closures only, so a copy of it is exact.
+  const ui = { ...panel, hideCall: () => { panel.hideCall(); remoteReleaseVideo('call'); abortCallAckWait(); } };
+  callSession = createCallSession({
+    media,
+    sig: {
+      put: (session, k, v) => { const r = remoteNow(); return r ? r.sigPut(session, k, v) : { ok: false, error: 'offline' }; },
+      get: (session, k) => { const r = remoteNow(); return r ? r.sigGet(session, k) : { ok: false, error: 'offline' }; },
+      remove: (session, k) => { const r = remoteNow(); if (r) r.sigRemove(session, k); }
+    },
+    send: callSend,
+    clock: { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id) },
+    log: callLog,
+    ui,
+    status: callStatus,
+    selfName: () => { const r = remoteNow(); return r ? r.state().name : ''; },
+    random: (n) => crypto.getRandomValues(new Uint8Array(n))
+  });
+  return callSession;
+}
+
+/** Whether a call is ringing (either way), connecting or live. */
+function callActive() {
+  const st = callSession ? callSession.snapshot().state : 'idle';
+  return st !== 'idle' && st !== 'ended';
+}
+
+/** A screen that covers the app (a fullscreen video, a site viewer) hides the call's screen: a call that
+ *  is on ends with that reason — the other side reads it — rather than running unseen (C1). */
+function callCovered() {
+  if (callActive()) callSession.hangup('covered').catch(() => {});
+}
+
+/** The phone's `call` command, judged on THIS device. A refusal is an answer, never a throw. */
+async function remoteCallCommand(x) {
+  try {
+    if (x.action === 'ring') {
+      const judged = judgeRing(await callStatus());
+      if (judged) return { ok: false, code: judged };
+      const s = callSessionNow();
+      if (!s) return { ok: false, code: 'native' };
+      // the ring is a CARD (C4), raised as the siren and the message raise theirs: what the child has
+      // open is closed, a fullscreen video is left, and the video waits under it. A ring that does not
+      // come up releases its hold here; a call that does is released when it ends (the hideCall wrapper)
+      await remoteCloseSiteForCard();
+      exitAnyFullscreen();
+      remoteHoldVideo('call');
+      let code = 'error';
+      try {
+        code = await s.ringIn({ session: x.session, name: x.name });
+      } finally {
+        if (code !== null && !callActive()) remoteReleaseVideo('call');
+      }
+      return code === null ? { ok: true, code: 'ok' } : { ok: false, code };
+    }
+    if (x.action === 'cancel') {
+      const snap = callSession ? callSession.snapshot() : null;
+      const judged = judgeCancel({ ringing: !!snap && snap.role === 'callee' && snap.state === 'ringing-in' && snap.session === x.session });
+      if (judged) return { ok: false, code: judged };
+      const code = callSession.cancelRing(x.session);
+      return code === null ? { ok: true, code: 'ok' } : { ok: false, code };
+    }
+    return { ok: false, code: 'bad' };
+  } catch {
+    return { ok: false, code: 'error' };
+  }
+}
+
+/** The picker's choice: dial it. A call that did not start says why, in the family's words. */
+async function callDial(deviceId) {
+  const s = callSessionNow();
+  if (!s || !callsOn) return;
+  const rec = callDeviceList().find((d) => d && d.id === deviceId);
+  // the caller's call screen is a CARD too (C4): what the child has open is closed, a fullscreen video is
+  // left and the video waits under it. Only when this dial raises it: a call already on keeps its own hold
+  const raise = !callActive();
+  if (raise) {
+    await remoteCloseSiteForCard();
+    exitAnyFullscreen();
+    remoteHoldVideo('call');
+  }
+  let r = { ok: false, code: 'error' };
+  try {
+    r = await s.dial({ deviceId, name: rec && rec.rec ? rec.rec.name : '' });
+  } finally {
+    // a dial that does not start releases what it raised; a call that does is released when it ends
+    if (raise && !(r && r.ok === true) && !callActive()) remoteReleaseVideo('call');
+  }
+  if (r && r.ok !== true) toast(endReasonText(r.code), 'err');
+}
+
+/** The registry as the last one-shot read found it (memory only; null = never read). */
+let callDevicesRead = null;
+
+/** The family's devices: the watched view when this device watches, else the last one-shot read. */
+function callDeviceList() {
+  try {
+    const r = remoteNow();
+    const watched = r ? r.listDevices() : [];
+    // only the devices a call can be offered to (1.3.0 on): an older tablet is neither listed nor counted (C9)
+    if (watched.length) return callCapableRecords(watched);
+    return callCapableRecords(Array.isArray(callDevicesRead) ? callDevicesRead : []);
+  } catch { return []; }
+}
+
+/** ONE read of the registry (remote.js readDevicesOnce: a GET, no watch, no lease, no write) —
+ *  only while calls are on here, the home screen is up and the app is in the foreground. */
+async function callReadDevices() {
+  if (!callsOn || document.hidden || inPipMode || !nav.isActive('gallery')) return;
+  try {
+    const r = remoteNow();
+    const list = r ? await r.readDevicesOnce() : null;
+    if (Array.isArray(list)) callDevicesRead = list;
+  } catch { /* the last list stands */ }
+}
+
+/** Home entry (the gallery's onEnter): read the registry once, then paint the button. */
+function callHomeEntered() {
+  refreshCallHome();
+  callReadDevices().then(refreshCallHome, refreshCallHome);
+}
+function callSelfId() {
+  try { const r = remoteNow(); return r ? r.state().deviceId : null; } catch { return null; }
+}
+
+/** #home-call-btn: shown while calls are on here (the default), on a device with a camera that is not
+ *  a TV box, and while at least one other device can be called — a parent's device included. */
+function refreshCallHome() {
+  try {
+    const ui = callUiNow();
+    const visible = callsOn === true && !callOnTv() && callHasCamera()
+      && callableDevices(callDeviceList(), callSelfId()).length > 0;
+    ui.setHomeButton(visible);
+  } catch { /* the button stays as it was */ }
+}
+
+/** The home call button's tap: the picker of callable devices. */
+async function onHomeCallTap() {
+  if (!callsOn || callActive() || !callSessionNow()) return;
+  await callReadDevices(); // a fresh registry on each tap: who can be called NOW
+  refreshCallHome();
+  if (!callsOn || callActive()) return;
+  callUiNow().showPicker(callDeviceList(), callSelfId());
+}
+
+/** The camera and the microphone are asked the way the peek's grant is: the WebView's own request
+ *  (the call media's askGrants, which opens no lens and is not bounded by a camera's opening time),
+ *  then the system's grants READ through platform.mediaPermissions. → whether both are granted. Asked
+ *  by the calls switch turned ON, and by the remote tab's grant row (a parent's press, behind the code). */
+async function callAskGrants() {
+  const m = callMediaNow();
+  if (!m || callActive()) return false;
+  try { await m.askGrants(); } catch { /* the read below says what the system holds */ }
+  return callGrantsNow();
+}
+
+/** Whether the camera and the microphone are granted right now (null = the system could not be read). */
+async function callGrantsNow() {
+  try {
+    const g = await mediaPermissions();
+    return !!g && g.camera === true && g.microphone === true;
+  } catch {
+    return null;
+  }
+}
+
+/** The calls switch (the remote tab's row, behind the parent code). ON by default. Turning it OFF ends a
+ *  call that is up first ('off') and is kept in this device's preferences. Turning it ON from OFF asks the
+ *  camera and the microphone, and a refusal leaves it OFF. → the state. */
+async function setCallsOn(on) {
+  let want = on === true;
+  if (want && !callsOn) {
+    if (callOnTv() || !callHasCamera() || !(await callAskGrants())) want = false;
+  }
+  if (!want && callActive()) { try { await callSession.hangup('off'); } catch { /* ended */ } }
+  callsOn = want;
+  try { await prefSet(CALL_OFF_KEY, want ? '0' : '1'); } catch { /* memory holds it for this run */ }
+  refreshCallHome();
+  try { remoteStatusChanged(); } catch { /* a status nudge */ }
+  return callsOn;
+}
+
+/** Reads the family's experiment switch into memory. A read that fails is OFF: the home network only. */
+async function refreshCallStun() {
+  try { callStun = readCallStun(await getSetting(ACCOUNT, CALL_STUN_KEY, 'off')); } catch { callStun = false; }
+  return callStun;
+}
+
+/** The family's switch, written as a synced setting: every device of the account reads it on its next settings write or
+ *  pull. → { ok, on }, where on is what this device holds now (unchanged when the write did not go through). */
+async function setCallStun(on) {
+  const want = on === true;
+  try { await putSetting(ACCOUNT, CALL_STUN_KEY, want ? 'on' : 'off'); } catch { return { ok: false, on: callStun }; }
+  callStun = want;
+  return { ok: true, on: callStun };
+}
+
+/** BACK while a call is ringing or up, or its screen is open: hang up, and the press is spent.
+ *  The picker open: close it. Otherwise the press is not the call's. */
+function callBack() {
+  try {
+    const panel = $('call-panel');
+    const panelOpen = !!panel && !panel.classList.contains('hidden');
+    if (callActive() || panelOpen) {
+      if (callSession) callSession.hangup('hangup').catch(() => {});
+      return true;
+    }
+    const picker = $('call-picker');
+    if (picker && !picker.classList.contains('hidden')) { callUiNow().hidePicker(); return true; }
+  } catch { /* not the call's press */ }
+  return false;
+}
+
+/** The app left the screen: a call ringing or up ends ('background'). */
+function callBackground() {
+  try { if (callActive()) callSession.hangup('background').catch(() => {}); } catch { /* ended */ }
+}
+
+/** What the status card says about calls here (remotelogic.readStatus: off | armed | ringing | live). */
+function callStatusWord() {
+  const st = callSession ? callSession.snapshot().state : 'idle';
+  if (st === 'ringing-in' || st === 'ringing-out') return 'ringing';
+  if (st === 'connecting' || st === 'live') return 'live';
+  return callsOn ? 'on' : 'off';
+}
+
+/** Boot: the calls switch (ON unless a parent turned it off), the home button and its quiet refresh. */
+function initCalls() {
+  try {
+    const btn = $('home-call-btn');
+    if (btn) btn.addEventListener('click', () => { onHomeCallTap().catch(() => {}); });
+    prefGet(CALL_OFF_KEY).then((v) => { callsOn = v !== '1'; }, () => {}).then(() => callHomeEntered());
+    // the family's experiment switch: read at boot, and again after every settings write or Drive pull (onSettingsWritten
+    // notifies after the store, never waits, and never fails a write)
+    refreshCallStun();
+    onSettingsWritten(() => { refreshCallStun(); });
+    // the registry is READ every 5 min (CALL_HOME_EVERY_MS) while the home screen is up in the foreground (callReadDevices
+    // gates it); in the background only the memory is looked at
+    setInterval(() => {
+      if (document.hidden) return;
+      callReadDevices().then(refreshCallHome, refreshCallHome);
+    }, CALL_HOME_EVERY_MS);
+  } catch { /* the app runs without calls */ }
+}
+
 /** The 30-day retention of the clips (peeklogic.PEEK_KEEP_MS): whichever device opens the app
  *  next sweeps them. Best effort and silent — with no Drive connection there is nothing to sweep. */
 function sweepPeekClips() {
   driveMedia.sweepClips(Date.now()).catch(() => {});
+}
+
+/* ---- the one-shot location read (v1.3.0) — docs/REMOTE_CONTROL.md §14.3 ----
+ * A PARENT'S SWITCH ON THIS DEVICE (behind the parent code, in the remote tab), OFF by default,
+ * kept in this device's own Preferences and never synced. The decisions are locationlogic.js's,
+ * the flows locationsession.js's; this block only hands them this device's I/O. The fix comes
+ * from the native bridge alone, and the permission is READ here, never asked for. */
+const LOC_ARMED_PREF = 'remote.loc.armed';
+let locArmed = false;
+let locBannerSeq = 0;
+
+/** Show or hide #loc-banner. 'done' stays a few seconds, then leaves by itself. */
+function showLocBanner(kind) {
+  const el = document.getElementById('loc-banner');
+  if (!el) return;
+  const my = ++locBannerSeq;
+  const text = locationBannerText(kind);
+  el.textContent = text;
+  el.hidden = !text;
+  if (text && kind === 'done') {
+    setTimeout(() => { if (my === locBannerSeq) { el.hidden = true; el.textContent = ''; } }, 4000);
+  }
+}
+
+/** Everything locationsession.js needs, as this device has it (its header is the contract). */
+function locationDeps() {
+  return {
+    native: () => !onNativePlatform, // a browser has no location bridge: refused as 'native'
+    armed: () => locArmed,
+    foreground: () => !document.hidden && !inPipMode,
+    permitted: async () => (await locationPermission()).granted === true,
+    // the banner must be SEEN: a video in fullscreen or an open site covers it (the peek's own rule),
+    // and so does a ringing or live call (the call banner sits above #loc-banner)
+    covered: () => siteViewerOpen || !!document.fullscreenElement || callActive(),
+    readFix: async () => {
+      const f = await locationRead();
+      if (!f) throw { code: 'error' };
+      if (f.error) throw { code: f.error }; // 'disabled' / 'timeout' / 'no-permission' reach the parent by name
+      return { lat: f.lat, lon: f.lon, acc: f.acc, at: Number.isFinite(f.at) ? f.at : Date.now(), src: f.src };
+    },
+    deviceName: () => { const r = remoteNow(); return r ? r.state().name : ''; },
+    // a save that ended after the answer ('queued'): its outcome in this tablet's own activity log
+    log: (e) => { const r = remoteNow(); if (r) r.noteAudit({ dir: 'in', t: 'locate', from: null, ok: e && e.ok === true, code: e && e.ok === true ? 'ok' : 'loc-error' }); },
+    rand: () => pointToken(globalThis.crypto.getRandomValues(new Uint8Array(32)), 8),
+    seal: (name, bytes) => { const r = remoteNow(); return r ? r.clipSeal(bytes, name) : null; },
+    uploadSealed: (args) => driveMedia.uploadSealedFile(args),
+    listSealed: async (args) => {
+      const r = await driveMedia.listSealedFiles(args);
+      if (!r || r.ok !== true) throw new Error('list');
+      return r.files;
+    },
+    downloadSealed: async (id) => { const r = await driveMedia.downloadSealedFile({ id }); return r && r.ok === true ? r.bytes : null; },
+    openSealed: async (name, bytes) => {
+      const r = remoteNow();
+      if (!r) return null;
+      const plain = await r.clipOpen(bytes, name);
+      return plain ? decodePoint(plain) : null;
+    },
+    // the drive door's own rule: a read that fails THROWS, and the sweep then removes nothing
+    protectedIds: async () => { const m = await db.getMeta('drive'); return m && m.dbFileId ? [m.dbFileId] : []; },
+    deleteSealed: (id) => driveMedia.deleteSealedFile({ tag: LOC_TAG, prefix: LOC_PREFIX, id }),
+    // the SERVER's clock, and only once THIS session measured it: null ⇒ the sweep deletes nothing
+    now: () => { const r = remoteNow(); return r && r.state().clock === true ? r.serverNow() : null; },
+    utcOffsetMin: () => -new Date().getTimezoneOffset(), // historyRows adds it to UTC
+    banner: (kind) => showLocBanner(kind)
+  };
+}
+
+/** The launch sweep of old points: it waits for the server's clock (measured shortly after the
+ *  engine comes forward), asking again on a FIXED schedule, and gives up for this launch after it. */
+const LOC_SWEEP_RETRY_MS = Object.freeze([5000, 15000, 40000]);
+function sweepLocationsAtLaunch(attempt = 0) {
+  sweepLocationPoints(locationDeps()).then((r) => {
+    if (r && r.code === 'clock' && attempt < LOC_SWEEP_RETRY_MS.length) {
+      setTimeout(() => sweepLocationsAtLaunch(attempt + 1), LOC_SWEEP_RETRY_MS[attempt]);
+    }
+  }, () => {});
+}
+
+/** The `locate` command: ONE point, judged on this device; a refusal travels as `loc-<code>`. */
+async function remoteLocate(x) {
+  if (!x || x.action !== 'now') return { ok: false, code: 'bad' };
+  const r = await readLocationPoint(locationDeps());
+  return r && r.ok === true ? { ok: true } : { ok: false, code: locateAckCode(r && r.code) };
+}
+
+/** The `screen` command: the device admin's lockNow. Without the admin right it says so. */
+async function remoteScreenOff(x) {
+  if (!x || x.action !== 'off') return { ok: false, code: 'bad' };
+  let r = null;
+  try { r = await screenOff(); } catch { r = null; }
+  if (r && r.ok === true) return { ok: true };
+  const err = r && r.error;
+  return { ok: false, code: err === 'noadmin' ? 'noadmin' : err === 'locked' ? 'locked' : 'error' };
+}
+
+/** The location switch on THIS device → the new state (the panel compares it with what it asked). */
+async function setLocArmed(on) {
+  if (on !== true) {
+    await prefSet(LOC_ARMED_PREF, '0');
+    locArmed = false;
+    return { armed: false };
+  }
+  // Arming is the ONE place the location grant is asked for: the parent's own press, behind the
+  // parent code. A refusal writes nothing and leaves the switch off. The read path never asks.
+  let grant = null;
+  try { grant = await locationRequest(); } catch { grant = null; }
+  if (!grant || grant.granted !== true) return { armed: false, refused: 'no-permission' };
+  await prefSet(LOC_ARMED_PREF, '1');
+  locArmed = true;
+  return { armed: true };
+}
+
+/** The wake relay's POST, through the native HTTP bridge (no CORS), handed back unchanged:
+ *  wakeclient reads the reply from `data` (or `body`). The secret is inside the signed request
+ *  only, and never part of a log line. */
+function wakePost(request) {
+  return httpRequest({ method: 'POST', url: request.url, headers: request.headers, body: request.body, responseType: 'text' });
+}
+
+/** The phone panel's location, device-admin and wake rows (remotepanel's contract). */
+function phase2PanelDeps() {
+  return {
+    location: {
+      armed: () => locArmed === true,
+      setArmed: (on) => setLocArmed(on),
+      history: () => listLocationHistory(locationDeps()),
+      open: (url) => (typeof url === 'string' && /^https:\/\//.test(url) ? openExternal(url) : Promise.resolve(false))
+    },
+    admin: {
+      status: async () => { try { return { active: (await adminStatus()).active === true }; } catch { return null; } },
+      request: async () => { try { return await adminRequest(); } catch { return { started: false }; } }
+    },
+    // the wake's notification grant (Android 13+): asked ONLY on a parent's press, never at launch
+    notify: {
+      request: async () => { const r = await notifyPermission(); return { granted: !!r && r.granted === true }; }
+    },
+    wake: {
+      settings: async () => readWakeSettings({
+        [WAKE_URL_KEY]: await getSetting(ACCOUNT, WAKE_URL_KEY, ''),
+        [WAKE_SECRET_KEY]: await getSetting(ACCOUNT, WAKE_SECRET_KEY, '')
+      }),
+      save: async (url, secret) => {
+        if (!validWakeUrl(url)) return { ok: false, code: 'bad-url' };
+        if (!validWakeSecret(secret)) return { ok: false, code: 'bad-secret' };
+        try {
+          await putSetting(ACCOUNT, WAKE_URL_KEY, url);
+          await putSetting(ACCOUNT, WAKE_SECRET_KEY, secret);
+        } catch { return { ok: false, code: 'write' }; }
+        return { ok: true };
+      }
+    }
+  };
 }
 
 /** Everything the phone's panel shows and drives for the peek: its viewer, this device's own
@@ -11056,8 +11668,9 @@ function paintRemoteMedia() {
 /** A recording plays only while its card can be SEEN, on top: under the siren the level is
  *  at 100, for the siren alone; under a written message nobody would see it play; and in
  *  the system's floating window the window shows the player alone — the card is under it,
- *  with a "close" nobody could press (review finding). */
-const remoteMediaCovered = () => remoteHolds.has('ring') || remoteHolds.has('msg') || inPipMode;
+ *  with a "close" nobody could press (review finding). Under a call its sound would be over the call's
+ *  own, and a call's card covers it the same way (C5). */
+const remoteMediaCovered = () => remoteHolds.has('ring') || remoteHolds.has('msg') || remoteHolds.has('call') || inPipMode;
 
 /** Play the message — from the start again once it ended — unless a card covers it (it
  *  then waits there with its button, and plays when a child asks). */
@@ -11167,6 +11780,8 @@ function hideRemoteOverlay(id) {
 /** BACK closes the top remote overlay first → true when it consumed the press. */
 function remoteOverlayBack() {
   const up = (id) => { const el = $(id); return !!el && !el.classList.contains('hidden'); };
+  // v1.3.0 — the live call's screens stand above every card: BACK on a call hangs it up first
+  if (callBack()) return true;
   if (up('rc-ring')) { stopRemoteRing().catch(() => {}); return true; }
   if (up('rc-msg')) { dismissRemoteMsg(); return true; }
   if (up('rc-media')) { dismissRemoteMedia(); return true; }
@@ -11548,6 +12163,11 @@ async function remoteAppStatus(ctx) {
   // the overt peek on THIS device (peek.js): off | armed | capturing, and why the last one ended
   out.peek = peekCapture.state();
   out.peekWhy = peekCapture.lastReason();
+  // the live call on THIS device: off | armed | ringing | live (remotelogic.readStatus)
+  out.call = callStatusWord();
+  // the device-admin right and the location switch on THIS device (§14.3); a failed read is "no"
+  try { out.admin = (await adminStatus()).active === true; } catch { out.admin = false; }
+  out.loc = locArmed === true ? 'armed' : 'off';
   try {
     const rec = await loadRemoteLock();
     const rl = evalRemoteLock(rec, now);
@@ -11634,24 +12254,52 @@ function syncRemotePanel() {
 
 /** Boot. Never awaited by init(), and total: remote control failing to start must leave
  *  the app exactly as it was before the feature existed. */
+/**
+ * Is the child using the tablet RIGHT NOW? The engine asks at every tick (R6): a video playing, a
+ * call, a card or a modal on the screen, a clip being recorded. A pure read — it changes nothing,
+ * and a throw answers "in use" (the faster poll: the status quo).
+ */
+function remoteInUse() {
+  try {
+    const st = playbackState();
+    if (st && st.playing) return true;
+    return callActive() || isModalOpen() || peekCapture.state() === 'capturing' || [...remoteHolds].length > 0;
+  } catch { return true; }
+}
+
 function initRemote() {
   try {
     configureRemote({
       appStatus: remoteAppStatus,
+      inUse: remoteInUse,
       runCommand: runRemoteCommand,
       applyWant: applyRemoteWant,
       pullBackup: () => forcedBackupPull(),
       pushBackup: remotePushBackup,
+      // the Drive permission id of the signed-in account: the name a family key is bound to (remotehost.keyVerdict)
+      accountId: () => import('./drive.js').then((m) => m.accountPermissionId()),
+      wake: {
+        post: wakePost,
+        // the outcome of a wake, and of a command held for it, is shown to the parent (§14.3)
+        log: (line, ok) => { try { toast(String(line), ok === true ? 'ok' : 'warn', 6500); } catch { /* a message never stops a command */ } }
+      }, // the wake before a command to a closed app (§14.3)
       onChange: (kind) => { if (typeof remotePanelRefresh === 'function') { try { remotePanelRefresh(kind); } catch { /* a repaint */ } } }
     });
     // In its OWN try: the tab is a view of the feature. If it cannot be built, this device
     // must still obey a lock and still show a message — everything below this block.
+    const phase2 = phase2PanelDeps(); // plain object literals: it cannot throw
     try {
       remotePanel = mountRemotePanel($('rc-root'), {
         profiles: () => profiles,
         localRestrictions: remoteLocalRestrictions,
         localRelease: remoteLocalRelease,
         media: { pick: remotePickMedia, upload: (file) => driveMedia.upload(file), sweep: (at) => driveMedia.sweep(at) },
+        location: phase2.location,
+        admin: phase2.admin,
+        notify: phase2.notify,
+        wake: phase2.wake,
+        calls: { on: () => callsOn, setOn: (on) => setCallsOn(on), grants: () => callGrantsNow(), askGrants: () => callAskGrants() },
+        stun: { on: () => callStun, setOn: (on) => setCallStun(on), refresh: () => refreshCallStun() },
         peek: peekPanelDeps()
       });
       remotePanelRefresh = remotePanel.refresh;
@@ -11662,12 +12310,15 @@ function initRemote() {
     $('rc-media-close').addEventListener('click', dismissRemoteMedia);
     $('rc-media-file').addEventListener('change', onRemoteMediaPicked);
     $('rc-media-cam').addEventListener('change', onRemoteMediaPicked);
+    initCalls(); // the live call: the arming switch (prefs), the home call button and its refresh
+    // the location switch (§14.3): this device's own Preferences, OFF unless they say exactly '1'
+    prefGet(LOC_ARMED_PREF).then((v) => { locArmed = v === '1'; }, () => { locArmed = false; });
     // A REMOTE LOCK IS THE DEVICE'S: it must hold on the profile picker too, where the
     // ticker never ran (it used to start with the first profile). Started here, and
     // asked once as the splash fades — a child who force-closed the app to escape a lock
     // meets the lock again, not the picker.
     startLockTicker();
-    setTimeout(() => { tickScheduledLock().catch(() => {}); paintRemoteCountdown().catch(() => {}); sweepPeekClips(); }, 1500);
+    setTimeout(() => { tickScheduledLock().catch(() => {}); paintRemoteCountdown().catch(() => {}); sweepPeekClips(); sweepLocationsAtLaunch(); }, 1500);
     applyRemoteDevicePolicy().catch(() => {});
     remoteSettleRing().catch(() => {}); // a siren the last launch never finished
     // init() runs once per launch, and a launch is the app coming to the front
@@ -11741,6 +12392,8 @@ async function init() {
     document.documentElement.classList.toggle('pip', active);
     // a floating window is not the app's screen: a running peek ends, its banner is out of sight
     if (active) peekCapture.onBackground();
+    // …and a call ringing or up ends the same way: its screens cannot be seen in a floating window
+    if (active) callBackground();
     if (active) {
       // nobody can answer "עדיין צופים?" inside a PiP window — hold the idle clock
       idleLastInputAt = Date.now();
@@ -11796,6 +12449,7 @@ async function init() {
     // spot and pauses exactly like the body below.
     if (inPipMode) return;
     peekCapture.onBackground(); // a running peek ends when the app leaves the screen (peek.js: foreground)
+    callBackground(); // …and so does a call ringing or up: hangup('background'), before the connection closes
     // v1.0.57: read the playhead ONCE, BEFORE pausing — `saveWatchPosition` needs the live
     // clock, and the call watcher needs to know whether the video was actually PLAYING when
     // the app was taken away. After `pauseCurrent()` that answer is always "no", and arming

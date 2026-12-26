@@ -35,6 +35,26 @@ export const STATUS_HEARTBEAT_MS = 20 * 1000;
 export const ONLINE_WINDOW_MS = 50 * 1000;
 /** Polling fallback cadence (plain REST GETs do not count as Firebase connections). */
 export const POLL_MS = 5 * 1000;
+/** The polling fallback's gap on a CHILD'S TABLET while nothing uses it (R6). It is bounded by the
+ *  shortest momentary command life (ping, 20 s): IDLE_POLL_MS + TICK_MS + SEND_TIMEOUT_MS stays under
+ *  it, pinned in test/remote-cadence.test.mjs. A parent's phone never uses it — its inbox rings. */
+export const IDLE_POLL_MS = 10 * 1000;
+/** Nothing touched, nothing playing, no card or call, no parent watching — for this long: idle. */
+export const IDLE_AFTER_MS = 2 * 60 * 1000;
+
+/**
+ * PURE: how a tablet samples its inbox on the POLLING fallback (R6): 'use' is the faster poll,
+ * 'idle' the slower one. A stream is pushed and has no cadence, so the engine asks only there.
+ * Every doubt answers 'use': an unknown touch time, a flag that is not a boolean, a clock that
+ * went backwards, a card or a call on the screen, a parent watching the device.
+ */
+export function cadenceFor({ now, lastTouchAt, inUse, watched } = {}) {
+  if (!Number.isFinite(now) || !Number.isFinite(lastTouchAt)) return 'use';
+  if (typeof inUse !== 'boolean' || typeof watched !== 'boolean') return 'use';
+  if (inUse || watched) return 'use';
+  // a clock that went backwards gives a negative gap: below the window, so 'use' by the comparison
+  return now - lastTouchAt >= IDLE_AFTER_MS ? 'idle' : 'use';
+}
 /** A stream that delivered NOTHING — not even a keep-alive — for this long is dead. */
 export const STREAM_STALE_MS = 90 * 1000;
 /** After this many consecutive stream failures the device polls instead… */
@@ -318,6 +338,38 @@ export const COMMANDS = Object.freeze({
       const name = clipText(isObj(x) ? x.name : '', 40);
       return name ? { ok: true, value: { name } } : { ok: false };
     }
+  },
+  // A live video call between two devices of the family (docs/REMOTE_CONTROL.md §14.4). `ring`
+  // asks the other device to show an incoming call — judged THERE (calllogic.judgeRing: call
+  // switched on on that device, the app on the screen, not busy, a camera). `cancel` withdraws a
+  // ring nobody answered. The media never travels as a command: it is negotiated in sealed
+  // sig/<session> nodes, and a lens opens only after a tap on EACH side. dedup 0: every ring is
+  // its own call — a second press is never joined to the first.
+  call: {
+    ttl: 30000, dedup: 0, label: 'שיחת וידאו',
+    read: (x) => {
+      const action = isObj(x) ? x.action : null;
+      const session = isObj(x) && typeof x.session === 'string' ? x.session : '';
+      if (!/^s[0-9a-z]{19}$/.test(session)) return { ok: false };
+      if (action === 'cancel') return { ok: true, value: { action: 'cancel', session } };
+      if (action === 'ring') return { ok: true, value: { action: 'ring', session, name: clipText(x.name, 40) } };
+      return { ok: false };
+    }
+  },
+  // The parent's remote SCREEN-OFF (§14.3): the tablet's device-admin right, which a person must
+  // have switched on by hand on the tablet. `off` is the only action; the tablet refuses it
+  // without the right (`noadmin`), and the answer says so.
+  screen: {
+    ttl: 30000, dedup: 3, label: 'כיבוי המסך',
+    read: (x) => (isObj(x) && x.action === 'off' ? { ok: true, value: { action: 'off' } } : { ok: false })
+  },
+  // The on-demand location read (§14.3): the tablet reads its position ONCE, only while its
+  // location switch is armed on the tablet, shows a banner for the read, and writes a sealed
+  // point into the family's own Drive — the phone lists the history from there. dedup 10: a
+  // second press inside the window is the same read, not a second one.
+  locate: {
+    ttl: 60000, dedup: 10, label: 'איתור מיקום',
+    read: () => ({ ok: true, value: { action: 'now' } })
   }
 });
 
@@ -521,14 +573,38 @@ export const ACK_CODES = Object.freeze({
   'not-armed': 'ההצצה לא מאושרת במכשיר — ההורים צריכים להפעיל אותה בטאבלט עם קוד ההורים',
   'not-foreground': 'האפליקציה לא על המסך במכשיר',
   peeking: 'ההצצה כבר פועלת במכשיר',
+  'in-call': 'שיחה פעילה במכשיר — ההצצה לא יכולה להתחיל',
   covered: 'מסך אחר פתוח במכשיר — ההצצה לא יכולה להתחיל',
   'no-permission': 'המכשיר לא אישר מצלמה ומיקרופון לאפליקציה',
   'no-media': 'המצלמה או המיקרופון לא נפתחו במכשיר — נסו שוב',
+  // a parent's stop (or a disarm) that came while the camera was opening: the start never began.
+  // Not 'ended': that word is a standing request's ending (WANT_ENDINGS), and the two never overlap
+  stopped: 'ההצצה נעצרה לפני שהתחילה',
+  // the live call (v1.3.0): the calls' own refusals, in the order the tablet judges a ring
+  // (calllogic.judgeRing / judgeCancel). `native` and `not-foreground` are shared above.
+  'call-off': 'השיחות כבויות במכשיר הזה — ההורים מדליקים אותן במסך ההורים',
+  'call-busy': 'המכשיר בשיחה או בהצצה כרגע — נסו שוב בעוד רגע',
+  'no-ring': 'אין צלצול פעיל במכשיר לבטל',
   // a recorded message (the `media` command): why the tablet did not show it
   'no-drive': 'המכשיר לא מחובר ל-Drive של המשפחה',
   'no-file': 'ההקלטה לא נמצאה ב-Drive של המשפחה',
   drive: 'המכשיר לא הצליח לקרוא מ-Drive — נסו שוב',
   'no-play': 'המכשיר לא מצליח לנגן את ההקלטה',
+  // the location read (v1.3.0, §14.3): every refusal a `locate` can end with. The sentences are
+  // locationlogic.LOCATE_REFUSAL_TEXT's, word for word — this module imports nothing, so a test
+  // pins the two tables equal. A locate's code is `loc-` + the locationlogic key (locateAckCode).
+  'loc-native': 'במכשיר הזה אין מיקום',
+  'loc-not-armed': 'איתור המיקום כבוי במכשיר שהתבקש',
+  'loc-not-foreground': 'המכשיר לא פתוח כרגע',
+  'loc-no-permission': 'אין הרשאת מיקום במכשיר שהתבקש',
+  'loc-covered': 'משהו מכסה את האפליקציה במכשיר (שיחה, סרטון במסך מלא או אתר פתוח) — נסו שוב כשייסגר',
+  'loc-busy': 'המכשיר כבר קורא את המיקום — נסו שוב בעוד רגע',
+  'loc-queued': 'המיקום נקרא, והשמירה בדרייב עדיין נמשכת — הוא יופיע בהיסטוריה כשתסתיים',
+  'loc-timeout': 'לא התקבל מיקום בזמן — ייתכן שהמכשיר בתוך מבנה; נסו שוב',
+  'loc-disabled': 'שירותי המיקום כבויים במכשיר — צריך להדליק אותם בהגדרות המכשיר',
+  'loc-error': 'לא הצלחנו לקרוא את המיקום',
+  // the device-administrator screen-off (v1.3.0): the tablet was never made a device administrator
+  noadmin: 'מנהל המכשיר לא פעיל במכשיר — ההורים צריכים להפעיל אותו בטאבלט עם קוד ההורים',
   // the tablet's own handler did not answer within its ceiling. It may still finish — so
   // this is neither "done" nor "not done", and it is never said as either
   slow: 'המכשיר לא ענה בזמן — ייתכן שהפעולה בוצעה',
@@ -537,7 +613,8 @@ export const ACK_CODES = Object.freeze({
 
 /** Answers that are said AS THEY ARE, with no "not done" in front: a swallowed double press
  *  was done (by the first press), and a slow handler may yet be. */
-const SAID_AS_IS = Object.freeze(['dup', 'slow']);
+// 'loc-queued': the location WAS read and its save goes on after the answer (v1.3.0 review)
+const SAID_AS_IS = Object.freeze(['dup', 'slow', 'loc-queued']);
 
 /**
  * The code a FAILED action is reported under: one of the catalog's, and never 'ok'. What
@@ -592,7 +669,8 @@ export function ackText(ack) {
 
 /**
  * How a device's "no" reads, wherever it is shown (the feedback line, a desired state, the
- * activity log): "not done — <why>". TWO exceptions (SAID_AS_IS): a repeat the "same press"
+ * activity log): "not done — <why>". THREE exceptions (SAID_AS_IS) — the third, 'loc-queued', is a
+ * location that WAS read while its save still runs: a repeat the "same press"
  * window swallowed is not a failure — the first press DID it — and a handler that ran out
  * of time may still finish, so "not done" would be a guess. Both are said as what they
  * are. An unknown code is the generic error, never the raw word.
@@ -624,9 +702,11 @@ export function refusalText(code) {
  * The order is the answer a parent can act on first: an open parent screen explains more
  * than "busy", "busy" more than "locked", and "locked" more than "no profile".
  */
-const MOVES_SCREEN = Object.freeze(['play', 'next', 'stop', 'home', 'profile', 'exit']);
+// `call` (v1.3.0): a ring is refused under the parent's screen, and under a lock or a busy card
+// like any other change of what the child is doing — a call must not walk past a lock.
+const MOVES_SCREEN = Object.freeze(['play', 'next', 'stop', 'home', 'profile', 'exit', 'call']);
 const STARTS_VIDEO = Object.freeze(['play', 'resume', 'next']);
-const CHANGES_CONTENT = Object.freeze([...STARTS_VIDEO, 'home', 'profile']);
+const CHANGES_CONTENT = Object.freeze([...STARTS_VIDEO, 'home', 'profile', 'call']);
 const NEEDS_PROFILE = Object.freeze(['play', 'pause', 'resume', 'next', 'stop', 'home', 'refresh']);
 
 export function commandGate(type, { parentScreen = false, locked = false, hasProfile = true, busy = false } = {}) {
@@ -656,6 +736,38 @@ export function enablePlan({ hasKey = false, backupOn = false, pulled = false } 
   return pulled === true ? 'mint' : 'retry';
 }
 
+/** The shape of an owner binding: SHA-256 in lowercase hex (remotecrypto.ownerBinding). */
+export const OWNER_BINDING_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * PURE (isolation, R7/R8): which Google account a family key belongs to, judged on THIS device.
+ *   'none'      no family key here — nothing to protect
+ *   'unknown'   a key is here, and this device cannot say which account it is signed into
+ *   'unclaimed' a key with no binding yet (every key minted before owners existed): its owner
+ *               is unproven until the account's own document is seen holding the same key
+ *   'mine'      bound to the account this device is signed into
+ *   'foreign'   bound to ANOTHER account: inert here, and never uploaded to any account's document
+ */
+export function ownerVerdict({ key = '', bound = '', mine = '' } = {}) {
+  if (typeof key !== 'string' || key === '') return 'none';
+  if (typeof mine !== 'string' || !OWNER_BINDING_RE.test(mine)) return 'unknown';
+  if (typeof bound !== 'string' || bound === '') return 'unclaimed';
+  return bound === mine ? 'mine' : 'foreign';
+}
+
+/**
+ * PURE: what a push does with the family key entries. `needRemote` is answered BEFORE the read:
+ * a key whose owner is unproven or foreign needs the account's own document, so
+ * the merge keeps the entries the account already holds instead of overwriting them with this
+ * device's withheld bag. After the read, `claim` means the account's document holds this exact
+ * key — the key is the account's, so this device writes its binding and the push carries it.
+ */
+export function familyKeyPushPlan({ verdict = 'none', key = '', documentKey = '' } = {}) {
+  if (verdict === 'none' || verdict === 'mine') return { needRemote: false, withhold: false, claim: false };
+  if (verdict === 'unclaimed' && key !== '' && documentKey === key) return { needRemote: true, withhold: false, claim: true };
+  return { needRemote: true, withhold: true, claim: false };
+}
+
 export const ROLES = Object.freeze(['controlled', 'parent']);
 
 /** The registry card of one device. Every field is display text or a flag — clipped and
@@ -671,7 +783,11 @@ export function readDeviceRecord(o) {
     // an unknown role reads as CONTROLLED — the default, and the one that shows the device
     role: o.role === 'parent' ? 'parent' : 'controlled',
     app: clipText(o.app, 20),
-    tv: o.tv === true
+    tv: o.tv === true,
+    // v1.3.0 — the device's FCM registration token, so a parent's phone can WAKE a closed app
+    // (§14.3). Written with the card, which is what an offline device leaves behind. A bounded
+    // string or null: a token can wake the device, not read it, and nothing else travels here.
+    fcm: typeof o.fcm === 'string' && o.fcm.length > 0 && o.fcm.length <= 300 ? o.fcm : null
   };
 }
 
@@ -746,6 +862,12 @@ export function readStatus(o) {
     peek: o.peek === 'capturing' || o.peek === 'armed' ? o.peek : 'off',
     // why the LAST capture ended (the phone writes the same line into its log) — or null
     peekWhy: typeof o.peekWhy === 'string' && hasOwn(PEEK_END_TEXT, o.peekWhy) ? o.peekWhy : null,
+    // v1.3.0 — the live call, the device-admin right and the location switch on this device. An
+    // unrecognised value reads as the safe answer: no call, no admin right, no location switch.
+    // The call word: 'on' (calls switched on here, idle), 'ringing', 'live', or 'off' (the parent's switch).
+    call: o.call === 'on' || o.call === 'ringing' || o.call === 'live' ? o.call : 'off',
+    admin: o.admin === true,
+    loc: o.loc === 'armed' ? 'armed' : 'off',
     want
   };
 }
@@ -1138,6 +1260,17 @@ export const PEEK_FROM = '1.3.0';
 export function peekSupported(appVersion) {
   return versionAtLeast(appVersion, PEEK_FROM);
 }
+
+/** The v1.3.0 features that a phone may send to a tablet (docs/REMOTE_CONTROL.md §14.3–§14.4).
+ *  Each has its own name, so a future release can move one without moving the others. An
+ *  unknown version is refused — an old tablet answers `bad`, or nothing, and the parent would
+ *  be told nothing about a call or a location that was never asked. */
+export const CALLS_FROM = '1.3.0';
+export const SCREEN_FROM = '1.3.0';
+export const LOCATE_FROM = '1.3.0';
+export function callsSupported(appVersion) { return versionAtLeast(appVersion, CALLS_FROM); }
+export function screenSupported(appVersion) { return versionAtLeast(appVersion, SCREEN_FROM); }
+export function locateSupported(appVersion) { return versionAtLeast(appVersion, LOCATE_FROM); }
 
 /** Is `appVersion` (x.y.z) at least `minVersion`? A version that cannot be read is at least nothing. */
 function versionAtLeast(appVersion, minVersion) {
@@ -1644,8 +1777,8 @@ export function sentText(entry) {
     case 'sent': return line('נשלח ✓', 'ok');
     case 'done':
       if (entry.ack && entry.ack.ok === true) return line('בוצע ✓✓', 'ok');
-      // a swallowed double press is not a warning: nothing went wrong
-      return line(refusalText(entry.ack ? entry.ack.code : ''), entry.ack && entry.ack.code === 'dup' ? '' : 'warn');
+      // a swallowed double press, or a location read whose save still runs, is not a warning
+      return line(refusalText(entry.ack ? entry.ack.code : ''), entry.ack && (entry.ack.code === 'dup' || entry.ack.code === 'loc-queued') ? '' : 'warn');
     case 'noack': return line('נשלח, אבל המכשיר לא אישר ביצוע', 'warn');
     case 'failed': return line('לא נשלח — ' + sendErrorText(entry.error), 'err');
     default: return line();
@@ -1751,6 +1884,13 @@ export function rotateResultText(r) {
 
 /** What "turn remote control off" ended in (remotehost.disableRemote). */
 export function disableResultText(r) {
+  // a key bound to ANOTHER Google account is not this account's to switch off (remotehost.disableRemote writes nothing)
+  if (isObj(r) && r.reason === 'account') {
+    return line('השליטה מרחוק במכשיר הזה קשורה לחשבון Google אחר, ולכן לא כובתה מכאן. שום דבר לא השתנה במכשירי המשפחה הנוכחית.', 'warn');
+  }
+  if (isObj(r) && r.reason === 'retry') {
+    return line('לא הצלחנו לזהות את חשבון Google של המכשיר. בדקו את החיבור לאינטרנט ונסו שוב.', 'err');
+  }
   if (!isObj(r) || r.ok !== true) return line('הכיבוי נכשל — נסו שוב', 'err');
   return r.pushed === true
     ? line('השליטה מרחוק כובתה בכל מכשירי המשפחה ✓', 'ok')
@@ -1900,8 +2040,14 @@ export function auditLine(entry, nameOf = () => '') {
   // the tablet's own line when a peek ENDS (the parent did not ask for it, or the app stopped
   // it): 'ended:<reason>' — so the log says why a camera went off, in the parent's words
   const endReason = !isWant && type === 'peek' && entry.dir === 'in' && code.startsWith('ended:') ? code.slice(6) : null;
+  // the live call's own lines on this device (app.js callLog ← calllogic.callLogLine): the code
+  // IS the sentence ("שיחה נכנסת מ…", "שיחה נסגרה — …"), never an answer code — shown as it is
+  const callLine = !isWant && type === 'call' && entry.dir === 'in' && !hasOwn(ACK_CODES, code) && code.startsWith('שיחה ')
+    ? clipText(code, 120) : '';
   if (endReason !== null) {
     result = peekEndText(endReason);
+  } else if (callLine) {
+    result = callLine;
   } else if (entry.dir === 'in') {
     result = isWant && isWantEnding(code) ? WANT_ENDINGS[code]
       : entry.ok === true ? 'בוצע' : refusalText(code);

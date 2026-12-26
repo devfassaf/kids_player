@@ -26,7 +26,7 @@
 
 import {
   REMOTE_PROTO, COMMANDS, WANTS, ENVELOPE_MAX_C, STREAM_STALE_MS, STREAM_FAILS_BEFORE_POLL,
-  STREAM_RETRY_MS, POLL_MS, LEASE_REFRESH_MS, OFFSET_MAX_AGE_MS, MAX_FUTURE_MS,
+  STREAM_RETRY_MS, POLL_MS, IDLE_POLL_MS, cadenceFor, LEASE_REFRESH_MS, OFFSET_MAX_AGE_MS, MAX_FUTURE_MS,
   newDeviceId, newCmdId, cmdIdTime, randomToken, isId, remotePaths, aadFor, canonical, clipText,
   makeCommand, readCommand, makeWant, readWant, makeLease, readLease, leaseLive,
   makeAck, readAck, makeDeviceRecord, readDeviceRecord, makeStatus, readStatus, deviceOnline,
@@ -78,6 +78,13 @@ const CLOCK_JUMP_MS = 2000;
 const CLOCK_EVIDENCE_MS = 3000;
 /** A polled branch larger than this is not a mailbox, it is a flood (a real one is a few KB). */
 const POLL_MAX_BYTES = 512 * 1024;
+/** pollAck (v1.3.0): the fixed step between two reads of one receipt, and the longest wait. */
+export const ACK_POLL_STEP_MS = 500;
+export const ACK_POLL_MAX_MS = 12000;
+/** pollAck (C10): the longest single read of a receipt — a read that hangs is cut here, and the next step reads again. */
+export const ACK_READ_MAX_MS = 3000;
+/** pollAck (C10): what a read or a step answers once the caller has stopped asking (its AbortSignal). */
+const POLL_ABORTED = Symbol('pollAck: the caller stopped asking');
 /** A flooded command branch is emptied blind — at most this often. */
 const FLOOD_PURGE_MS = 60 * 1000;
 /** …and a branch that cannot be read is asked for again more and more rarely, up to this. */
@@ -117,6 +124,9 @@ export function createRemote(deps = {}) {
     readDedup = async () => null,
     deviceInfo = async () => ({}),
     appStatus = async () => ({}),
+    // the child is using this device now (a video, a call, a card on the screen), read at every tick.
+    // The default says YES — the faster poll — so an engine built without it behaves as before.
+    inUse = () => true,
     runCommand = async () => ({ ok: false, code: 'unsupported' }),
     applyWant = async () => ({ ok: false, code: 'unsupported' }),
     onChange = () => {},
@@ -148,7 +158,7 @@ export function createRemote(deps = {}) {
   let familyKey = null;
   let fam = null;            // { fid, encKey, paths }
   let st = null;             // the persisted device-local blob
-  let info = { model: '', app: '', tv: false };
+  let info = { model: '', app: '', tv: false, fcm: null };   // fcm: the wake token, 1–300 chars or null (§14.3)
   let dedup = readDedupConfig(null);
   let auditList = [];
 
@@ -389,6 +399,8 @@ export function createRemote(deps = {}) {
     let pollingSince = 0;
     let lastPollAt = 0;
     let pollGap = POLL_MS;
+    let baseGapMs = POLL_MS; // the gap between polls when nothing is in flight (the cadence sets it)
+    let floodBacked = false; // a flooded node's backoff is kept until a poll reads
     let polling = false;
     let staleMs = STREAM_STALE_MS;
     let live = false;
@@ -468,6 +480,7 @@ export function createRemote(deps = {}) {
         // answered — with more than a mailbox holds. Not parsed, and asked for again more
         // and more rarely: every look at a flood comes off the family's monthly allowance
         pollGap = Math.min(pollGap * 2, FLOOD_POLL_MAX_MS);
+        floodBacked = true;
         flood();
         notify('state');
         return;
@@ -475,12 +488,20 @@ export function createRemote(deps = {}) {
       noteNet(r);
       live = !!r.ok;
       if (!r.ok) return;
-      pollGap = POLL_MS;
+      pollGap = baseGapMs;
+      floodBacked = false;
       // readable again: the stream is worth one try straight away
       if (flooded) { flooded = false; pollingSince = mono() - STREAM_RETRY_MS; }
       tree = applyDbEvent(null, 'put', '/', r.data);
       synced = true;
       onTree();
+    }
+
+    /** The cadence (R6) sets the gap between polls. A flood's backoff is never lowered by it. */
+    function setBaseGap(ms) {
+      if (!Number.isFinite(ms) || ms <= 0) return;
+      baseGapMs = ms;
+      if (!floodBacked) pollGap = ms;
     }
 
     function tick(now) {
@@ -524,7 +545,7 @@ export function createRemote(deps = {}) {
     }
 
     return {
-      connect, tick, kick, stop, recheck,
+      connect, tick, kick, stop, recheck, setBaseGap,
       tree: () => tree,
       mode: () => mode,
       live: () => live,
@@ -595,7 +616,7 @@ export function createRemote(deps = {}) {
     // a card stamped on a guessed clock is not written: hello() writes it once the clock is known
     if (!clockOk) return { ok: false };
     const rec = makeDeviceRecord(
-      { name: displayName(), model: info.model, role: st.role, app: info.app, tv: info.tv },
+      { name: displayName(), model: info.model, role: st.role, app: info.app, tv: info.tv, fcm: info.fcm },
       { at }
     );
     lastDevStamp = at;
@@ -805,9 +826,10 @@ export function createRemote(deps = {}) {
     const box = inbox;
     if (!fam || !box) return;
     const home = st.fam;
+    const role = st.role;
     // A pass ends with its session — and with the ROLE: a device that became a parent's
     // mid-pass must not go on running what was sent to a child's tablet.
-    const alive = () => g === gen && inbox === box;
+    const alive = () => g === gen && inbox === box && st.role === role;
     // NOTHING IS JUDGED ON A CLOCK THIS SESSION HAS NOT MEASURED. Not "judged on the
     // offset in storage" (that describes the wall clock as it was when stored), and not
     // "after waiting for the probe that is on the wire" either: nothing is consumed and
@@ -823,8 +845,8 @@ export function createRemote(deps = {}) {
     const P = fam.paths;
     let nudge = false;
 
-    // 1. is a parent screen watching?
-    const w = tree.watch;
+    // 1. is a parent screen watching? (a child's tablet is watched; a parent's phone never is)
+    const w = role === 'controlled' ? tree.watch : null;
     if (!isObj(w)) { lease = null; leaseNonce = ''; } else if (w.n !== leaseNonce) {
       const plain = await openAt(aadFor('watch', me), w);
       if (!alive()) return;
@@ -837,7 +859,8 @@ export function createRemote(deps = {}) {
     }
 
     // 2. desired state — applied ONCE per stamp, then the tablet's own mechanism owns it
-    const wants = isObj(tree.want) ? tree.want : {};
+    // (Only a child's tablet holds desired states: a parent's phone reads none.)
+    const wants = role === 'controlled' && isObj(tree.want) ? tree.want : {};
     for (const name of Object.keys(WANTS)) {
       if (!wantUnread(wants, name)) continue;
       const envelope = wants[name];
@@ -955,16 +978,20 @@ export function createRemote(deps = {}) {
           removeQuiet(path);
           continue;
         }
-        const noted = noteCommand(home, { cmd, cmdId: key, serverNow: now, ran: verdict.run, future: verdict.reason === 'future' });
+        // A PARENT'S PHONE OBEYS A CALL AND NOTHING ELSE (docs/REMOTE_CONTROL.md §14.4). Any other command is
+        // refused here: it is remembered and answered like any judged command, and nothing runs. A verdict
+        // that already says "not now" (expired, a repeat, a stamp ahead of the clock) keeps its own word.
+        const phoneRefuses = role !== 'controlled' && cmd.t !== 'call';
+        const noted = noteCommand(home, { cmd, cmdId: key, serverNow: now, ran: verdict.run && !phoneRefuses, future: verdict.reason === 'future' });
         home.seen = noted.seen;
         home.recent = noted.recent;
         home.floor = noted.floor;
         let result;
-        if (!verdict.run) {
-          result = {
-            ok: false,
-            code: verdict.reason === 'dup-window' ? 'dup' : verdict.reason === 'future' ? 'clock' : 'expired'
-          };
+        if (!verdict.run || phoneRefuses) {
+          const code = !verdict.run
+            ? (verdict.reason === 'dup-window' ? 'dup' : verdict.reason === 'future' ? 'clock' : 'expired')
+            : 'native';
+          result = { ok: false, code };
           owed.set(key, result.code);
           home.res = noteResult(home.res, home.seen, key, result.code);
           await save();
@@ -1257,8 +1284,11 @@ export function createRemote(deps = {}) {
     }, TICK_MS);
   }
 
+  /** The inbox of THIS device, for either role. A child's tablet obeys every command it is sent; a parent's
+   *  phone obeys a CALL and nothing else (processInbox refuses the rest): its inbox is there so that a
+   *  call can ring it (docs/REMOTE_CONTROL.md §14.4). */
   function startInbox() {
-    if (inbox || !fam || st.role !== 'controlled') return;
+    if (inbox || !fam) return;
     inbox = makeSub(fam.paths.inbox(st.deviceId), () => coalesce(inboxRun, processInbox), purgeFlood);
     inbox.connect();
   }
@@ -1271,6 +1301,7 @@ export function createRemote(deps = {}) {
 
   function bringUp() {
     if (phase !== 'ready' || !fam || !foreground) return;
+    lastTouchAt = mono(); // coming to the foreground is a touch: the tablet is in use for a while
     armTick();
     // EVERY SESSION STARTS UNMEASURED. The offset in storage describes the wall clock as
     // it was when it was stored; nothing is judged and nothing is announced on it. The
@@ -1341,7 +1372,8 @@ export function createRemote(deps = {}) {
       st = next;
       auditList = Array.isArray(log) ? log.filter(isObj).slice(0, 100) : [];
       const i = (await safe(() => deviceInfo())) || {};
-      info = { model: clipText(i.model, 60), app: clipText(i.app, 20), tv: i.tv === true };
+      // fcm is validated by makeDeviceRecord (readDeviceRecord), the one place a card field is read
+      info = { model: clipText(i.model, 60), app: clipText(i.app, 20), tv: i.tv === true, fcm: i.fcm };
       await loadKey();
       if (phase === 'idle') {
         // the family key could not be READ (which is not "there is none"): the same rule
@@ -1415,6 +1447,10 @@ export function createRemote(deps = {}) {
     return p;
   }
 
+  /** The child touched the screen or a key: the tablet is in use for IDLE_AFTER_MS more (R6). */
+  let lastTouchAt = NaN;
+  function touch() { lastTouchAt = mono(); }
+
   function tick() {
     if (phase !== 'ready' || !foreground || !fam) return;
     const now = mono();
@@ -1426,6 +1462,15 @@ export function createRemote(deps = {}) {
       ? now - clockAt > OFFSET_MAX_AGE_MS && now - clockTriedAt >= CLOCK_RETRY_MS
       : now - clockTriedAt >= Math.min(CLOCK_RETRY_MS, CLOCK_EVIDENCE_MS * 2 ** Math.min(clockFails, 4));
     if (due) measureClock();
+    // R6 — the child's tablet samples its inbox less often while nothing uses it: the POLLING
+    // fallback only (a stream is pushed). A parent's phone keeps POLL_MS: its inbox is what rings.
+    if (inbox && st.role === 'controlled') {
+      let idle = false;
+      try {
+        idle = cadenceFor({ now, lastTouchAt, inUse: !!inUse(), watched: !!leaseLive(lease, serverNow()) }) === 'idle';
+      } catch { idle = false; } // a doubt is "use": the faster poll
+      inbox.setBaseGap(idle ? IDLE_POLL_MS : POLL_MS);
+    }
     if (inbox) inbox.tick(now);
     if (pub) pub.tick(now);
     // another look at the inbox without waiting for it to change: noise still to delete,
@@ -1468,6 +1513,43 @@ export function createRemote(deps = {}) {
       if (!c.value) continue;
       const stat = hasOwn(view.stat, id) && view.stat[id] ? view.stat[id].value : null;
       out.push({ id, self: id === st.deviceId, rec: c.value, stat, online: c.value.role === 'controlled' && deviceOnline(stat, now) });
+    }
+    const rank = (d) => (d.self ? 2 : d.rec.role === 'controlled' ? 0 : 1);
+    out.sort((a, b) => rank(a) - rank(b) || a.rec.name.localeCompare(b.rec.name) || (a.id < b.id ? -1 : 1));
+    return out;
+  }
+
+  /**
+   * ONE read of the family's registry for a device that is NOT watching (v1.3.0: the home call
+   * button asks who can be called). A single GET of pub/dev, each card opened and read exactly as
+   * the stream's pass reads it (the id shape, MAX_DEVICES, the card's own AAD, readDeviceRecord,
+   * and the forward-only rule against the newest stamp ever seen). No stream, no lease, no write,
+   * and nothing is put into the watched view. Foreground only.
+   * → [{ id, self, rec }] sorted like listDevices | null when it could not be read (or is not whole).
+   */
+  async function readDevicesOnce() {
+    if (phase !== 'ready' || !fam || !foreground) return null;
+    const g = gen;
+    const path = fam.paths.pub + '/dev';
+    const r = await net.get(path, { maxBytes: POLL_MAX_BYTES });
+    if (g !== gen) return null;
+    noteNet(r);
+    if (!r.ok) return null;
+    const src = isObj(r.data) ? r.data : {};
+    const out = [];
+    let n = 0;
+    for (const id of Object.keys(src)) {
+      if (!isId(id) || id[0] !== 'd' || id.length !== 20 || !isObj(src[id])) continue;
+      // more cards than any family has: the list is not whole, and a partial one is not offered
+      if (++n > MAX_DEVICES) return null;
+      const plain = await openAt(aadFor('dev', id), src[id]);
+      if (g !== gen) return null;
+      const value = plain === undefined ? null : readDeviceRecord(plain);
+      if (!value) continue;
+      const top = hasOwn(newest.dev, id) ? newest.dev[id] : 0;
+      if (value.at < top && !(top > serverNow() + MAX_FUTURE_MS)) continue; // a replay is not news
+      newest.dev[id] = value.at;
+      out.push({ id, self: id === st.deviceId, rec: value });
     }
     const rank = (d) => (d.self ? 2 : d.rec.role === 'controlled' ? 0 : 1);
     out.sort((a, b) => rank(a) - rank(b) || a.rec.name.localeCompare(b.rec.name) || (a.id < b.id ? -1 : 1));
@@ -1607,17 +1689,18 @@ export function createRemote(deps = {}) {
     if (next === st.role) return;
     st.role = next;
     await save();
+    // A parent's phone reads no watch lease and no desired state — both are a child's tablet's business. A
+    // request whose handler was stopped UNDER was opened and never recorded: it must read as unopened if
+    // this device is a child's again, or the phone that asked would read "sent" for ever. (Commands need
+    // nothing here: what was run is on disk, and what is owed is read back from there.)
+    if (next === 'parent') { lease = null; leaseNonce = ''; wantNonce = {}; }
     if (phase === 'ready' && foreground) {
-      if (next === 'parent' && inbox) {
-        inbox.stop(); inbox = null; lease = null; leaseNonce = '';
-        // A pass in flight sees that its inbox is gone and stops (processInbox: alive()).
-        // If it stopped UNDER A STANDING REQUEST'S HANDLER, that request was opened and
-        // never recorded — so it must read as unopened if this device is a child's again,
-        // or the phone that asked would read "sent" for ever. (Commands need nothing here:
-        // what was run is on disk, and what is owed is read back from there.)
-        wantNonce = {};
-      }
-      if (next === 'controlled') startInbox();
+      // A parent's phone KEEPS its inbox: a call can ring it (processInbox obeys nothing else there). A pass
+      // in flight sees the role change and stops (processInbox: alive()) — and what it left in the inbox is
+      // read again now, under the NEW role (a parent answers what it was sent with a refusal or a call; a
+      // child's tablet obeys what the parent left there). Nothing arrives on the stream for an old node.
+      startInbox();
+      if (inbox) coalesce(inboxRun, processInbox);
       if (!(await register()).ok) helloDone = false;
       if (next === 'controlled') publishStatus({ force: true });
     }
@@ -1694,8 +1777,9 @@ export function createRemote(deps = {}) {
     const forged = await net.put(P.clk(me), 1);
     if (forged.ok) { await net.serverTime(P.clk(me)); add('rules-clock', 'warn', 'open'); } else add('rules-clock', isDenied(forged) ? 'ok' : 'warn', why(forged));
 
+    // (Either role holds the inbox while it is in the foreground — a parent's phone too, for a call.)
     if (inbox) add('stream', inbox.mode() === 'sse' && inbox.live() ? 'ok' : 'warn', inbox.mode());
-    else add('stream', 'skip', st.role === 'parent' ? 'parent' : 'idle');
+    else add('stream', 'skip', 'idle');
     add('route', 'ok', typeof net.writeRoute === 'function' ? net.writeRoute() : 'native');
     return out;
   }
@@ -1787,6 +1871,81 @@ export function createRemote(deps = {}) {
     });
   }
 
+  /**
+   * The receipt of a command THIS device sent, READ for it — for a device that is not watching
+   * (v1.3.0: a tablet that rings another; receipts otherwise arrive only through the watched
+   * stream). A bounded series of GETs of the one ack node, opened under that node's own AAD and
+   * read by readAck, every ACK_POLL_STEP_MS until `ms` (at most ACK_POLL_MAX_MS) has passed on the
+   * MONOTONIC clock. Each GET is cut at ACK_READ_MAX_MS or at the time left, whichever is less (the
+   * last one may run one step past the deadline): a slow network cannot stretch the wait to 25 reads
+   * of 6 s each (C10). `signal` (an AbortSignal) ends the wait at once — the caller has stopped asking.
+   * NO watch, NO lease, NO write (the receipt is left for its writer's prune). Foreground only:
+   * a device that is not on the screen makes no request and answers null at once.
+   * → the receipt | null (none by the deadline, the caller stopped asking, or not in the foreground).
+   */
+  async function pollAck(cmdId, ms = ACK_POLL_MAX_MS, signal = null) {
+    const hit = sent.find((e) => e && e.cmdId === cmdId);
+    if (!hit) return null;
+    if (hit.ack) return hit.ack;
+    // the deadline is on the MONOTONIC clock: a wall clock set back an hour must not stretch the wait (C10)
+    const deadline = mono() + Math.min(Math.max(0, Number(ms) || 0), ACK_POLL_MAX_MS);
+    for (;;) {
+      if (hit.ack) return hit.ack; // the stream got there first (a watching device)
+      if (signal && signal.aborted) return null;
+      if (phase !== 'ready' || !fam || !foreground) return null;
+      const g = gen;
+      const path = fam.paths.ack(hit.to, cmdId);
+      if (!path) return null;
+      // a read is cut at ACK_READ_MAX_MS or at the time left: no read runs on past the deadline (C10)
+      const timeoutMs = Math.min(ACK_READ_MAX_MS, Math.max(ACK_POLL_STEP_MS, deadline - mono()));
+      const r = await untilAborted(net.get(path, { timeoutMs }), signal);
+      if (r === POLL_ABORTED || g !== gen) return null;
+      noteNet(r);
+      if (r.ok && isObj(r.data)) {
+        const plain = await openAt(aadFor('ack', hit.to, cmdId), r.data);
+        if (g !== gen) return null;
+        const ack = plain === undefined ? null : readAck(plain);
+        if (ack) {
+          if (!hit.ack) { hit.state = 'done'; hit.ack = ack; wakeAck(cmdId, ack); notify('sent'); }
+          return hit.ack;
+        }
+      }
+      const remaining = deadline - mono();
+      if (remaining <= 0) break;
+      if (await sleepStep(Math.min(ACK_POLL_STEP_MS, remaining), signal) === POLL_ABORTED) return null;
+    }
+    return hit.ack || null;
+  }
+
+  /** The value of `promise`, or POLL_ABORTED the moment `signal` aborts (the request is left to end on its own). */
+  function untilAborted(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.resolve(POLL_ABORTED);
+    return new Promise((resolve, reject) => {
+      const onAbort = () => resolve(POLL_ABORTED);
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+        (e) => { signal.removeEventListener('abort', onAbort); reject(e); }
+      );
+    });
+  }
+
+  /** One step of pollAck's wait: `true` when it is over, POLL_ABORTED when the caller stopped asking (the step's timer is cleared). */
+  function sleepStep(ms, signal) {
+    return new Promise((resolve) => {
+      if (signal && signal.aborted) { resolve(POLL_ABORTED); return; }
+      let id = null;
+      const onAbort = () => { if (id !== null) clearT(id); id = null; resolve(POLL_ABORTED); };
+      id = setT(() => {
+        id = null;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      }, ms);
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   /** Put a line in this device's activity log — the one a parent reads. Used for what the
    *  engine does not see on its own: a peek that ENDED on this device, and the phone's copy of it. */
   function noteAudit(entry) {
@@ -1799,10 +1958,10 @@ export function createRemote(deps = {}) {
   }
 
   return {
-    init, setForeground, refreshKey, tick,
-    watch, unwatch, listDevices, send, setWant, wantInfo, noteWant, forget, wipeFamily,
+    init, setForeground, refreshKey, tick, touch,
+    watch, unwatch, listDevices, readDevicesOnce, send, setWant, wantInfo, noteWant, forget, wipeFamily,
     setRole, setName, diagnose, state,
-    sigPut, sigGet, sigRemove, clipSeal, clipOpen, awaitAck, noteAudit,
+    sigPut, sigGet, sigRemove, clipSeal, clipOpen, awaitAck, pollAck, noteAudit,
     sent: () => sent.slice(),
     audit: () => auditList.slice(),
     serverNow,

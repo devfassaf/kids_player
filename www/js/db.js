@@ -1240,7 +1240,7 @@ export async function purgeProfile(profileId, scopes = null) {
     // 'sheetMirrorAlert:prof:x' would just delete a row that never existed, but the
     // site key genuinely lives there, and leaving it behind means a profile deleted and
     // recreated with the same id inherits tombstones that silently swallow its new sites.
-    metaKeys.push(siteDelKey(s));
+    metaKeys.push(siteDelKey(s), 'drivewalk:' + s); // v1.3.0: + the links export's Drive-walk record
     if (!String(s).startsWith('lib:')) continue;
     metaKeys.push('sync:' + s + ':lastFullSyncAt', 'sheetMirrorAlert:' + s,
       'sheetMirrorIgnoredSig:' + s, 'dedupe:' + s, chDelKey(s), cfDelKey(s));

@@ -162,38 +162,64 @@ test('changing the PIN invalidates the old one; clearing removes the gate', asyn
   assert.equal(await pin.verifyPin('2222'), false);
 });
 
-test('the same PIN always hashes to the same value (verify is not luck)', async () => {
+test('the same PIN is stored differently each time (a salt per record), and every record verifies', async () => {
   store.clear();
   await pin.setPin('9876');
   const first = storedHash();
   await pin.setPin('9876');
   // The HASH, not the whole document: since v1.0.25 the record also carries an `at`
-  // stamp, and two writes a millisecond apart legitimately differ in it. Comparing the
-  // raw blob would make this test fail at random for a reason it does not care about.
-  assert.equal(storedHash(), first, 'hashing is not deterministic');
+  // stamp, and two writes a millisecond apart legitimately differ in it.
+  assert.notEqual(storedHash(), first, 'the same PIN was stored the same way twice: there is no salt');
+  assert.match(storedHash(), /^p2:[0-9a-f]{32}:200000:[0-9a-f]{64}$/, 'the record format: ' + storedHash());
   assert.equal(await pin.verifyPin('9876'), true);
+  assert.equal(await pin.verifyPin('9877'), false);
 });
 
-test('a NUMERIC pin is hashed like its digits, not collapsed to one constant', async () => {
-  // The djb2 fallback (insecure contexts — no crypto.subtle) iterated `str.length`.
-  // A number has none, so the loop never ran and EVERY number hashed to the same
-  // constant: setPin(1234) then verifyPin(9999) opened the parent gate. The suite only
-  // ever exercised the crypto.subtle branch, so the fallback was asserted-safe by the
-  // test above and untested in fact. Force the fallback and pin the real behavior.
+test('a record of an EARLIER version opens with its code and is written again in the salted form', async () => {
+  store.clear();
+  await pin.setPin('1111');
+  // what an earlier version wrote for 2468: an unsalted SHA-256 of 'kp:' + the digits
+  const { createHash } = await import('node:crypto');
+  const legacy = createHash('sha256').update('kp:2468').digest('hex');
+  const doc = JSON.parse(store.get('settings'));
+  doc.account.pin = { v: legacy, at: Date.now() + 1 };
+  store.set('settings', JSON.stringify(doc));
+
+  assert.equal(await pin.verifyPin('0000'), false, 'a wrong code opened an earlier record');
+  assert.equal(storedHash(), legacy, 'a wrong code rewrote the earlier record');
+  assert.equal(await pin.verifyPin('2468'), true, 'the earlier record did not open with its own code');
+  assert.match(storedHash(), /^p2:/, 'the earlier record was not written again in the salted form');
+  assert.equal(await pin.verifyPin('2468'), true, 'the salted record does not open with the same code');
+  assert.equal(await pin.verifyPin('2469'), false);
+});
+
+test('without WebCrypto nothing is stored, and a salted record does not open the gate (fail closed)', async () => {
+  store.clear();
+  await pin.setPin('1234');
+  const record = storedHash();
   const realCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
   try {
     // getter-only on globalThis in node, hence defineProperty rather than assignment
     Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
-    const fresh = await import('../www/js/pin.js?nocrypto=1');
-    store.clear();
-    await fresh.setPin(1234);
-    assert.equal(await fresh.verifyPin(9999), false, 'ANY 4-digit number opened the gate');
-    assert.equal(await fresh.verifyPin(1234), true);
-    assert.equal(await fresh.verifyPin('1234'), true, 'the number and its digits are one PIN');
-    const stored = storedHash();
-    assert.ok(stored.startsWith('djb2:'), 'this test did not reach the fallback: ' + stored);
-    assert.ok(!stored.includes('1234'), 'the plaintext PIN is in storage: ' + stored);
+    await assert.rejects(() => pin.setPin('9999'), /nocrypto/, 'a PIN was stored without WebCrypto');
+    assert.equal(storedHash(), record, 'the stored record was replaced');
+    await assert.rejects(() => pin.verifyPin('1234'), /nocrypto/, 'a salted record was checked without WebCrypto');
   } finally {
     Object.defineProperty(globalThis, 'crypto', realCrypto);
   }
+  assert.equal(await pin.verifyPin('1234'), true, 'the record opens again once WebCrypto is back');
+});
+
+test('a NUMERIC pin is the same PIN as its digits, not collapsed to one constant', async () => {
+  // The legacy hash coerced its input AFTER reading `.length`, so every number hashed to the
+  // same constant and setPin(1234) then verifyPin(9999) opened the parent gate. The salted
+  // record must keep both the coercion and the digits-are-the-PIN rule.
+  store.clear();
+  await pin.setPin(1234);
+  assert.equal(await pin.verifyPin(9999), false, 'ANY 4-digit number opened the gate');
+  assert.equal(await pin.verifyPin(1234), true);
+  assert.equal(await pin.verifyPin('1234'), true, 'the number and its digits are one PIN');
+  const stored = storedHash();
+  assert.ok(stored.startsWith('p2:'), 'the salted record was not written: ' + stored);
+  assert.ok(!stored.includes('1234'), 'the plaintext PIN is in storage: ' + stored);
 });

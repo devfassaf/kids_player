@@ -5488,11 +5488,35 @@ test('PiP: the native half is declared, lock-gated, ordered, and identical in bo
   const stopAt = main.indexOf('public void onStop()');
   assert.ok(stopAt > 0, 'MainActivity lost its onStop override — a dismissed window leaves the video playing blind');
   const stopBody = main.slice(stopAt, stopAt + 220);
-  assert.ok(stopBody.indexOf('onPipActivityStopped()') >= 0
-      && stopBody.indexOf('onPipActivityStopped()') < stopBody.indexOf('super.onStop()'),
+  assert.ok(stopBody.indexOf('onPipActivityStopped(this)') >= 0
+      && stopBody.indexOf('onPipActivityStopped(this)') < stopBody.indexOf('super.onStop()'),
     'onStop calls super before the PiP hook');
 
   const plug = strip(readRepo('android/app/src/main/java/com/assaf/kidsplayer/KidsNativePlugin.java'));
+  // v1.3.0 — THE PiP X CLOSES THE APP, NATIVELY. The dismissal decision and the finish-and-kill
+  // stay in the plugin (a JS exitApp was tried in v1.0.99 and regressed); the close is never
+  // offered under screen pinning; it notes the legit leave, so the re-front watchdog cannot
+  // pull the app back over its own close; the kill is a delayed System.exit, so the next launch
+  // is a cold start with no warm layer; and the close never calls stopLockTask (v1.0.36).
+  {
+    const at = plug.indexOf('static void onPipActivityStopped(Activity a)');
+    assert.ok(at > 0, 'onPipActivityStopped lost its Activity — a dismissed window can no longer close the app');
+    const body = javaMethodBody(plug, at);
+    assert.ok(body.includes('if (dismissed) closeDismissedPip(a);'),
+      'a dismissed PiP window no longer closes the app');
+    assert.ok(body.includes('o.put("dismissed", dismissed);') && body.includes('notifyListeners("pipHidden"'),
+      'the JS pipHidden door is gone — the playhead would not be banked before the close');
+    const cAt = plug.indexOf('private static void closeDismissedPip(Activity a)');
+    assert.ok(cAt > 0, 'closeDismissedPip is gone — the X has no close');
+    const c = javaMethodBody(plug, cAt);
+    assert.ok(c.includes('inLockTaskStatic(a)'), 'the close is not refused under screen pinning');
+    assert.ok(c.includes('noteLegitLeave();'), 'the close does not note the legit leave — the re-front watchdog would fight it');
+    assert.ok(c.includes('a.finishAndRemoveTask();'), 'the close does not finish the task');
+    assert.ok(/postDelayed\(\(\) -> System\.exit\(0\), PIP_CLOSE_KILL_MS\)/.test(c),
+      'the close does not end the process after the finish — a warm reopen would carry the leftover layer');
+    assert.ok(!c.includes('stopLockTask'), 'the close unpins the task — stopLockTask raises the keyguard (v1.0.36)');
+    assert.ok(c.indexOf('finishAndRemoveTask') < c.indexOf('System.exit'), 'the process exits before the finish');
+  }
   // ⚠️ THE KIOSK GATE IS NATIVE TOO: maybeEnterPip must refuse under screen pinning even
   // if a stale eligibility was pushed — the OS would refuse anyway, but the decision must
   // be ours, not an OS side effect.

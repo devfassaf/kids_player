@@ -159,7 +159,9 @@ test('every catalogued command builds, reads back identically, and carries its o
     play: { key: 'yt:abc123' }, volume: { pct: 40 }, ring: { sec: 12 },
     say: { text: 'בואו לאכול', speak: true }, profile: { id: 'p_1' }, rename: { name: 'הטאבלט של נועם' },
     media: { file: '1AbCdEfGhIjKlMnOpQrStUvWxYz012345', auto: true },
-    peek: { action: 'start', session: 's0123456789abcdefghi' }
+    peek: { action: 'start', session: 's0123456789abcdefghi' },
+    call: { action: 'ring', session: 's0123456789abcdefghi', name: 'נועם' },
+    screen: { action: 'off' }, locate: null
   };
   assert.deepEqual(Object.keys(samples).sort(), Object.keys(COMMANDS).sort(), 'a new command needs a sample here');
   for (const [t, x] of Object.entries(samples)) {
@@ -181,7 +183,11 @@ test('every catalogued command builds, reads back identically, and carries its o
   assert.equal(isCommandType('peek'), true, 'the overt peek is the one capture command');
   assert.equal(isCommandType('camera'), false);
   assert.equal(isCommandType('microphone'), false);
-  assert.equal(isCommandType('locate'), false);
+  // The location read IS a command since v1.3.0 (docs/REMOTE_CONTROL.md §14.3): one read, on
+  // demand, judged and armed on the tablet — it captures no camera, microphone or screen, and it
+  // is the only way a position leaves the device.
+  assert.equal(isCommandType('locate'), true, 'the on-demand location read is a catalogued command (v1.3.0)');
+  assert.equal(isCommandType('call'), true, 'the live call is a catalogued command (v1.3.0)');
 });
 
 test('command values are normalized, and what cannot be normalized is refused', () => {
@@ -587,7 +593,7 @@ test('an ack\'s ok is DERIVED from its code — a blob cannot paint a green tick
 
 test('registry + status are read totally and clipped — they are drawn on the parent\'s screen', () => {
   const dev = readDeviceRecord(makeDeviceRecord({ name: 'הטאבלט של נועם', model: 'Lenovo TB-X606F', role: 'parent', app: '1.2.0', tv: 1 }, { at: T0 }));
-  assert.deepEqual(dev, { at: T0, name: 'הטאבלט של נועם', model: 'Lenovo TB-X606F', role: 'parent', app: '1.2.0', tv: false });
+  assert.deepEqual(dev, { at: T0, name: 'הטאבלט של נועם', model: 'Lenovo TB-X606F', role: 'parent', app: '1.2.0', tv: false, fcm: null });
   assert.equal(readDeviceRecord({ v: 1, at: T0, role: 'admin', name: 'x'.repeat(500) }).role, 'controlled', 'unknown role = the default');
   assert.equal(readDeviceRecord({ v: 1, at: T0, name: 'x'.repeat(500) }).name.length, 40);
   assert.equal(readDeviceRecord({ v: 1, at: T0, name: { toString: () => 'boom' } }).name, '');
@@ -613,8 +619,12 @@ test('registry + status are read totally and clipped — they are drawn on the p
   assert.deepEqual(bare, {
     at: T0, fg: false, mode: 'sse', app: '', profile: null, view: '', folder: null, play: null,
     vol: null, volMax: 100, keys: false, dim: 0, batt: null, chg: false, lock: null, contain: null, kiosk: false,
-    peek: 'off', peekWhy: null, want: {}
+    peek: 'off', peekWhy: null, call: 'off', admin: false, loc: 'off', want: {}
   });
+  // v1.3.0 — the call, the admin right and the location switch read as their safe answers
+  assert.equal(readStatus({ v: 1, at: T0, call: 'capturing', admin: 1, loc: 'on' }).call, 'off', 'an unknown call word is no call');
+  assert.equal(readStatus({ v: 1, at: T0, call: 'live', admin: true, loc: 'armed' }).loc, 'armed');
+  assert.equal(readStatus({ v: 1, at: T0, call: 'live' }).call, 'live');
   assert.equal(readStatus(null), null);
   assert.equal(readStatus({ v: 1 }), null);
 });
@@ -1000,38 +1010,41 @@ test('commandGate: what may act on the screen the tablet is showing', () => {
 
   // a parent is holding the tablet (parent screen / code screen): nothing moves under them
   const parent = { parentScreen: true };
-  for (const t of ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume']) {
+  for (const t of ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'call']) {
     assert.equal(L.commandGate(t, parent), 'parent-screen', t);
   }
-  for (const t of ['ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename']) {
+  for (const t of ['ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'screen', 'locate']) {
     assert.equal(L.commandGate(t, parent), null, t + ' does not move the screen');
   }
 
   // a rest break is on screen: nothing may START a video or walk off the lock screen…
   const locked = { locked: true };
-  for (const t of ['play', 'resume', 'next', 'home', 'profile']) assert.equal(L.commandGate(t, locked), 'locked', t);
-  // …but silence, a message, finding the tablet and leaving the app are not an escape
-  for (const t of ['pause', 'stop', 'exit', 'say', 'media', 'ring', 'volume', 'refresh', 'ping']) {
+  for (const t of ['play', 'resume', 'next', 'home', 'profile', 'call']) assert.equal(L.commandGate(t, locked), 'locked', t);
+  // …but silence, a message, finding the tablet and leaving the app are not an escape — nor is
+  // a screen-off (it only darkens) or a location read (it changes nothing the child sees)
+  for (const t of ['pause', 'stop', 'exit', 'say', 'media', 'ring', 'volume', 'refresh', 'ping', 'screen', 'locate']) {
     assert.equal(L.commandGate(t, locked), null, t);
   }
 
   // a dialog is waiting for an answer, or a profile is still loading: nothing new is put
   // on the screen under it — but silence, a stop and leaving the app still obey
   const busy = { busy: true };
-  for (const t of ['play', 'resume', 'next', 'home', 'profile']) assert.equal(L.commandGate(t, busy), 'busy', t);
-  for (const t of ['pause', 'stop', 'exit', 'say', 'media', 'ring', 'volume', 'refresh', 'ping', 'rename']) {
+  for (const t of ['play', 'resume', 'next', 'home', 'profile', 'call']) assert.equal(L.commandGate(t, busy), 'busy', t);
+  for (const t of ['pause', 'stop', 'exit', 'say', 'media', 'ring', 'volume', 'refresh', 'ping', 'rename', 'screen', 'locate']) {
     assert.equal(L.commandGate(t, busy), null, t);
   }
 
   // the profile picker: there is no library to act on
   const picker = { hasProfile: false };
   for (const t of ['play', 'pause', 'resume', 'next', 'stop', 'home', 'refresh']) assert.equal(L.commandGate(t, picker), 'no-profile', t);
-  for (const t of ['ping', 'volume', 'ring', 'say', 'media', 'exit', 'profile', 'rename', 'peek']) assert.equal(L.commandGate(t, picker), null, t);
-  // …and between them the four lists above name EVERY verb: a new one is placed deliberately
+  for (const t of ['ping', 'volume', 'ring', 'say', 'media', 'exit', 'profile', 'rename', 'peek', 'call', 'screen', 'locate']) assert.equal(L.commandGate(t, picker), null, t);
+  // …and between them the lists above name EVERY verb: a new one is placed deliberately
   // `peek` is placed deliberately, and NOT behind the parent screen: a parent at the tablet is
   // exactly the one who may judge a peek, and the banner shows over that screen too. The tablet's
-  // own judgement (peeklogic.judgePeek) decides it.
-  const judged = { parent: ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'peek'] };
+  // own judgement (peeklogic.judgePeek) decides it. `call` (v1.3.0) IS behind the parent screen
+  // and behind a lock or a busy card (calllogic.judgeRing decides the rest on the tablet), while
+  // `screen` and `locate` answer to nothing on the screen: the tablet's own rules judge them.
+  const judged = { parent: ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'peek', 'call', 'screen', 'locate'] };
   assert.deepEqual([...judged.parent].sort(), Object.keys(L.COMMANDS).sort(), 'a new command must be judged against a parent holding the tablet');
 
   // the answer a parent can act on first
@@ -1084,7 +1097,7 @@ test('sentText: "sent" and "done" are two signals, and a tablet\'s "no" is said 
   assert.deepEqual(L.wantText({ sent: { at: 5, state: 'sent' }, ack: { at: 5, st: 'slow' } }), { text: ACK_CODES.slow, kind: 'warn' });
   assert.ok(L.auditLine({ at: 1, dir: 'in', t: 'pause', from: null, ok: false, code: 'slow' }).endsWith(' · ' + ACK_CODES.slow));
   for (const code of Object.keys(ACK_CODES)) {
-    if (code === 'ok' || code === 'dup' || code === 'slow') continue;
+    if (code === 'ok' || code === 'dup' || code === 'slow' || code === 'loc-queued') continue; // said as is (location-ack.test)
     assert.equal(L.refusalText(code), 'לא בוצע — ' + ACK_CODES[code], code);
     assert.equal(ACK_CODES[code].includes('לא בוצע'), false, code + ' would read "not done — … not done"');
     assert.equal(L.sentText({ state: 'done', ack: { ok: false, code } }).text, L.refusalText(code), code);
@@ -1441,6 +1454,15 @@ test('rotate / disable / url results: a change that has not reached the backup i
   assert.equal(L.disableResultText({ ok: true, pushed: false }).kind, 'warn');
   assert.equal(L.disableResultText({ ok: false }).kind, 'err');
   assert.equal(L.disableResultText(undefined).kind, 'err');
+  // a refusal with a cause says the cause, not a generic "try again": a foreign key is not switched off from here…
+  const foreign = L.disableResultText({ ok: false, reason: 'account' });
+  assert.equal(foreign.kind, 'warn');
+  assert.match(foreign.text, /חשבון Google אחר/, 'the account, not the switch, is why nothing was turned off');
+  assert.notEqual(foreign.text, L.disableResultText({ ok: false }).text, 'the cause is not the generic refusal');
+  // …and an account that cannot be named asks for the connection, the same remedy as switching on
+  const unnamed = L.disableResultText({ ok: false, reason: 'retry' });
+  assert.equal(unnamed.kind, 'err');
+  assert.match(unnamed.text, /חשבון Google/);
 
   assert.equal(L.urlResultText({ ok: true, pushed: true, url: 'https://x.firebaseio.com' }).kind, 'ok');
   assert.equal(L.urlResultText({ ok: true, pushed: false, url: 'https://x.firebaseio.com' }).kind, 'warn');
@@ -1670,12 +1692,23 @@ test('peekSupported: the overt peek is offered only to a tablet on 1.3.0 or late
   assert.equal(L.peekOffer({ version: '1.3.0-dev', state: 'armed', known: true }).enabled, true, 'an armed 1.3.0 debug build is offered it');
 });
 
+test('a start a parent stopped WHILE the camera was opening reaches the phone as "stopped" — the tablet\'s word is kept, not turned into an error', () => {
+  const ack = readAck(makeAck({ at: T0, ok: false, code: 'stopped', from: TAB }));
+  assert.equal(ack.code, 'stopped', 'the code survives the ack');
+  assert.equal(ack.ok, false);
+  assert.equal(L.peekRefusalText(ack.code), 'ההצצה נעצרה לפני שהתחילה', 'the phone says it in the words of the tablet\'s table');
+  assert.notEqual(L.peekRefusalText(ack.code), L.peekRefusalText('error'), 'and not as a plain failure');
+});
+
 test('every peek refusal has words: the tablet\'s codes are ACK_CODES, the viewer\'s are its own, and a junk code reads as the plain refusal', () => {
   const plain = L.peekRefusalText('no-such-code');
   assert.ok(plain.length > 0);
-  for (const code of ['native', 'not-armed', 'not-foreground', 'covered', 'peeking', 'no-permission', 'no-media', 'bad', 'no-ack', 'write', 'ended', 'error']) {
+  for (const code of ['native', 'not-armed', 'not-foreground', 'covered', 'peeking', 'in-call', 'no-permission', 'no-media', 'stopped', 'bad', 'no-ack', 'write', 'ended', 'error']) {
     assert.ok(L.peekRefusalText(code).length > 0, `${code} has words`);
   }
+  // C8: a peek refused because a call is on says so in its own words, and never the screen-covered ones
+  assert.equal(L.peekRefusalText('in-call'), ACK_CODES['in-call'], 'a call on the tablet has its own words');
+  assert.notEqual(L.peekRefusalText('in-call'), L.peekRefusalText('covered'));
   assert.equal(L.peekRefusalText('not-armed'), ACK_CODES['not-armed'], 'the tablet\'s own words are the one set the panel shows');
   assert.equal(L.peekRefusalText('ok'), plain, '"ok" is never a refusal');
   for (const junk of [undefined, null, 7, {}, '__proto__', 'constructor']) {
@@ -1731,4 +1764,31 @@ test('a clip that will not play says why, in words', () => {
 test('the site-lock refusal has its own sentence, reported under its own word', () => {
   assert.equal(L.failureCode('no-site'), 'no-site');
   assert.match(ACK_CODES['no-site'], /ברשימה המאושרת/);
+});
+
+test('auditLine: a live call\'s own lines (calllogic.callLogLine) are shown as their sentence, never as "בוצע" (v1.3.0)', async () => {
+  const C = await import('../www/js/calllogic.js');
+  const lines = [
+    C.callLogLine('ring-in', { name: 'נועם' }),
+    C.callLogLine('accepted', {}),
+    C.callLogLine('started', { name: 'הטאבלט של מיה' }),
+    C.callLogLine('ended', { reason: 'background' }),
+    C.callLogLine('ended', { reason: 'declined' })
+  ];
+  for (const line of lines) {
+    const text = L.auditLine({ at: 1, dir: 'in', t: 'call', from: null, ok: true, code: line });
+    assert.equal(text, '⬇ ' + L.COMMANDS.call.label + ' · ' + line, line);
+  }
+  // the engine's own rows for the command keep their answers: a refusal, a done
+  assert.equal(L.auditLine({ at: 1, dir: 'in', t: 'call', from: null, ok: false, code: 'call-off' }),
+    '⬇ ' + L.COMMANDS.call.label + ' · ' + L.refusalText('call-off'));
+  assert.match(L.auditLine({ at: 1, dir: 'in', t: 'call', from: null, ok: true, code: 'ok' }), / · בוצע$/);
+  // only the call's own rows: a sentence-shaped code on another verb is not shown as text
+  assert.match(L.auditLine({ at: 1, dir: 'in', t: 'pause', from: null, ok: true, code: lines[0] }), / · בוצע$/);
+  // an outgoing row is the sender's line, unchanged
+  assert.match(L.auditLine({ at: 1, dir: 'out', t: 'call', to: null, ok: true, code: 'sent' }), / · נשלח$/);
+  // a sentence is clipped, and controls never reach the log
+  const long = L.auditLine({ at: 1, dir: 'in', t: 'call', from: null, ok: true, code: 'שיחה ' + 'א'.repeat(300) + '\n' });
+  assert.ok(Array.from(long.split(' · ').pop()).length <= 120);
+  assert.doesNotMatch(long, /\n/);
 });

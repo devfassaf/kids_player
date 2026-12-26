@@ -16,11 +16,13 @@
 
 import { createRemote } from './remote.js';
 import { createRtdb, normalizeDbUrl, typedDbUrl } from './rtdb.js';
-import { newFamilyKey, isFamilyKey, cryptoAvailable } from './remotecrypto.js';
-import { readDedupConfig, writeDedupConfig, enablePlan } from './remotelogic.js';
+import { newFamilyKey, isFamilyKey, cryptoAvailable, ownerBinding } from './remotecrypto.js';
+import { readDedupConfig, writeDedupConfig, enablePlan, ownerVerdict, familyKeyPushPlan } from './remotelogic.js';
 import { getSetting, getSettingStrict, putSetting, onSettingsWritten, ACCOUNT } from './settings.js';
-import { prefGet, prefSet, deviceStatus, isTv } from './platform.js';
+import { prefGet, prefSet, deviceStatus, isTv, fcmToken } from './platform.js';
 import { remoteDbUrl } from './keys.js';
+import { wakePlan, sendWake, wakeText, waitForOnline, WAKE_TIMEOUT_MS, WAKE_NOT_ONLINE_TEXT } from './wakeclient.js';
+import { readWakeSettings, WAKE_URL_KEY, WAKE_SECRET_KEY } from './wakesettings.js';
 
 /** The synced, ACCOUNT-scoped settings this feature owns. All three are STRINGS: the
  *  settings merge breaks an exact-timestamp tie by comparing String(value), and an object
@@ -28,6 +30,10 @@ import { remoteDbUrl } from './keys.js';
 export const KEY_SETTING = 'remoteKey';     // the family key, '' = switched off
 export const DEDUP_SETTING = 'remoteDedup'; // the "same press" windows, a JSON string
 export const URL_SETTING = 'remoteDbUrl';   // the family's OWN database, '' = the build's
+// The Google account the family key belongs to: ownerBinding() of its Drive permission id, '' =
+// none. A key is used ONLY while this binding matches the account the device is signed into, and
+// a key is never uploaded to another account's document (keyVerdict, filterFamilySettings).
+export const OWNER_SETTING = 'remoteOwner';
 
 let hooks = {};
 let engine = null;
@@ -41,13 +47,26 @@ let watching = false;
  *   appStatus(ctx) → the fields of this device's status
  *   runCommand(cmd) → { ok, code }        applyWant(name, plan, ctx) → { ok, code }
  *   onChange(kind)                         — the engine's view changed (repaint)
+ *   inUse() → boolean                      — the child is using the tablet NOW (R6: the poll cadence; synchronous)
  *   pullBackup() → { on, ok }              — a FORCED Drive pull; `on` = backup enabled here
  *   pushBackup() → boolean                 — upload the settings now
+ *   fcmToken() → string | {token} | null   — this device's FCM token (default: platform's)
+ *   wake: { settings(), post(request), now(), sleep(ms), randomBytes(), online(id), card(id),
+ *           lastWakeAt(id), noteWake(id, at), log(line, ok) }
+ *                                          — the wake before a command (§14.3); every field is
+ *                                            optional but post: without it no wake is sent.
+ *                                            log(line, ok) is what the parent is told (app.js shows
+ *                                            it on screen); sleep(ms) is the wait for a woken tablet
  */
 export function configureRemote(h) { hooks = h && typeof h === 'object' ? h : {}; }
 
 async function callHook(name, fallback, ...args) {
   try { return typeof hooks[name] === 'function' ? await hooks[name](...args) : fallback; } catch { return fallback; }
+}
+
+/** The synchronous twin of callHook: the engine's tick asks every two seconds. A throw answers the fallback. */
+function syncHook(name, fallback) {
+  try { return typeof hooks[name] === 'function' ? hooks[name]() : fallback; } catch { return fallback; }
 }
 
 /**
@@ -73,8 +92,79 @@ const store = {
  * nothing is minted (enableRemote).
  */
 async function readKey() {
+  const { verdict, key } = await keyVerdict();
+  // an account that cannot be NAMED rejects: the engine retries, and nothing is minted or wiped meanwhile
+  if (verdict === 'unknown') throw new Error('account-unknown');
+  return verdict === 'mine' ? key : '';
+}
+
+/**
+ * This device's account binding: ownerBinding() of the Drive permission id of the account it is
+ * signed into. '' when that cannot be established (no sign-in, no network) — never a match.
+ */
+async function accountBinding() {
+  const id = await callHook('accountId', '');
+  return ownerBinding(typeof id === 'string' ? id : '');
+}
+
+/**
+ * The family key's verdict on THIS device (ownerVerdict), with the key it concerns. A store that
+ * cannot be read REJECTS. The account is asked only when there is a key to judge.
+ */
+async function keyVerdict() {
   const k = await getSettingStrict(ACCOUNT, KEY_SETTING, '');
-  return typeof k === 'string' ? k : '';
+  const key = typeof k === 'string' ? k : '';
+  if (key === '') return { verdict: 'none', key: '' };
+  const o = await getSettingStrict(ACCOUNT, OWNER_SETTING, '');
+  const verdict = ownerVerdict({ key, bound: typeof o === 'string' ? o : '', mine: await accountBinding() });
+  return { verdict, key };
+}
+
+/**
+ * The push's view of the family key entries, asked BEFORE drive.js reads the account's own
+ * document: true when that read must happen first (familyKeyPushPlan).
+ */
+export async function familyKeyNeedsRemote() {
+  const { verdict, key } = await keyVerdict();
+  return familyKeyPushPlan({ verdict, key }).needRemote;
+}
+
+/**
+ * The settings bag a push uploads (drive.js, AFTER reading the account's document when it had
+ * to). A key that is foreign or unproven is WITHHELD: its entries leave the bag, and the merge
+ * keeps whatever the account's document already holds. A key the document holds exactly is
+ * CLAIMED: this device writes its binding and the push carries it. `local` is never mutated.
+ */
+export async function filterFamilySettings(local, remote) {
+  const bag = { account: { ...((local && local.account) || {}) }, profiles: (local && local.profiles) || {} };
+  const text = (b, name) => (b && b[name] && typeof b[name].v === 'string' ? b[name].v : '');
+  const key = text(bag.account, KEY_SETTING);
+  const bound = text(bag.account, OWNER_SETTING);
+  const mine = key === '' ? '' : await accountBinding();
+  const verdict = ownerVerdict({ key, bound, mine });
+  const plan = familyKeyPushPlan({ verdict, key, documentKey: text(remote && remote.account, KEY_SETTING) });
+  if (plan.claim) {
+    await putSetting(ACCOUNT, OWNER_SETTING, mine); // this device's own store: the engine reads the binding from here
+    bag.account[OWNER_SETTING] = { v: mine, at: Date.now() };
+  }
+  if (plan.withhold) { delete bag.account[KEY_SETTING]; delete bag.account[OWNER_SETTING]; }
+  return bag;
+}
+
+/*
+ * One push per process proves an unclaimed key (ownerVerdict): the push reads the account's own
+ * document and claims the key only when that document holds the same key. Latched for the process,
+ * because the push writes the settings it read, which notifies the listener below — a refresh that
+ * listener starts must not start another push.
+ */
+let claimTried = false;
+async function claimUnclaimedKey() {
+  if (claimTried) return;
+  let v;
+  try { v = await keyVerdict(); } catch { return; }
+  if (v.verdict !== 'unclaimed') return;
+  claimTried = true;
+  await callHook('pushBackup', false);
 }
 
 /** The family's own database when they set one, else the one this build ships with. */
@@ -106,7 +196,51 @@ async function deviceInfo() {
   try { tv = (await isTv()) === true; } catch { tv = false; }
   let app = '';
   try { app = (await (await import('./update.js')).currentVersion()) || ''; } catch { app = ''; }
-  return { model: model || (tv ? 'טלוויזיה' : ''), app, tv };
+  const out = { model: model || (tv ? 'טלוויזיה' : ''), app, tv };
+  // the wake's token (§14.3) rides on the card only when there is a real one — never a
+  // placeholder, never an empty string: an absent field is what "cannot be woken" looks like.
+  // The wait for it is bounded (cardFcmNow): the native getToken call may stay pending in the
+  // background, and the engine does not wait for it past FCM_TOKEN_WAIT_MS.
+  const fcm = await cardFcmNow();
+  if (fcm) out.fcm = fcm;
+  return out;
+}
+
+/** What this device hands the engine for its card (model, app, tv and — with a token — fcm). */
+export function remoteDeviceInfo() { return deviceInfo(); }
+
+/** The FCM token as the device card may carry it → a string of 1–300 characters, or null. */
+export function cardFcm(t) {
+  const s = t && typeof t === 'object' ? t.token : t;
+  return typeof s === 'string' && s.length >= 1 && s.length <= 300 ? s : null;
+}
+
+/** How long the device card waits for this device's native FCM token (§14.3). The native getToken
+ *  call may stay pending in the background; the engine does NOT wait for it past this bound. A
+ *  late token leaves the card without fcm (no wake is sent to this device), and is not put on the
+ *  card later: the card is read once per engine build. */
+export const FCM_TOKEN_WAIT_MS = 3000;
+const FCM_LATE = Object.freeze({ late: true });
+let fcmLateNoted = false;
+
+/** The card's fcm → a valid token, or null: when the read fails, or is still pending after the bound. */
+async function cardFcmNow() {
+  const read = typeof hooks.fcmToken === 'function' ? hooks.fcmToken : fcmToken;
+  let timer = null;
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(FCM_LATE), FCM_TOKEN_WAIT_MS); });
+  try {
+    const t = await Promise.race([Promise.resolve().then(() => read()), late]);
+    if (t !== FCM_LATE) return cardFcm(t);
+    if (!fcmLateNoted) {
+      fcmLateNoted = true; // once per process: a token that stays pending is one fact, not one per card
+      try { console.warn('remote control: the FCM token did not arrive within ' + FCM_TOKEN_WAIT_MS + ' ms; the device card goes without it'); } catch { /* a log line */ }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Build (or rebuild, when the database address changed) the engine. Serialized. */
@@ -132,16 +266,139 @@ function build() {
       readDedup: () => getSettingStrict(ACCOUNT, DEDUP_SETTING, ''),
       deviceInfo,
       appStatus: (ctx) => callHook('appStatus', {}, ctx),
+      inUse: () => syncHook('inUse', true),
       runCommand: (cmd) => callHook('runCommand', { ok: false, code: 'unsupported' }, cmd),
       applyWant: (name, plan, ctx) => callHook('applyWant', { ok: false, code: 'unsupported' }, name, plan, ctx),
       onChange: (kind) => { try { if (typeof hooks.onChange === 'function') hooks.onChange(kind); } catch { /* a repaint must not break the engine */ } }
     });
+    withWake(engine);
     await engine.init();
     if (foreground) await engine.setForeground(true);
     if (watching) await engine.watch();
     return engine;
   }).catch(() => engine);
   return chain;
+}
+
+/* ---------------- the wake before a command (§14.3) ---------------- */
+
+const lastWakes = new Map(); // target id → when this phone last asked for its wake
+const inFlight = new Map();  // target id → the command gate in progress (a Promise<boolean>)
+
+function wakeDeps(e) {
+  const w = hooks.wake && typeof hooks.wake === 'object' ? hooks.wake : {};
+  const fn = (name, fallback) => (typeof w[name] === 'function' ? w[name] : fallback);
+  const device = (id) => {
+    try { return e.listDevices().find((d) => d.id === id) || null; } catch { return null; }
+  };
+  return {
+    settings: fn('settings', async () => readWakeSettings({
+      [WAKE_URL_KEY]: await getSetting(ACCOUNT, WAKE_URL_KEY, ''),
+      [WAKE_SECRET_KEY]: await getSetting(ACCOUNT, WAKE_SECRET_KEY, '')
+    })),
+    post: fn('post', null),
+    now: fn('now', () => Date.now()),
+    sleep: fn('sleep', (ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+    randomBytes: fn('randomBytes', () => globalThis.crypto.getRandomValues(new Uint8Array(16))),
+    // a device this phone does not know is NOT "offline": no wake for it (null ⇒ skip)
+    online: fn('online', (id) => { const d = device(id); return d ? d.online === true : null; }),
+    card: fn('card', (id) => { const d = device(id); return d ? d.rec : null; }),
+    lastWakeAt: fn('lastWakeAt', (id) => lastWakes.get(id)),
+    noteWake: fn('noteWake', (id, at) => { lastWakes.set(id, at); }),
+    log: fn('log', () => {})
+  };
+}
+
+/**
+ * The clock a wake request is SIGNED with (§14.3): the engine's server time — the clock the relay
+ * judges freshness by, and the one every engine stamp is taken from. The engine answers with this
+ * device's clock plus the offset it measured, so the device's own clock is only the fallback for a
+ * call that has no engine to ask. The wake's gap rule (wakePlan) keeps reading the device clock.
+ */
+function signClock(e, deviceNow) {
+  try {
+    const t = e && typeof e.serverNow === 'function' ? e.serverNow() : null;
+    if (typeof t === 'number' && Number.isFinite(t)) return t;
+  } catch { /* the device's own clock below */ }
+  return deviceNow();
+}
+
+/**
+ * Before a command goes to a tablet that is OFFLINE, ask the family's relay for ONE wake
+ * (wakeclient.wakePlan decides). The wake carries no command. → { ok, code } when a wake was asked
+ * for, or when an offline tablet could be woken but no relay is set up; null when none was due.
+ * Never rejects. The secret goes to sendWake only: it is never part of a line the parent reads.
+ */
+async function wakeFirst(e, to) {
+  try {
+    const d = wakeDeps(e);
+    if (typeof d.post !== 'function') return null;
+    const s = await d.settings();
+    const relay = readWakeSettings({ [WAKE_URL_KEY]: s && s.url, [WAKE_SECRET_KEY]: s && s.secret });
+    const card = await d.card(to);
+    const token = card && card.role !== 'parent' ? cardFcm(card.fcm) : null;
+    const now = d.now();
+    const online = await d.online(to);
+    const plan = wakePlan({
+      lastWakeAt: await d.lastWakeAt(to),
+      now,
+      online,
+      configured: relay.url !== null,
+      hasToken: token !== null
+    });
+    if (plan !== 'wake') return null;
+    // noted BEFORE the request: a second command pressed while this one waits is not a second wake
+    await d.noteWake(to, now);
+    const r = await sendWake({
+      url: relay.url, secret: relay.secret, token,
+      now: () => signClock(e, d.now), randomBytes: d.randomBytes, post: d.post, timeoutMs: WAKE_TIMEOUT_MS
+    });
+    return { ok: r.ok, code: r.code };
+  } catch {
+    return null;
+  }
+}
+
+/** What the parent is told about a wake or a wait (the log hook; app.js shows it on screen). */
+function say(d, line, ok) {
+  try { d.log(line, ok === true); } catch { /* a line must not stop a command */ }
+}
+
+/**
+ * The gate in front of every command to a tablet (§14.3). An ONLINE (or unknown) tablet gets its
+ * command at once. An OFFLINE one is woken first; when the wake was accepted, the command waits for
+ * the tablet to report online: a closed tablet needs seconds to boot and connect, a command lives
+ * 20–60 s, and a stamp taken before the tablet can read it would often expire first. The wait is
+ * bounded (WAKE_ONLINE_MAX_MS), and a tablet that never comes up gets no command at all. Commands
+ * pressed meanwhile join the same wake and wait. A failed wake lets its command go, as before.
+ * → true to send now, false to send nothing. Never rejects.
+ */
+async function commandMayGo(e, to) {
+  if (inFlight.has(to)) return inFlight.get(to);
+  const d = wakeDeps(e);
+  const gate = (async () => {
+    let r = null;
+    try { r = await wakeFirst(e, to); } catch { r = null; }
+    if (r) say(d, wakeText(r.code), r.ok === true);
+    if (!r || r.ok !== true) return true;
+    const up = await waitForOnline({ online: async () => (await d.online(to)) === true, sleep: d.sleep });
+    if (!up) say(d, WAKE_NOT_ONLINE_TEXT, false);
+    return up;
+  })().catch(() => true);
+  inFlight.set(to, gate);
+  try { return await gate; } finally { if (inFlight.get(to) === gate) inFlight.delete(to); }
+}
+
+/** Wrap the engine's outbound command: the gate first, then the send — unless the gate refuses. */
+function withWake(e) {
+  const send = e.send;
+  e.send = async (to, type, value) => {
+    let go = true;
+    try { go = await commandMayGo(e, to); } catch { go = true; }
+    if (!go) return { ok: false, error: 'offline' };
+    return send(to, type, value);
+  };
+  return e;
 }
 
 /** The engine, built on first use. Never rejects; null only if construction itself failed. */
@@ -176,6 +433,7 @@ export async function remoteWatch(on) {
  * parent changed one of them here. → true when the key changed.
  */
 export async function remoteRefresh() {
+  await claimUnclaimedKey();
   const e = await build();
   if (!e) return false;
   try { return (await e.refreshKey()) === true; } catch { return false; }
@@ -184,6 +442,11 @@ export async function remoteRefresh() {
 /** A local fact changed (a video started, a lock was released with the code…). */
 export function remoteStatusChanged() {
   try { if (engine) engine.statusChanged(); } catch { /* never throws by contract */ }
+}
+
+/** The child touched the screen: the tablet stays on the faster poll for a while (R6). */
+export function remoteTouch() {
+  try { if (engine) engine.touch(); } catch { /* a hint: it never throws */ }
 }
 
 /**
@@ -237,17 +500,26 @@ export async function enableRemote() {
   const b = await callHook('pullBackup', { on: false, ok: false });
   // "is there a key already?" has to be ANSWERED. A store that could not be read is not a
   // family without a key, and minting over it would split the family into two mailboxes.
-  let held;
-  try { held = await readKey(); } catch { return { ok: false, reason: 'retry' }; }
-  const plan = enablePlan({ hasKey: isFamilyKey(held), backupOn: !!b && b.on === true, pulled: !!b && b.ok === true });
+  let kv;
+  try { kv = await keyVerdict(); } catch { return { ok: false, reason: 'retry' }; }
+  // An UNCLAIMED key (minted before owners existed) is adopted, never minted over: a second key beside
+  // the family's own would split the family. Its claim is proven by the push that follows.
+  const hasKey = (kv.verdict === 'mine' || kv.verdict === 'unclaimed') && isFamilyKey(kv.key);
+  const plan = enablePlan({ hasKey, backupOn: !!b && b.on === true, pulled: !!b && b.ok === true });
   if (plan === 'need-backup' || plan === 'retry') return { ok: false, reason: plan };
   let pushed = true;
   if (plan === 'mint') {
     const key = newFamilyKey();
     if (!isFamilyKey(key)) return { ok: false, reason: 'nocrypto' };
+    // a key is minted for THIS account only, and only when this account can be named
+    const mine = await accountBinding();
+    if (!mine) return { ok: false, reason: 'retry' };
+    // the key FIRST: under someone else's binding a key is inert, but a binding written over a foreign key would make it this account's
     await putSetting(ACCOUNT, KEY_SETTING, key);
+    await putSetting(ACCOUNT, OWNER_SETTING, mine);
     pushed = (await callHook('pushBackup', false)) === true;
   }
+  if (plan === 'adopt' && kv.verdict === 'unclaimed') await callHook('pushBackup', false);
   await remoteRefresh();
   return { ok: true, adopted: plan === 'adopt', pushed };
 }
@@ -264,13 +536,17 @@ export async function rotateRemoteKey() {
   const b = await callHook('pullBackup', { on: false, ok: false });
   if (!b || b.on !== true) return { ok: false, reason: 'need-backup' };
   if (b.ok !== true) return { ok: false, reason: 'retry' };
+  // the new key is bound to THIS account, so the account must be nameable before anything is wiped
+  const mine = await accountBinding();
+  if (!mine) return { ok: false, reason: 'retry' };
   const e = await build();
   if (e) {
     try { await e.refreshKey(); await e.wipeFamily(); } catch { /* an unreachable mailbox is left as it is */ }
   }
   const key = newFamilyKey();
   if (!isFamilyKey(key)) return { ok: false, reason: 'nocrypto' };
-  await putSetting(ACCOUNT, KEY_SETTING, key);
+  await putSetting(ACCOUNT, KEY_SETTING, key); // the key FIRST (see enableRemote)
+  await putSetting(ACCOUNT, OWNER_SETTING, mine);
   const pushed = (await callHook('pushBackup', false)) === true;
   await remoteRefresh();
   return { ok: true, pushed };
@@ -282,7 +558,18 @@ export async function rotateRemoteKey() {
  * A single device opts out with its ROLE ("this is a parent's device"), not with this.
  */
 export async function disableRemote() {
+  let kv;
+  try { kv = await keyVerdict(); } catch { return { ok: false, reason: 'retry' }; }
+  // an UNCLAIMED key is proven (or not) by a push before anything is switched off for the family
+  if (kv.verdict === 'unclaimed') {
+    await callHook('pushBackup', false);
+    try { kv = await keyVerdict(); } catch { return { ok: false, reason: 'retry' }; }
+  }
+  if (kv.verdict === 'unknown') return { ok: false, reason: 'retry' };
+  // a key that belongs to ANOTHER account is not this family's to switch off: nothing is written to any account's document
+  if (kv.verdict === 'foreign' || kv.verdict === 'unclaimed') return { ok: false, reason: 'account' };
   await putSetting(ACCOUNT, KEY_SETTING, '');
+  await putSetting(ACCOUNT, OWNER_SETTING, '');
   const pushed = (await callHook('pushBackup', false)) === true;
   await remoteRefresh();
   return { ok: true, pushed };

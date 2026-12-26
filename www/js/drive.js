@@ -149,9 +149,21 @@ export function restoreScopeCorrection({ existing = null, ps = null, profileId =
   return existing.libraryId === 'lib:p:' + profileId && wanted !== existing.libraryId ? wanted : null;
 }
 
-export function decidePush({ fileId = null, remoteVersion = null, lastRemoteVersion = '', remoteRead = null } = {}) {
+/**
+ * PURE: whether pushDrive must READ the remote before it writes. A file the SEARCH found is always read:
+ * `remoteVersion` is per file, so a version that equals the one we last wrote proves nothing about a file we
+ * never wrote (another file, or a re-created backup). The shortcut used to PATCH such a file unread (G4).
+ */
+export function needRemoteRead({ fileId = null, searched = false, remoteVersion = null, lastRemoteVersion = '' } = {}) {
+  if (!fileId) return false;
+  if (searched) return true;
+  return String(remoteVersion ?? '') !== String(lastRemoteVersion || '');
+}
+
+export function decidePush({ fileId = null, remoteVersion = null, lastRemoteVersion = '', remoteRead = null, searched = false } = {}) {
   if (!fileId) return { action: 'create', useRemote: false, reason: 'no-file' };
-  if (String(remoteVersion ?? '') === String(lastRemoteVersion || '')) {
+  // G4: a file the search found is never "unchanged since our write", whatever its version says (needRemoteRead)
+  if (!searched && String(remoteVersion ?? '') === String(lastRemoteVersion || '')) {
     return { action: 'write', useRemote: false, reason: 'unchanged-since-our-write' };
   }
   // changed since our last write (or we could not establish the version at all)
@@ -1033,14 +1045,48 @@ export function schedulePush(profiles) {
   pushTimer = setTimeout(() => { pushDrive(profiles).catch(() => {}); }, 60 * 1000);
 }
 
+/**
+ * The Drive permission id of the account this app is signed into: the one name the family key is
+ * bound to (remotecrypto.ownerBinding). Throws when it cannot be read: a caller must never guess an owner.
+ */
+let permissionIdCache = { token: '', id: '' };
+export async function accountPermissionId() {
+  const token = await getAccessToken({ interactive: false });
+  if (!token) throw new Error('no-token');
+  // Cached per ACCESS TOKEN: a token belongs to one account, so after a re-authorization (possibly for
+  // another account) the old account's id is never answered for the new token.
+  if (permissionIdCache.token === token) return permissionIdCache.id;
+  const r = await api(token, { url: `${DRIVE}/about?fields=user(permissionId)`, responseType: 'json' });
+  if (r.status !== 200) throw new Error('about-' + r.status);
+  const data = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+  const id = data && data.user && data.user.permissionId;
+  if (typeof id !== 'string' || id === '') throw new Error('no-permission-id');
+  permissionIdCache = { token, id };
+  return id;
+}
+
 export async function pushDrive(profiles) {
   const token = await getAccessToken({ interactive: false });
   if (!token) { await patchDriveMeta({ pendingPush: true }); return { ok: false, error: 'no-token' }; }
 
   const meta = (await getMeta('drive')) || {};
   const localDoc = parseDb(serializeDb(await buildLocalDoc(profiles)));
+  // The family key entries leave this device only where they belong (remotehost.filterFamilySettings).
+  // The guard is loaded here, and a push WITHOUT it never happens: a missing guard must not mean "upload anyway".
+  let fam = null;
+  try { fam = await import('./remotehost.js'); } catch { fam = null; }
+  if (!fam || typeof fam.familyKeyNeedsRemote !== 'function' || typeof fam.filterFamilySettings !== 'function') {
+    await patchDriveMeta({ pendingPush: true });
+    return { ok: false, error: 'settings-guard-missing' };
+  }
+  let settingsNeedRemote = false;
+  try { settingsNeedRemote = (await fam.familyKeyNeedsRemote()) === true; } catch {
+    await patchDriveMeta({ pendingPush: true });
+    return { ok: false, error: 'settings-unreadable' };
+  }
 
   let fileId = meta.dbFileId;
+  let searched = false; // true once the SEARCH found the file: such a file is always read before it is written (G4)
   let remoteVersion = null;
   let probeFailed = false;
   if (fileId) {
@@ -1058,22 +1104,32 @@ export async function pushDrive(profiles) {
       await patchDriveMeta({ pendingPush: true });
       return { ok: false, error: 'search-failed:' + String((e && e.message) || e) };
     }
-    if (found) { fileId = found.id; remoteVersion = found.version; }
+    if (found) { fileId = found.id; remoteVersion = found.version; searched = true; }
   }
 
   // The remote is only read when it changed since OUR last write, and an unreadable
   // remote ABORTS. Merging `null` used to yield localDoc, i.e. a blind overwrite in the
   // exact branch meant to protect the peer's changes.
-  const needRemote = !!fileId && String(remoteVersion ?? '') !== String(meta.lastRemoteVersion || '');
-  const remoteRead = needRemote ? await readDbFile(token, fileId) : null;
-  const plan = decidePush({ fileId, remoteVersion, lastRemoteVersion: meta.lastRemoteVersion, remoteRead });
+  const needRemote = needRemoteRead({ fileId, searched, remoteVersion, lastRemoteVersion: meta.lastRemoteVersion }) || settingsNeedRemote;
+  const remoteRead = needRemote && fileId ? await readDbFile(token, fileId) : null;
+  const plan = decidePush({ fileId, remoteVersion, lastRemoteVersion: meta.lastRemoteVersion, remoteRead, searched });
   if (plan.action === 'abort') {
     await patchDriveMeta({ pendingPush: true });
     return { ok: false, error: 'remote-unreadable:' + ((remoteRead && remoteRead.error) || '?') };
   }
+  const haveRemote = !!(remoteRead && remoteRead.ok);
+  // A key whose owner is unproven or foreign is judged against the account's OWN document, and is never
+  // uploaded past a document that could not be read.
+  if (fileId && settingsNeedRemote && !haveRemote) {
+    await patchDriveMeta({ pendingPush: true });
+    return { ok: false, error: 'remote-unreadable:settings' };
+  }
+  localDoc.settings = await fam.filterFamilySettings(localDoc.settings, haveRemote && remoteRead.doc ? remoteRead.doc.settings : null);
+  // a read forced only by the key entries must MERGE, even where the version says "unchanged since our write"
+  const useRemote = plan.useRemote || (settingsNeedRemote && haveRemote && !!remoteRead.doc);
 
   let content;
-  if (plan.useRemote) {
+  if (useRemote) {
     const merged = mergeDbFiles(localDoc, remoteRead.doc);
     await applyRemoteDoc(merged);
     content = JSON.stringify(merged);
@@ -1093,7 +1149,12 @@ export async function pullDrive(myProfileId) {
   if (!token) return { ok: false, error: 'no-token' };
   const meta = (await getMeta('drive')) || {};
   let fileId = meta.dbFileId;
-  if (!fileId) {
+  let read = fileId ? await readDbFile(token, fileId) : null;
+  let searched = false;
+  // A stored id that is GONE (404: readDbFile answers ok with no doc) is not "no backup": the account's own file
+  // may have been re-created since, by another device of the family. So the search pushDrive runs decides, and
+  // only an empty search answers "no backup yet" (G3: the 404 used to read as empty without one).
+  if (!read || (read.ok && !read.doc)) {
     // `empty: true` tells the parent "there is no backup yet". A failed search must
     // therefore be an ERROR, or we invite them to create a second, shadowing db file.
     let found;
@@ -1102,10 +1163,13 @@ export async function pullDrive(myProfileId) {
     }
     if (!found) return { ok: true, empty: true };
     fileId = found.id;
+    searched = true;
+    read = await readDbFile(token, fileId);
   }
-  const read = await readDbFile(token, fileId);
   if (!read.ok) return { ok: false, error: read.error };
-  if (!read.doc) return { ok: true, empty: true }; // 404: the file is really gone
+  // A file the search found that is gone again by the time it is read is not "empty" either: the backup changed
+  // under us, so say so and let the next pull decide. A 404 on the stored id with nothing found is the real "empty".
+  if (!read.doc) return searched ? { ok: false, error: 'drive-vanished' } : { ok: true, empty: true };
   const doc = read.doc;
   await applyRemoteDoc(doc);
   // Restore profiles from the backup (v1.0.4): on a fresh device the local list is

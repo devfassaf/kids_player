@@ -17,14 +17,14 @@
 //      cannot be read, a network that half-works, a mailbox somebody else is writing into.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createRemote, TICK_MS, STABLE_OPEN_MS, MAX_DEVICES } from '../www/js/remote.js';
+import { createRemote, TICK_MS, STABLE_OPEN_MS, MAX_DEVICES, ACK_POLL_STEP_MS, ACK_POLL_MAX_MS, ACK_READ_MAX_MS } from '../www/js/remote.js';
 import { createRtdb } from '../www/js/rtdb.js';
 import { createFakeRtdb, asFetch } from '../tools/fake-rtdb.mjs';
 import * as rc from '../www/js/remotecrypto.js';
 import * as L from '../www/js/remotelogic.js';
 import {
   remotePaths, aadFor, makeCommand, makeWant, newCmdId, COMMANDS, isId,
-  POLL_MS, STREAM_RETRY_MS, LEASE_TTL_MS, STATUS_HEARTBEAT_MS, REPLAY_WINDOW_MS
+  POLL_MS, IDLE_POLL_MS, STREAM_RETRY_MS, LEASE_TTL_MS, STATUS_HEARTBEAT_MS, REPLAY_WINDOW_MS
 } from '../www/js/remotelogic.js';
 
 const BASE = 'https://fake.firebaseio.com';
@@ -57,6 +57,8 @@ function manualTimers() {
   const timers = new Map();
   return {
     set: (fn, ms) => { const id = ++seq; timers.set(id, { fn, ms }); return id; },
+    // the delays still armed, in arming order (C10: a read's cut and a step are the timers a wait arms)
+    pending: () => [...timers.values()].map((t) => t.ms),
     clear: (id) => { timers.delete(id); },
     fire: (ms) => {
       for (const [id, t] of [...timers]) if (t.ms === ms) { timers.delete(id); t.fn(); return true; }
@@ -73,6 +75,7 @@ function manualTimers() {
  *             which hits the same rule: two hits per attempt);
  *   refuse  — answers an HTTP status without reaching the database;
  *   hold    — keeps the request on the wire until release();
+ *   stall   — keeps the request on the wire until the caller ABORTS it (its own timeout: a read that hangs);
  *   lose    — lets the request REACH the database, and loses the answer on the way back;
  *   count   — only counts.
  * Whatever is not failed or refused reaches the emulated database.
@@ -96,6 +99,7 @@ function wire(w) {
         return new Response(JSON.stringify({ error: 'refused' }), { status: rule.status, headers: { 'content-type': 'application/json' } });
       }
       if (rule.kind === 'hold') await rule.gate;
+      if (rule.kind === 'stall') await new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new TypeError('aborted'))));
       if (rule.kind === 'lose') { await w.fetch(url, init); throw new TypeError('Failed to fetch'); }
     }
     return w.fetch(url, init);
@@ -109,6 +113,7 @@ function wire(w) {
       const gate = new Promise((res) => { release = res; });
       return add(match, 'hold', { gate, release });
     },
+    stall: (match) => add(match, 'stall'),
     lose: (match) => add(match, 'lose'),
     count: (match) => add(match, 'count')
   };
@@ -136,7 +141,7 @@ function world({ fake = {} } = {}) {
 function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup = null, cryptoApi = null, fetchImpl = null } = {}) {
   const timers = manualTimers();
   const d = {
-    key, dedup, skew, model, timers,
+    key, dedup, skew, model, timers, busy: true,
     ran: [], wants: [], changes: [], opens: 0, statusAsked: 0,
     status: { view: 'home', profile: { id: 'p1', name: 'נועם' } },
     statusGate: null,
@@ -163,6 +168,8 @@ function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup 
     runCommand: async (cmd) => { d.ran.push(cmd); return d.respond(cmd); },
     applyWant: async (name, plan, ctx) => { d.wants.push({ name, plan, ctx }); return d.wantRespond(name, plan); },
     onChange: (kind) => d.changes.push(kind),
+    // R6: the child is using this device. True by default — the faster poll, as before; a test turns it off.
+    inUse: () => d.busy,
     // two clocks, as on a device: `now` is the wall clock (d.skew = somebody SET it),
     // `mono` is the one nobody can set
     env: { now, mono: () => w.T, setTimeout: timers.set, clearTimeout: timers.clear, random: () => 0.5 }
@@ -264,8 +271,9 @@ test('a phone and a tablet with the same family key find each other — and noth
       assert.ok(e.path.startsWith(`/f/${fam.fid}/`), e.path);
       assert.deepEqual(Object.keys(e.headers).filter((h) => h !== 'accept'), [], 'no header rides along');
     }
-    // one connection each: the tablet's inbox, the phone's view of the family
-    assert.equal(w.db.streamCount(), 2);
+    // one connection each: the tablet's inbox, the phone's view of the family — and the phone's own
+    // inbox, which is how a call can ring a parent's device (REMOTE_CONTROL.md §14.4)
+    assert.equal(w.db.streamCount(), 3);
   } finally { await w.down(); }
 });
 
@@ -298,7 +306,7 @@ test('a command is SENT, EXECUTED, and the phone is told which — with the valu
     await until(() => !getAt(w.db.dump(), ['f', fam.fid, 'pub', 'ack']), 'the receipts were collected');
 
     // what cannot be sent is refused before it leaves the phone
-    for (const [type, value] of [['volume', { pct: 'loud' }], ['play', {}], ['say', { text: '   ' }], ['peek', {}], ['locate', {}], ['nope', null]]) {
+    for (const [type, value] of [['volume', { pct: 'loud' }], ['play', {}], ['say', { text: '   ' }], ['peek', {}], ['call', { action: 'ring', session: 'short' }], ['screen', { action: 'on' }], ['nope', null]]) {
       const before = w.db.log.length;
       assert.deepEqual(await phone.engine.send(tab.id(), type, value), { ok: false, error: 'bad' }, type);
       assert.equal(w.db.log.length, before, type + ' never reached the wire');
@@ -328,20 +336,27 @@ test('rename and "this is a parent\'s device" are the engine\'s own — no app h
     // the tablet is switched to "parent's device" on the tablet itself (behind the PIN)
     await tab.engine.setRole('parent');
     await until(() => phone.engine.listDevices().find((x) => x.id === tab.id()).rec.role === 'parent', 'the role in the list');
-    assert.equal(w.db.streamCount(), 1, 'it let go of its inbox connection');
+    assert.equal(w.db.streamCount(), 3, 'it keeps its inbox: a call can ring a parent\'s device (and the phone keeps its two)');
+    // …and it obeys a CALL and nothing else: anything else is refused, answered once, and never run
     const r = await phone.engine.send(tab.id(), 'exit');
-    assert.equal(r.ok, true, 'the write itself succeeds — nobody is listening');
-    w.advance(COMMANDS.exit.ttl + 5000);
-    phone.engine.tick();
-    assert.equal(sentOf(phone, r.cmdId).state, 'noack');
-    assert.equal(tab.ran.length, 0, 'a parent device NEVER executes');
+    assert.equal(r.ok, true, 'the write itself succeeds');
+    await until(() => sentOf(phone, r.cmdId).state === 'done', 'the refusal is answered');
+    assert.deepEqual({ ok: sentOf(phone, r.cmdId).ack.ok, code: sentOf(phone, r.cmdId).ack.code }, { ok: false, code: 'native' });
+    assert.equal(tab.ran.length, 0, 'a parent device NEVER executes anything but a call');
 
-    // and back: it listens again, and a command that expired in the meantime does not act
-    await tab.engine.setRole('controlled');
-    await until(() => tab.engine.state().live, 'listening again');
-    await until(() => sentOf(phone, r.cmdId).state === 'done', 'the late command is answered');
-    assert.equal(sentOf(phone, r.cmdId).ack.code, 'expired');
+    // a command that expires while the device is away does not act when it comes back to the inbox
+    await tab.engine.setForeground(false);
+    const late = await phone.engine.send(tab.id(), 'exit');
+    w.advance(COMMANDS.exit.ttl + 5000);
+    await tab.engine.setForeground(true);
+    await until(() => sentOf(phone, late.cmdId).state === 'done', 'the late command is answered');
+    assert.equal(sentOf(phone, late.cmdId).ack.code, 'expired');
     assert.equal(tab.ran.length, 0);
+
+    // and a child's device again: it obeys
+    await tab.engine.setRole('controlled');
+    assert.equal((await sendAndWait(phone, tab, 'resume')).ack.ok, true);
+    assert.equal(tab.ran.length, 1);
   } finally { await w.down(); }
 });
 
@@ -1074,7 +1089,7 @@ test('an unwatched tablet writes NOTHING; a watched one beats every 20 s and on 
 
     // the parent closes the tab: the lease runs out and the tablet falls silent again
     phone.engine.unwatch();
-    assert.equal(w.db.streamCount(), 1, 'the phone let go of its connection at once');
+    assert.equal(w.db.streamCount(), 2, 'the phone let go of its view connection at once (its inbox stays: a call can ring it)');
     w.advance(LEASE_TTL_MS + 1000);
     tab.engine.tick();
     await sleep(25);
@@ -1089,11 +1104,11 @@ test('an unwatched tablet writes NOTHING; a watched one beats every 20 s and on 
 test('in the background a device holds NO connection — and says goodbye once', async () => {
   const { w, fam, tab, phone } = await pair();
   try {
-    assert.equal(w.db.streamCount(), 2);
+    assert.equal(w.db.streamCount(), 3);
     const stat = () => w.puts(`/pub/stat/${tab.id()}`);
     const before = stat();
     await tab.engine.setForeground(false);
-    assert.equal(w.db.streamCount(), 1, 'the tablet released its connection');
+    assert.equal(w.db.streamCount(), 2, 'the tablet released its connection (the phone keeps its two)');
     assert.equal(stat(), before + 1, 'one last status');
     const last = await rc.open(fam.encKey, aadFor('stat', tab.id()), getAt(w.db.dump(), ['f', fam.fid, 'pub', 'stat', tab.id()]));
     assert.equal(last.fg, false);
@@ -1117,12 +1132,69 @@ test('in the background a device holds NO connection — and says goodbye once',
     release();
     await Promise.all([bye, back]);
     await until(() => tab.engine.state().live, 'still up after the flip');
-    assert.equal(w.db.streamCount(), 2);
+    assert.equal(w.db.streamCount(), 3);
     assert.equal((await sendAndWait(phone, tab, 'ping')).ack.ok, true);
     await until(async () => {
       const s = await rc.open(fam.encKey, aadFor('stat', tab.id()), getAt(w.db.dump(), ['f', fam.fid, 'pub', 'stat', tab.id()]));
       return s && s.fg === true;
     }, 'and its last word is "I am here"');
+  } finally { await w.down(); }
+});
+
+test('R6: an idle tablet on the polling fallback samples its inbox every IDLE_POLL_MS, a command still runs within that wait, a touch brings the faster poll back, and a parent phone is never slowed', async () => {
+  const w = world();
+  try {
+    const fam = await family();
+    const tab = w.device({ key: fam.key, model: 'Tablet' });
+    const phone = w.device({ key: fam.key, model: 'Phone' });
+    tab.busy = false; phone.busy = false; // nobody is using either device
+    w.db.streamStatus = 503; // the polling fallback, for both
+    await tab.engine.init();
+    await tab.engine.setRole('controlled');
+    await tab.engine.setForeground(true);
+    await phone.engine.init();
+    await phone.engine.setRole('parent');
+    await phone.engine.setForeground(true);
+    const both = async (seconds) => {
+      for (let i = 0; i < seconds; i++) { w.advance(1000); tab.engine.tick(); phone.engine.tick(); await sleep(3); }
+    };
+    const polls = (d) => w.db.log.filter((e) => e.method === 'GET' && e.path.includes(`/to/${d.id()}.json`) && !e.headers.accept).length;
+    for (let i = 0; i < 40 && (tab.engine.state().mode !== 'poll' || phone.engine.state().mode !== 'poll'); i++) await both(1);
+    assert.equal(tab.engine.state().mode, 'poll', 'the tablet is on the polling fallback');
+    assert.equal(phone.engine.state().mode, 'poll', 'the parent phone is on it too');
+
+    // more than two minutes after the foreground return, with no touch: the tablet is idle
+    await both(125);
+    const a = { tab: polls(tab), phone: polls(phone) };
+    await both(60);
+    const idleTab = polls(tab) - a.tab;
+    const idlePhone = polls(phone) - a.phone;
+    assert.ok(idleTab >= 5 && idleTab <= 7, `an idle tablet polls every ${IDLE_POLL_MS / 1000} s: ${idleTab} polls in a minute`);
+    assert.ok(idlePhone >= 11 && idlePhone <= 13, `a parent phone keeps ${POLL_MS / 1000} s: ${idlePhone} polls in a minute`);
+
+    // a command sent to the idle tablet is run within one idle wait — far inside the shortest life (20 s).
+    // (No watch here: a parent watching is "in use" by design, and would void the idle measurement.)
+    await phone.engine.readDevicesOnce();
+    const r = await phone.engine.send(tab.id(), 'pause');
+    assert.equal(r.ok, true, 'the phone sent it');
+    for (let i = 0; i < 15 && tab.ran.length === 0; i++) await both(1);
+    assert.equal(tab.ran.length, 1, 'the idle tablet picked the command up within its idle wait (at most ~12 s)');
+
+    // the child touches the tablet: the faster poll again, at once
+    tab.engine.touch();
+    await both(2);
+    const b = polls(tab);
+    await both(60);
+    const usedTab = polls(tab) - b;
+    assert.ok(usedTab >= 11 && usedTab <= 13, `a touched tablet polls every ${POLL_MS / 1000} s again: ${usedTab} polls in a minute`);
+
+    // a video or a call on the screen keeps the faster poll, with no touch for minutes: "in use" is not idle
+    await both(125);
+    tab.busy = true;
+    const c = polls(tab);
+    await both(60);
+    const busyTab = polls(tab) - c;
+    assert.ok(busyTab >= 11 && busyTab <= 13, `a tablet in use is not idle, touch or not: ${busyTab} polls in a minute`);
   } finally { await w.down(); }
 });
 
@@ -1178,7 +1250,7 @@ test('when streams are refused the tablet POLLS — commands still arrive — an
     const during = await phone.engine.send(tab.id(), 'next');
     w.advance(40 * 1000); w.tickAll();
     await until(() => tab.engine.state().live, 'reconnected');
-    await until(() => phone.engine.state().pubSynced && w.db.streamCount() === 2, 'both streams back');
+    await until(() => phone.engine.state().pubSynced && w.db.streamCount() === 3, 'all three streams back');
     await until(() => sentOf(phone, during.cmdId).state === 'done', 'the command sent during the gap');
     // 40 s on, a 30-second command is past its life: answered, not executed
     assert.equal(sentOf(phone, during.cmdId).ack.code, 'expired');
@@ -1264,7 +1336,7 @@ test('diagnose(): green on the shipped rules, RED on a database left open — an
     assert.deepEqual(report.map((r) => r.level), ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok']);
     assert.equal(report.find((r) => r.id === 'route').detail, 'native');
     const parentReport = await good.phone.engine.diagnose();
-    assert.equal(parentReport.find((r) => r.id === 'stream').level, 'skip', 'a parent device holds no inbox stream');
+    assert.equal(parentReport.find((r) => r.id === 'stream').level, 'ok', 'a parent device holds its inbox stream too — a call can ring it');
     assert.equal(JSON.stringify(good.w.db.dump()).includes('kp-probe'), false);
     assert.equal(getAt(good.w.db.dump(), ['f', good.fam.fid, 'pub', 'ack']), null, 'the round-trip probe was removed');
   } finally { await good.w.down(); }
@@ -2670,8 +2742,10 @@ test('a device that becomes a PARENT\'S in the middle of a pass stops obeying at
     assert.equal(sentOf(phone, first.cmdId).ack.ok, true);
     await sleep(30);
     assert.deepEqual(tab.ran.map((c) => c.t), ['pause'], 'the command behind it never ran: this is not a child\'s device any more');
-    assert.equal(sentOf(phone, second.cmdId).state, 'sent', 'and it is not answered');
-    assert.equal(tab.engine.audit().some((a) => a.t === 'exit'), false);
+    // …and it is refused the way a parent's device refuses anything but a call: answered once, never run
+    await until(() => sentOf(phone, second.cmdId).state === 'done', 'the refusal is answered');
+    assert.equal(sentOf(phone, second.cmdId).ack.code, 'native');
+    assert.deepEqual(tab.engine.audit().filter((a) => a.t === 'exit').map((a) => a.code), ['native']);
     assert.deepEqual(tab.persisted().fam.res, {}, 'nothing is left owed');
   } finally { await w.down(); }
 });
@@ -3983,5 +4057,277 @@ test('a SITE lock names one approved site by its id and reaches the tablet as a 
     assert.deepEqual(r, { ok: false, error: 'bad' }, 'an address is never sent as a site id');
     await sleep(20);
     assert.equal(tab.wants.length, before, 'a malformed site reached the tablet');
+  } finally { await w.down(); }
+});
+
+/* ---------------- v1.3.0: one read of the registry, for a device nobody is watching ---------------- */
+
+test('readDevicesOnce: an unwatched tablet reads the family\'s cards ONCE — one GET, no write, no lease, no stream, foreground only', async () => {
+  const w = world();
+  const fam = await family();
+  const a = w.device({ key: fam.key, model: 'Tablet A' });
+  const b = w.device({ key: fam.key, model: 'Tablet B' });
+  const phone = w.device({ key: fam.key, model: 'Phone' });
+  try {
+    await up(a);
+    await up(b);
+    await up(phone, { role: 'parent' });
+    await sleep(15);
+    // nobody watches: the engine's own list is empty, which is why the home button needs this read
+    assert.deepEqual(a.engine.listDevices(), []);
+    const from = w.db.log.length;
+    const list = await a.engine.readDevicesOnce();
+    const mine = w.db.log.slice(from);
+    assert.ok(Array.isArray(list), 'the registry was not read');
+    assert.deepEqual(list.map((d) => d.id).sort(), [a.id(), b.id(), phone.id()].sort());
+    assert.equal(list.find((d) => d.id === a.id()).self, true);
+    assert.equal(list.find((d) => d.id === b.id()).rec.name, 'Tablet B');
+    assert.equal(list.find((d) => d.id === phone.id()).rec.role, 'parent');
+    assert.equal(list[list.length - 1].id, a.id(), 'sorted like listDevices: this device last');
+    // ONE GET of pub/dev, and nothing else on the wire
+    assert.deepEqual(mine.map((e) => e.method), ['GET']);
+    assert.ok(mine[0].path.endsWith(`/f/${fam.fid}/pub/dev.json`) || mine[0].path.endsWith(`/f/${fam.fid}/pub/dev`), mine[0].path);
+    assert.equal(w.puts('/watch'), 0, 'a lease was written');
+    assert.equal(a.engine.state().watching, false, 'the read turned into a watch');
+    assert.deepEqual(a.engine.listDevices(), [], 'the one read filled the watched view');
+    // background: nothing is read
+    await a.engine.setForeground(false);
+    const before = w.db.log.length;
+    assert.equal(await a.engine.readDevicesOnce(), null);
+    assert.equal(w.db.log.length, before, 'a background device went to the network');
+  } finally { await w.down(); }
+});
+
+test('readDevicesOnce: a card that does not open under its own name is noise, and an older genuine card put back is not news', async () => {
+  const w = world();
+  const fam = await family();
+  const a = w.device({ key: fam.key, model: 'Tablet A' });
+  const b = w.device({ key: fam.key, model: 'Tablet B' });
+  try {
+    await up(a);
+    await up(b);
+    await sleep(15);
+    const bPath = fam.P.dev(b.id());
+    const old = getAt(w.db.dump(), bPath.split('/'));
+    assert.ok(old, 'B has a card');
+    // B's card moved to another id: it is sealed to B's node, so it opens nowhere else
+    const fake = 'd' + 'z'.repeat(19);
+    const s = w.stranger();
+    assert.equal((await s.put(fam.P.dev(fake), old)).ok, true, 'the emulator refused the transplant — the test would prove nothing');
+    let list = await a.engine.readDevicesOnce();
+    assert.ok(list && !list.some((d) => d.id === fake), 'a transplanted card was read as a device');
+    // B renames itself (a newer card), the read sees it; then the old card is put back
+    w.advance(60000);
+    await b.engine.setName('Tablet B2');
+    await until(() => {
+      const c = getAt(w.db.dump(), bPath.split('/'));
+      return c && JSON.stringify(c) !== JSON.stringify(old);
+    }, 'B wrote its newer card');
+    list = await a.engine.readDevicesOnce();
+    assert.equal(list.find((d) => d.id === b.id()).rec.name, 'Tablet B2');
+    assert.equal((await s.put(bPath, old)).ok, true, 'the emulator refused the replay — the test would prove nothing');
+    list = await a.engine.readDevicesOnce();
+    // the documented rule: a refused replay with nothing newer to show leaves the device unlisted
+    // until its own next word (an availability cost, never a lie)
+    assert.ok(!list.some((d) => d.id === b.id()), 'an older card put back was taken for news');
+    assert.ok(list.some((d) => d.id === a.id()), 'the rest of the registry was lost with it');
+  } finally { await w.down(); }
+});
+
+/* ---------------- v1.3.0 calls: a parent's phone is rung (REMOTE_CONTROL.md §14.4) ---------------- */
+
+test('a call reaches a parent\'s phone — and anything else sent to a parent\'s device is refused, answered, and never run', async () => {
+  const w = world();
+  const fam = await family();
+  const tab = w.device({ key: fam.key, model: 'Tablet' });
+  const phone = w.device({ key: fam.key, model: 'Phone' });
+  try {
+    await up(tab);
+    await up(phone, { role: 'parent' });
+    await sleep(15);
+    const session = 's' + 'b'.repeat(19);
+    const r = await tab.engine.send(phone.id(), 'call', { action: 'ring', session, name: 'Tablet' });
+    assert.equal(r.ok, true);
+    await until(() => phone.ran.some((c) => c.t === 'call'), 'the parent\'s phone ran the ring');
+    assert.equal(phone.ran.find((c) => c.t === 'call').x.session, session);
+
+    // …and nothing else: a parent's device obeys a call and nothing else
+    const other = await tab.engine.send(phone.id(), 'volume', { pct: 30 });
+    assert.equal(other.ok, true);
+    // (the refusal's receipt is written first: pollAck reads what is there, it does not wait for it)
+    await until(() => w.db.log.some((e) => e.method === 'PUT' && e.path.includes(`/pub/ack/${phone.id()}/${other.cmdId}`)), 'the phone wrote its refusal');
+    const ack = await tab.engine.pollAck(other.cmdId);
+    assert.deepEqual({ ok: ack && ack.ok, code: ack && ack.code }, { ok: false, code: 'native' }, 'the refusal is answered');
+    assert.deepEqual(phone.ran.map((c) => c.t), ['call'], 'the volume never ran');
+  } finally { await w.down(); }
+});
+
+/* ---------------- v1.3.0: a receipt READ for a device that is not watching ---------------- */
+
+test('pollAck: a ring from tablet A to tablet B is acknowledged while A watches nothing — no watch, no lease, no write', async () => {
+  const w = world();
+  const fam = await family();
+  const a = w.device({ key: fam.key, model: 'Tablet A' });
+  const b = w.device({ key: fam.key, model: 'Tablet B' });
+  try {
+    await up(a);
+    await up(b);
+    await sleep(15);
+    b.respond = () => ({ ok: false, code: 'call-off' });
+    const session = 's' + 'a'.repeat(19);
+    const r = await a.engine.send(b.id(), 'call', { action: 'ring', session, name: 'A' });
+    assert.equal(r.ok, true);
+    await until(() => b.ran.some((c) => c.t === 'call'), 'B ran the ring');
+    await until(() => w.db.log.some((e) => e.method === 'PUT' && e.path.includes(`/pub/ack/${b.id()}/${r.cmdId}`)), 'B wrote its receipt');
+    // without a watch the stream never delivers it: awaitAck alone would wait in vain
+    assert.equal(a.engine.state().watching, false);
+    assert.equal(sentOf(a, r.cmdId).ack, null);
+    const from = w.db.log.length;
+    const ack = await a.engine.pollAck(r.cmdId);
+    const mine = w.db.log.slice(from);
+    assert.ok(ack, 'the receipt was not read');
+    assert.equal(ack.ok, false);
+    assert.equal(ack.code, 'call-off', 'the callee\'s judge code did not come back');
+    assert.equal(sentOf(a, r.cmdId).state, 'done');
+    // only GETs of that one receipt node
+    assert.ok(mine.length >= 1);
+    for (const e of mine) {
+      assert.equal(e.method, 'GET', 'pollAck wrote something');
+      assert.ok(e.path.includes(`/pub/ack/${b.id()}/${r.cmdId}`), e.path);
+    }
+    assert.equal(w.puts('/watch'), 0, 'a lease was written');
+    assert.equal(a.engine.state().watching, false, 'the poll started a watch');
+    assert.deepEqual(a.engine.listDevices(), [], 'the poll opened the registry stream');
+  } finally { await w.down(); }
+});
+
+test('pollAck: no receipt → null only after the deadline, on a fixed step; in the background it makes no request', async () => {
+  const w = world();
+  const fam = await family();
+  const a = w.device({ key: fam.key, model: 'Tablet A' });
+  try {
+    await up(a);
+    await sleep(15);
+    const nobody = 'd' + 'z'.repeat(19);
+    const r = await a.engine.send(nobody, 'call', { action: 'ring', session: 's' + 'b'.repeat(19), name: 'A' });
+    assert.equal(r.ok, true);
+    const gets = () => w.db.log.filter((e) => e.method === 'GET' && e.path.includes(`/pub/ack/${nobody}/${r.cmdId}`)).length;
+    let done = false;
+    let out = 'pending';
+    a.engine.pollAck(r.cmdId).then((v) => { out = v; done = true; });
+    let fired = 0;
+    for (let i = 0; i < 200 && !done; i++) {
+      await sleep(2);
+      if (a.timers.fire(500)) { fired++; w.advance(500); } // each step moves the world's monotonic clock
+    }
+    assert.equal(done, true, 'the poll never ended');
+    assert.equal(out, null);
+    assert.equal(fired, 24, 'the poll did not wait out 12 s in 500 ms steps');
+    assert.equal(gets(), 25, 'one read per step, and one more at the deadline');
+    assert.equal(w.puts('/watch'), 0);
+    // in the background: null at once, and not one request
+    const r2 = await a.engine.send(nobody, 'call', { action: 'cancel', session: 's' + 'b'.repeat(19) });
+    await a.engine.setForeground(false);
+    const before = w.db.log.length;
+    // raced, so a poll that does NOT stop in the background is a red test, never a hung one
+    const bg = await Promise.race([a.engine.pollAck(r2.cmdId), sleep(300).then(() => 'still polling')]);
+    assert.equal(w.db.log.length, before, 'a background poll went to the network');
+    assert.equal(bg, null, 'a background poll did not answer null at once');
+  } finally { await w.down(); }
+});
+
+test('pollAck (C10): a read that hangs is cut at ACK_READ_MAX_MS, and the wait ends at its deadline — not 25 reads of 6 s each', async () => {
+  const w = world();
+  const fam = await family();
+  const net = wire(w);
+  const nobody = 'd' + 'x'.repeat(19);
+  net.stall((u, m) => m === 'GET' && u.includes(`/pub/ack/${nobody}/`));
+  const a = w.device({ key: fam.key, model: 'Tablet A', fetchImpl: net.fetchImpl });
+  try {
+    await up(a);
+    await sleep(15);
+    const r = await a.engine.send(nobody, 'call', { action: 'ring', session: 's' + 'c'.repeat(19), name: 'A' });
+    assert.equal(r.ok, true);
+    const t0 = w.T;
+    let out = 'pending';
+    a.engine.pollAck(r.cmdId, ACK_POLL_MAX_MS).then((v) => { out = v; });
+    let waits = 0;
+    for (let i = 0; i < 400; i++) {
+      await sleep(2);
+      if (out !== 'pending') break; // the wait ended: nothing of its own is left to fire
+      // the NEWEST timer no longer than a read's cut is this wait's: the engine's own timers were armed before it
+      const ms = a.timers.pending().reverse().find((x) => x <= ACK_READ_MAX_MS);
+      if (ms !== undefined && a.timers.fire(ms)) { waits++; w.advance(ms); }
+    }
+    assert.equal(out, null, 'the wait never ended');
+    assert.ok(w.T - t0 <= ACK_POLL_MAX_MS + ACK_POLL_STEP_MS, `the wait ran ${w.T - t0} ms against a ${ACK_POLL_MAX_MS} ms budget`);
+    assert.ok(waits >= 2 && waits <= 12, `${waits} waits were armed`);
+  } finally { await w.down(); }
+});
+
+test('pollAck (C10): a wall clock set back an hour does not stretch the wait — the deadline is on the monotonic clock', async () => {
+  const w = world();
+  const fam = await family();
+  const a = w.device({ key: fam.key, model: 'Tablet A' });
+  try {
+    await up(a);
+    await sleep(15);
+    const nobody = 'd' + 'w'.repeat(19);
+    const r = await a.engine.send(nobody, 'call', { action: 'ring', session: 's' + 'f'.repeat(19), name: 'A' });
+    let out = 'pending';
+    a.engine.pollAck(r.cmdId).then((v) => { out = v; });
+    let fired = 0;
+    for (let i = 0; i < 200; i++) {
+      await sleep(2);
+      if (out !== 'pending') break;
+      if (i === 2) a.skew = -60 * 60 * 1000; // somebody sets the wall clock back an hour mid-wait
+      if (a.timers.fire(500)) { fired++; w.advance(500); }
+    }
+    assert.equal(out, null, 'the wall clock stretched the wait');
+    assert.equal(fired, 24, 'the wait is not the 12 s it asked for');
+  } finally { await w.down(); }
+});
+
+test('pollAck (C10): an abort between two reads ends the wait at once — its step is cleared and no read follows', async () => {
+  const w = world();
+  const fam = await family();
+  const a = w.device({ key: fam.key, model: 'Tablet A' });
+  try {
+    await up(a);
+    await sleep(15);
+    const nobody = 'd' + 'v'.repeat(19);
+    const r = await a.engine.send(nobody, 'call', { action: 'ring', session: 's' + 'd'.repeat(19), name: 'A' });
+    const gets = () => w.db.log.filter((e) => e.method === 'GET' && e.path.includes(`/pub/ack/${nobody}/${r.cmdId}`)).length;
+    const ac = new AbortController();
+    let out = 'pending';
+    a.engine.pollAck(r.cmdId, ACK_POLL_MAX_MS, ac.signal).then((v) => { out = v; });
+    await until(() => a.timers.pending().includes(ACK_POLL_STEP_MS), 'the wait is between two reads');
+    const before = gets();
+    ac.abort();
+    await sleep(5);
+    assert.equal(out, null, 'the wait went on after its caller stopped asking');
+    assert.equal(a.timers.pending().includes(ACK_POLL_STEP_MS), false, 'the step was left armed');
+    assert.equal(gets(), before, 'a read went out after the abort');
+  } finally { await w.down(); }
+});
+
+test('pollAck (C10): an abort during a read ends the wait at once — it does not wait for the held read to be cut', async () => {
+  const w = world();
+  const fam = await family();
+  const net = wire(w);
+  const nobody = 'd' + 'u'.repeat(19);
+  const held = net.stall((u, m) => m === 'GET' && u.includes(`/pub/ack/${nobody}/`));
+  const a = w.device({ key: fam.key, model: 'Tablet A', fetchImpl: net.fetchImpl });
+  try {
+    await up(a);
+    await sleep(15);
+    const r = await a.engine.send(nobody, 'call', { action: 'ring', session: 's' + 'e'.repeat(19), name: 'A' });
+    const ac = new AbortController();
+    let out = 'pending';
+    a.engine.pollAck(r.cmdId, ACK_POLL_MAX_MS, ac.signal).then((v) => { out = v; });
+    await until(() => held.hits >= 1, 'the read is on the wire');
+    ac.abort();
+    await sleep(5);
+    assert.equal(out, null, 'the abort waited for the held read');
   } finally { await w.down(); }
 });

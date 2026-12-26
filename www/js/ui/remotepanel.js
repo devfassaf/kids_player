@@ -30,9 +30,12 @@ import {
   enableResultText, rotateResultText, disableResultText, urlResultText, localHeldText,
   diagnoseLine, auditLine, sendErrorText, minutesToMs, cardLeaves,
   siteLockSupported, pageLockSupported, SITE_ID_RE,
-  peekOffer, peekPhaseText, peekArmText, peekSelfText, peekRefusalText, peekClipLine, peekClipErrorText
+  peekOffer, peekPhaseText, peekArmText, peekSelfText, peekRefusalText, peekClipLine, peekClipErrorText,
+  locateSupported, screenSupported
 } from '../remotelogic.js';
 import { mediaSendRefusal, mediaErrorText, mediaChosenText, mediaKeptAfterSend } from '../medialogic.js';
+import { mapUrl, formatAccuracy, locateRefusalText } from '../locationlogic.js';
+import { validWakeUrl, validWakeSecret, newWakeSecret } from '../wakesettings.js';
 import * as db from '../db.js';
 import { rankItems } from '../search.js';
 import { confirmKid } from './modal.js';
@@ -66,6 +69,79 @@ const RECONNECTING = 'מתחבר מחדש…';
 const OFFLINE_HINT = 'המכשיר לא מחובר עכשיו. פקודה רגעית (השהיה, הודעה, צלצול) לא תגיע אליו; '
   + 'נעילה או הגבלת עוצמה יחולו כשהאפליקציה תיפתח בו — אם הן עדיין בתוקף.';
 
+/* ---------------- location, device admin, wake (v1.3.0): the pure parts of this tab ---------------- */
+
+const WAKE_BAD_URL = 'כתובת הממסר לא תקינה: צריכה להיות כתובת https של Google Apps Script שמסתיימת ב-/exec';
+const WAKE_BAD_SECRET = 'הסוד צריך להיות בדיוק 32 תווים: ספרות ואותיות a עד f באנגלית קטנות';
+
+/** The wake form's own check, made BEFORE anything is handed on → a refusal line, or null to go ahead. */
+export function wakeFormRefusal(url, secret) {
+  if (!validWakeUrl(url)) return { text: WAKE_BAD_URL, kind: 'err' };
+  if (!validWakeSecret(secret)) return { text: WAKE_BAD_SECRET, kind: 'err' };
+  return null;
+}
+
+/** The answer of d.wake.save → its line. Only `ok === true` is "saved". */
+export function wakeSaveText(r) {
+  if (r && r.ok === true) return { text: 'נשמר ✓', kind: 'ok' };
+  const code = r && typeof r.code === 'string' ? r.code : '';
+  if (code === 'bad-url') return { text: WAKE_BAD_URL, kind: 'err' };
+  if (code === 'bad-secret') return { text: WAKE_BAD_SECRET, kind: 'err' };
+  return { text: 'לא נשמר — נסו שוב', kind: 'err' };
+}
+
+/** Whether the relay is set up, from d.wake.settings(). It says yes or no, and nothing of the values. */
+export function wakeStatusText(s) {
+  const set = !!s && typeof s.url === 'string' && s.url !== '' && typeof s.secret === 'string' && s.secret !== '';
+  return set ? 'הקפצה כשהאפליקציה סגורה: מוגדרת ✓' : 'הקפצה כשהאפליקציה סגורה: לא מוגדרת';
+}
+
+/**
+ * One answer of d.location.history() → what the list shows: { rows: [{ text, href }], note, skipped }.
+ * A failed read is SAID — never shown as an empty list ("what could not be read is never taken for
+ * empty"). Rows newest first; a row's link is there only when it is an https map address.
+ */
+export function locationHistoryView(r) {
+  if (!r || r.ok !== true || !Array.isArray(r.rows)) {
+    return { rows: [], note: { text: 'לא ניתן לקרוא את רשימת המיקומים עכשיו: ' + locateRefusalText(r && r.code), kind: 'err' }, skipped: '' };
+  }
+  const list = r.rows.filter((x) => x && typeof x === 'object' && typeof x.at === 'number' && Number.isFinite(x.at))
+    .slice().sort((a, b) => b.at - a.at);
+  const rows = list.map((x) => {
+    const href = mapUrl(x.lat, x.lon);
+    // the device that read it (v1.3.0 review), a dash for a point saved before points named one
+    const dev = typeof x.dev === 'string' && x.dev.trim() ? x.dev.trim() : '—';
+    return { text: (typeof x.text === 'string' ? x.text : '') + ' · ' + dev + ' · ' + formatAccuracy(x.acc), href: /^https:\/\/www\.google\.com\/maps\?q=/.test(href) ? href : '' };
+  });
+  const n = typeof r.skipped === 'number' && Number.isFinite(r.skipped) ? Math.floor(r.skipped) : 0;
+  const skipped = n === 1 ? 'נקודה אחת לא נקראה' : n > 1 ? `${n} נקודות לא נקראו` : '';
+  return { rows, note: rows.length ? null : { text: 'עדיין אין מיקומים שמורים', kind: '' }, skipped };
+}
+
+const NOTIFY_MISSING = 'לא זמין בגרסה הזו';
+
+/** The answer of d.notify.request() → its line. Only `granted === true` is a grant. */
+export function notifyResultText(r) {
+  return r && r.granted === true
+    ? { text: 'ההרשאה ניתנה', kind: 'ok' }
+    : { text: 'ההרשאה לא ניתנה — אפשר לתת אותה בהגדרות האפליקציה', kind: 'err' };
+}
+
+/** The device-admin status line, from d.admin.status() (null / unread = unknown). */
+export function adminStatusText(active) {
+  return 'מנהל המכשיר: ' + (active === true ? 'פעיל' : active === false ? 'לא פעיל' : 'לא ידוע');
+}
+
+/** The note under "הפעלת מנהל המכשיר" when the system's activation screen did not open, from the
+ *  platform's answer { started, error? }: a device on a pinned screen says WHY, so the parent is told
+ *  what to release first, and any other failure keeps the plain sentence. */
+export function adminRefusalNote(r) {
+  if (r && r.error === 'locked') {
+    return { text: 'המכשיר נעול כרגע, ולכן אי אפשר לפתוח את מסך ההפעלה — שחררו את הנעילה עם קוד ההורים ונסו שוב', kind: 'err' };
+  }
+  return { text: 'לא ניתן לפתוח את מסך ההפעלה של המערכת', kind: 'err' };
+}
+
 let root = null;
 let deps = {};
 let visible = false;
@@ -79,6 +155,14 @@ let els = null;         // the static skeleton
 let lastLogSig = '';
 let peekWho = '';            // the device the live view was started for (the live box's label)
 let peekUrl = null;          // the playable address of the clip on screen — given back when it leaves
+// THIS device's own switches (the peek, the location, the device admin) are open: remote control is
+// usable here and this is a child's device. Written in paintSelf only — the one gate for all three.
+let selfOpen = false;
+let adminActive;             // undefined = not read yet; true / false; null = could not be read
+let adminNote = null;        // why the activation screen did not open — said until the visit ends or a press opens it
+let notifyNote = null;       // the answer to the last notifications request — said until the visit ends
+let callsGranted;            // undefined = not read yet; true / false: the camera and the microphone of THIS device; null = could not be read
+let callsGrantNote = null;   // the answer to the last grant request — said until the visit ends
 const cards = new Map(); // deviceId → card
 const names = new Map(); // deviceId → name (for the activity log)
 let pickIndex = null;    // { pid, seq, videos } — the "play a video" picker's index
@@ -496,6 +580,402 @@ function paintPeek(c, d) {
   setMsg(w.peekStatus, c.peekNote ? { text: c.peekNote, kind: 'err' } : { text: offer.text, kind: '' });
 }
 
+/* ---------------- location and screen-off (v1.3.0) — asked from this phone, judged by the tablet ---------------- */
+
+/** Per device: read its location once, or turn its screen off. Both go out through the card's own send path. */
+function locateSection(c) {
+  const w = c.w;
+  w.locNote = msgLine();
+  w.locateBtn = cmdBtn(c, 'locate', '📍 איתור מיקום', () => ({ action: 'now' }), { cls: 'btn-primary' });
+  w.screenBtn = cmdBtn(c, 'screen', '🌑 כיבוי המסך', () => ({ action: 'off' }));
+  return section('📍 מיקום ומסך', [
+    h('p', { class: 'hint', text: 'איתור מיקום: המכשיר קורא את המיקום שלו פעם אחת, מציג על המסך הודעה שההורים ביקשו, '
+      + 'ושומר את הנקודה בדרייב של המשפחה. הוא עונה רק אם איתור המיקום הופעל בו, עם קוד ההורים. הנקודות מופיעות ב"היסטוריית מיקומים".' }),
+    h('p', { class: 'hint rc-sub', text: 'כיבוי המסך: עובד רק אם "מנהל המכשיר" הופעל בטאבלט עצמו.' }),
+    w.locNote,
+    h('div', { class: 'row-btns' }, [w.locateBtn, w.screenBtn])
+  ]);
+}
+
+/** The two buttons follow the tablet: an older app cannot do either, and its status says what is switched on there. */
+function paintLocate(c, d) {
+  const w = c.w;
+  if (!w || !w.locateBtn) return;
+  const locOk = locateSupported(d.rec.app);
+  const scrOk = screenSupported(d.rec.app);
+  w.locateBtn.disabled = !locOk;
+  w.screenBtn.disabled = !scrOk;
+  const stat = d.online ? d.stat : null;
+  const lines = [];
+  if (!locOk || !scrOk) lines.push('איתור מיקום וכיבוי המסך דורשים שהמכשיר יעודכן לגרסה 1.3.0 לפחות.');
+  else if (stat) {
+    if (stat.loc !== 'armed') lines.push('איתור המיקום כבוי במכשיר. מפעילים אותו במכשיר עצמו, בלשונית "שליטה מרחוק", עם קוד ההורים.');
+    if (stat.admin !== true) lines.push('מנהל המכשיר לא פעיל בו, ולכן כיבוי המסך לא יבוצע.');
+  }
+  setMsg(w.locNote, lines.length ? { text: lines.join(' '), kind: !locOk || !scrOk ? 'err' : 'warn' } : null);
+}
+
+/** The phone's list of points, above the device list. Read when the tab comes on screen and on "רענון". */
+function locHistoryBox() {
+  const on = !!deps.location && typeof deps.location.history === 'function';
+  els.locNote = msgLine();
+  els.locSkipped = h('p', { class: 'hint' });
+  els.locList = h('ul', { class: 'rc-log' });
+  const refresh = button('רענון', { act: 'loc-history' });
+  refresh.addEventListener('click', () => run(refresh, () => loadLocHistory()));
+  els.locBox = h('div', { class: on ? 'rc-box' : 'rc-box hidden' }, [
+    h('h3', { class: 'rc-h', text: 'היסטוריית מיקומים' }),
+    h('p', { class: 'hint', text: 'המיקומים שהמכשירים שמרו בדרייב של המשפחה, מהחדש לישן. כל נקודה נשמרת 30 יום.' }),
+    els.locNote, els.locSkipped, els.locList,
+    h('div', { class: 'row-btns' }, [refresh])
+  ]);
+  return els.locBox;
+}
+
+async function loadLocHistory() {
+  if (!els || !els.locBox || !deps.location || typeof deps.location.history !== 'function') return;
+  setMsg(els.locNote, { text: 'קוראים את הרשימה מ-Drive…', kind: '' });
+  let r = null;
+  try { r = await deps.location.history(); } catch { r = null; }
+  const view = locationHistoryView(r);
+  els.locList.replaceChildren(...view.rows.map((row) => h('li', { dir: 'auto' }, [
+    h('span', { text: row.text }),
+    row.href ? mapLink(row.href) : null
+  ])));
+  setMsg(els.locNote, view.note);
+  setText(els.locSkipped, view.skipped);
+}
+
+/** A point's map link: opened by the app (deps.location.open — the native opener, https only), never by the page itself. */
+function mapLink(url) {
+  const a = h('a', { href: url, text: ' · מפה' });
+  a.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    try {
+      if (deps.location && typeof deps.location.open === 'function') Promise.resolve(deps.location.open(url)).catch(() => {});
+    } catch { /* nothing opens; the page never navigates away */ }
+  });
+  return a;
+}
+
+/* ---------------- THIS device: its location switch and its device admin (v1.3.0) ----------------
+ * They sit beside the peek's arming, in the same box, behind the same door: the parent code that
+ * opens this tab, and selfOpen (written in paintSelf) — never a second gate of their own. */
+
+function readSelfCalls() {
+  try { return !!deps.calls && typeof deps.calls.on === 'function' && deps.calls.on() === true; } catch { return false; }
+}
+
+/** The camera and the microphone of THIS device, read again when the tab opens (null = could not be read). */
+async function readSelfGrants() {
+  if (!deps || !deps.calls || typeof deps.calls.grants !== 'function') return;
+  let g = null;
+  try { g = await deps.calls.grants(); } catch { g = null; }
+  callsGranted = typeof g === 'boolean' ? g : null;
+}
+
+function readSelfArmed() {
+  try { return !!deps.location && typeof deps.location.armed === 'function' && deps.location.armed() === true; } catch { return false; }
+}
+
+async function readSelfAdmin() {
+  if (!deps.admin || typeof deps.admin.status !== 'function') return;
+  let r = null;
+  try { r = await deps.admin.status(); } catch { r = null; }
+  adminActive = r && typeof r.active === 'boolean' ? r.active : null;
+}
+
+function selfDeviceRows() {
+  els.selfLocInput = h('input', { type: 'checkbox', data: { act: 'self-loc' } });
+  els.selfLocMsg = msgLine();
+  els.selfLocInput.addEventListener('change', async () => {
+    const input = els.selfLocInput;
+    const want = input.checked;
+    if (!selfOpen || !deps.location || typeof deps.location.setArmed !== 'function') { input.checked = readSelfArmed(); return; }
+    input.disabled = true;
+    let now = null;
+    try { now = await deps.location.setArmed(want); } catch { now = null; }
+    input.disabled = false;
+    // the switch answers { armed, refused? } (a bare boolean from an older wiring is read the same way)
+    const armed = typeof now === 'boolean' ? now : now && typeof now.armed === 'boolean' ? now.armed : null;
+    if (now && typeof now === 'object' && now.refused === 'no-permission') {
+      setMsg(els.selfLocMsg, { text: 'לא הופעל: אין הרשאת מיקום במכשיר', kind: 'err' });
+      input.checked = false;
+      schedulePaint();
+      return;
+    }
+    setMsg(els.selfLocMsg, armed === want ? null : { text: 'השינוי לא נשמר — נסו שוב', kind: 'err' });
+    input.checked = readSelfArmed();
+    schedulePaint();
+  });
+  els.selfLoc = h('div', { class: 'hidden' }, [
+    h('label', { class: 'switch-row rc-switch' }, [els.selfLocInput, h('span', { text: 'איתור מיקום במכשיר הזה' })]),
+    h('p', { class: 'hint rc-sub', text: 'המתג נשמר במכשיר הזה. הוא נבדק בכל בקשה של ההורים, ובכל קריאה של המיקום מוצגת על המסך הודעה.' }),
+    els.selfLocMsg
+  ]);
+
+  els.selfAdminState = msgLine();
+  els.selfAdminBtn = button('הפעלת מנהל המכשיר', { act: 'self-admin' });
+  els.selfAdminBtn.addEventListener('click', () => run(els.selfAdminBtn, async () => {
+    if (!selfOpen || !deps.admin || typeof deps.admin.request !== 'function') return;
+    let r = null;
+    try { r = await deps.admin.request(); } catch { r = null; }
+    adminNote = r && r.started === true ? null : adminRefusalNote(r);
+    await readSelfAdmin();
+  }));
+  els.selfAdmin = h('div', { class: 'hidden' }, [
+    h('p', { class: 'hint', text: 'ההפעלה נעשית בטאבלט עצמו, במסך של המערכת. היא מאפשרת להורים לכבות את המסך של הטאבלט מרחוק.' }),
+    els.selfAdminState,
+    h('div', { class: 'row-btns' }, [els.selfAdminBtn])
+  ]);
+  els.selfCallsInput = h('input', { type: 'checkbox', data: { act: 'self-calls' } });
+  els.selfCallsMsg = msgLine();
+  els.selfCallsInput.addEventListener('change', async () => {
+    const input = els.selfCallsInput;
+    const want = input.checked;
+    if (!selfOpen || !deps.calls || typeof deps.calls.setOn !== 'function') { input.checked = readSelfCalls(); return; }
+    input.disabled = true;
+    let now = null;
+    try { now = await deps.calls.setOn(want); } catch { now = null; }
+    input.disabled = false;
+    // turning ON asks the camera and the microphone; a refusal leaves the switch OFF, and says why
+    const refusedGrants = want === true && now === false;
+    setMsg(els.selfCallsMsg, refusedGrants
+      ? { text: 'לא הופעל: חסרה הרשאה למצלמה או למיקרופון במכשיר', kind: 'err' }
+      : now === want ? null : { text: 'השינוי לא נשמר — נסו שוב', kind: 'err' });
+    input.checked = readSelfCalls();
+    await readSelfGrants();
+    schedulePaint();
+  });
+  // the grants: calls need the camera and the microphone of THIS device. The switch asks for them when it is
+  // turned ON; this row asks again (a press, behind the parent code) when they are still missing.
+  els.selfCallsGrantMsg = msgLine();
+  els.selfCallsGrantBtn = button('בקשת הרשאות מצלמה ומיקרופון', { act: 'self-calls-grant' });
+  els.selfCallsGrantBtn.addEventListener('click', () => run(els.selfCallsGrantBtn, async () => {
+    if (!selfOpen || !deps.calls || typeof deps.calls.askGrants !== 'function') return;
+    let ok = null;
+    try { ok = await deps.calls.askGrants(); } catch { ok = null; }
+    callsGrantNote = ok === true
+      ? { text: 'ההרשאות ניתנו — השיחות יכולות להתחיל', kind: 'ok' }
+      : { text: 'חסרה הרשאה למצלמה או למיקרופון. אפשר לתת אותה בהגדרות האפליקציה במכשיר', kind: 'err' };
+    await readSelfGrants();
+    schedulePaint();
+  }));
+  els.selfCalls = h('div', { class: 'hidden' }, [
+    h('label', { class: 'switch-row rc-switch' }, [els.selfCallsInput, h('span', { text: 'שיחות וידאו במכשיר הזה' })]),
+    h('p', { class: 'hint rc-sub', text: 'פועלות כברירת מחדל. כיבוי המתג מונע שיחות נכנסות ויוצאות מהמכשיר הזה. שיחה מתחילה רק אחרי לחיצה על המסך של כל צד.' }),
+    els.selfCallsMsg,
+    els.selfCallsGrantMsg,
+    h('div', { class: 'row-btns' }, [els.selfCallsGrantBtn])
+  ]);
+  // 🔔 notifications: what lets the phone wake this tablet. The system prompt opens ONLY on a press.
+  els.selfNotifyMsg = msgLine();
+  els.selfNotifyBtn = button('בקש הרשאת התראות', { act: 'self-notify' });
+  els.selfNotifyBtn.addEventListener('click', () => run(els.selfNotifyBtn, async () => {
+    if (!selfOpen || !deps.notify || typeof deps.notify.request !== 'function') return;
+    let r = null;
+    try { r = await deps.notify.request(); } catch { r = null; }
+    notifyNote = notifyResultText(r);
+  }));
+  els.selfNotify = h('div', { class: 'hidden' }, [
+    h('h4', { class: 'rc-field-label', text: '🔔 התראות' }),
+    h('p', { class: 'hint', text: 'ההתראה מאפשרת להעיר את הטאבלט מהטלפון (Android 13 ומעלה)' }),
+    els.selfNotifyMsg,
+    h('div', { class: 'row-btns' }, [els.selfNotifyBtn])
+  ]);
+  return [els.selfLoc, els.selfCalls, els.selfNotify, els.selfAdmin];
+}
+
+function paintSelfDevice() {
+  if (!els || !els.selfLoc) return;
+  const locOn = selfOpen && !!deps.location && typeof deps.location.armed === 'function';
+  showIf(els.selfLoc, locOn);
+  if (locOn && document.activeElement !== els.selfLocInput && !els.selfLocInput.disabled) {
+    const armed = readSelfArmed();
+    if (els.selfLocInput.checked !== armed) els.selfLocInput.checked = armed;
+  }
+  const callsRow = selfOpen && !!deps.calls && typeof deps.calls.on === 'function';
+  showIf(els.selfCalls, callsRow);
+  if (callsRow && document.activeElement !== els.selfCallsInput && !els.selfCallsInput.disabled) {
+    const on = readSelfCalls();
+    if (els.selfCallsInput.checked !== on) els.selfCallsInput.checked = on;
+  }
+  // the grant row: the request is offered while the grants are missing (or not read yet), and says what the system holds
+  if (callsRow) {
+    showIf(els.selfCallsGrantBtn, callsGranted !== true);
+    const held = callsGranted === true ? { text: 'ההרשאות ניתנו ✓', kind: 'ok' }
+      : callsGranted === false ? { text: 'חסרה הרשאה למצלמה או למיקרופון — השיחות לא יצלצלו עד שתינתן', kind: 'err' } : null;
+    setMsg(els.selfCallsGrantMsg, callsGrantNote || held);
+  }
+  // the notifications row is drawn behind the gate even without deps.notify: then it says it is not available
+  showIf(els.selfNotify, selfOpen);
+  const notifyOk = !!deps.notify && typeof deps.notify.request === 'function';
+  if (!notifyOk) els.selfNotifyBtn.disabled = true; // with deps.notify, run() alone owns the button while a request is open
+  setMsg(els.selfNotifyMsg, !notifyOk ? { text: NOTIFY_MISSING, kind: '' } : notifyNote);
+  const adminOn = selfOpen && !!deps.admin && typeof deps.admin.status === 'function';
+  showIf(els.selfAdmin, adminOn);
+  if (!adminOn) return;
+  setMsg(els.selfAdminState, adminNote || { text: adminStatusText(adminActive), kind: adminActive === true ? 'ok' : '' });
+  showIf(els.selfAdminBtn, adminActive !== true);
+}
+
+/* ---------------- calls outside the home network (v1.3.0, an experiment) — the FAMILY's switch ---------------- */
+
+/** The switch as this device holds it (app.js reads it from the synced account setting). Total: a missing dependency is OFF. */
+function stunOnNow() {
+  try { return !!deps.stun && typeof deps.stun.on === 'function' && deps.stun.on() === true; } catch { return false; }
+}
+
+/** The save's answer in words: a write that did not go through is said, and the switch keeps showing what the device holds. */
+function stunSaveText(r, want) {
+  if (r && r.ok === true) {
+    return { text: want ? 'נשמר: שיחות מחוץ לבית דולקות במשפחה' : 'נשמר: שיחות מחוץ לבית כבויות במשפחה', kind: 'ok' };
+  }
+  return { text: 'לא נשמר. נסו שוב', kind: 'err' };
+}
+
+/** The switch shows what this device holds. A repaint never writes it, and never takes a focused switch away. */
+function paintStun() {
+  if (!els || !els.stunInput || !deps.stun) return;
+  const on = stunOnNow();
+  if (document.activeElement !== els.stunInput && els.stunInput.checked !== on) els.stunInput.checked = on;
+  setMsg(els.stunStatus, { text: on ? 'דולק במשפחה' : 'כבוי במשפחה', kind: '' });
+}
+
+/** Each visit reads the family's value again (another device may have changed it), then paints it. */
+async function refreshStun() {
+  if (!els || !els.stunInput || !deps.stun || typeof deps.stun.refresh !== 'function') return;
+  try { await deps.stun.refresh(); } catch { /* the switch shows what it holds */ }
+  schedulePaint();
+}
+
+function stunBox() {
+  els.stunStatus = msgLine();
+  els.stunMsg = msgLine();
+  els.stunInput = h('input', { type: 'checkbox', data: { act: 'stun' } });
+  els.stunInput.addEventListener('change', async () => {
+    const input = els.stunInput;
+    if (!deps.stun || typeof deps.stun.setOn !== 'function') { input.checked = stunOnNow(); return; }
+    const want = input.checked === true;
+    input.disabled = true;
+    let r = null;
+    try { r = await deps.stun.setOn(want); } catch { r = null; }
+    input.disabled = false;
+    setMsg(els.stunMsg, stunSaveText(r, want));
+    paintStun();
+  });
+  return h('div', { class: deps.stun ? 'rc-box' : 'rc-box hidden' }, [
+    section('📞 שיחות מחוץ לבית (ניסוי)', [
+      h('p', { class: 'hint', text: 'כשהמתג דולק, כל מכשירי המשפחה מבקשים מכתובת ציבורית אחת של Cloudflare (STUN) את כתובתם החיצונית, '
+        + 'וכך שיחות וידאו יכולות להתחבר גם מחוץ לרשת הביתית. התמונה והקול עוברים ישירות בין המכשירים ולא דרך שרת. '
+        + 'הכתובת הציבורית של כל מכשיר נחשפת לשרת STUN ולמכשיר שמתקשר איתו. אם הרשת חוסמת חיבור ישיר, השיחה לא תתחבר. '
+        + 'ברירת מחדל: כבוי. השינוי נכנס לתוקף בשיחה הבאה.' }),
+      h('label', { class: 'switch-row rc-switch' }, [els.stunInput, h('span', { text: 'שיחות מחוץ לבית' })]),
+      els.stunStatus, els.stunMsg
+    ])
+  ]);
+}
+
+/* ---------------- the wake relay (v1.3.0) — this phone's settings, the secret never shown ---------------- */
+
+function wakeBox() {
+  els.wakeStatus = msgLine();
+  els.wakeUrl = h('input', {
+    class: 'input rc-url', type: 'url', dir: 'ltr', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
+    placeholder: 'https://script.google.com/macros/s/…/exec', 'aria-label': 'כתובת הממסר'
+  });
+  els.wakeUrl.addEventListener('input', () => { els.wakeUrl.dataset.dirty = '1'; });
+  els.wakeSecret = h('input', {
+    class: 'input', type: 'password', dir: 'ltr', autocomplete: 'off', spellcheck: 'false', maxlength: 32,
+    'aria-label': 'הסוד של הממסר (32 תווים)'
+  });
+  els.wakeMsg = msgLine();
+  // A new secret is MADE here, never invented by a person. It is shown once, to be copied into the
+  // relay's Script Properties; it is saved only by the save button below.
+  els.wakeFresh = h('input', {
+    class: 'input hidden', type: 'text', dir: 'ltr', readonly: true, autocomplete: 'off', spellcheck: 'false',
+    style: 'user-select: text; -webkit-user-select: text;', 'aria-label': 'הסוד החדש להעתקה'
+  });
+  els.wakeFreshHint = h('p', { class: 'hint hidden', text: 'העתיקו את הסוד הזה ל-Apps Script כ-WAKE_SECRET לפני שמירה' });
+  const dice = button('🎲 סוד חדש', { act: 'wake-new-secret' });
+  dice.addEventListener('click', () => {
+    let fresh = null;
+    try { fresh = newWakeSecret(crypto.getRandomValues(new Uint8Array(16))); } catch { fresh = null; }
+    if (!fresh) { setMsg(els.wakeMsg, { text: 'לא ניתן ליצור סוד במכשיר הזה', kind: 'err' }); return; }
+    els.wakeSecret.value = fresh;
+    els.wakeFresh.value = fresh;
+    showIf(els.wakeFresh, true);
+    showIf(els.wakeFreshHint, true);
+    setMsg(els.wakeMsg, null);
+    try { els.wakeFresh.select(); } catch { /* selecting is a convenience */ }
+  });
+  const save = button('שמירה', { act: 'wake-save' });
+  save.addEventListener('click', () => run(save, async () => {
+    if (!deps.wake || typeof deps.wake.save !== 'function') return;
+    const url = els.wakeUrl.value.trim();
+    const secret = els.wakeSecret.value.trim();
+    const no = wakeFormRefusal(url, secret);
+    if (no) { setMsg(els.wakeMsg, no); return; }
+    let r = null;
+    try { r = await deps.wake.save(url, secret); } catch { r = null; }
+    setMsg(els.wakeMsg, wakeSaveText(r));
+    if (r && r.ok === true) { els.wakeSecret.value = ''; els.wakeUrl.dataset.dirty = ''; hideFreshSecret(); }
+    await paintWake();
+  }));
+  els.wakeBox = h('div', { class: deps.wake ? 'rc-box' : 'rc-box hidden' }, [
+    section('🔔 הקפצה כשהאפליקציה סגורה', [
+      h('p', { class: 'hint', text: 'כדי שפקודה תגיע גם כשהאפליקציה סגורה במכשיר, הטלפון הזה מבקש הקפצה דרך ממסר של המשפחה '
+        + '(Google Apps Script). מדביקים כאן את כתובת הממסר ואת הסוד בן 32 התווים שהוגדר בו. הסוד נשמר בגיבוי של המשפחה ולא מוצג כאן.' }),
+      els.wakeStatus, els.wakeUrl, els.wakeSecret, els.wakeFresh, els.wakeFreshHint,
+      h('div', { class: 'row-btns' }, [dice, save]), els.wakeMsg
+    ])
+  ]);
+  return els.wakeBox;
+}
+
+/** d.wake.settings() may answer a value or a Promise: always awaited, and a failure reads as "not set up". */
+async function readWake() {
+  try { return deps.wake && typeof deps.wake.settings === 'function' ? await deps.wake.settings() : null; } catch { return null; }
+}
+
+let wakeSeq = 0; // the newest read owns the status line
+
+/** The status line only: it says whether the relay is set up, never what it holds. */
+async function paintWake() {
+  if (!els || !els.wakeStatus || !deps.wake) return;
+  const my = ++wakeSeq;
+  const s = await readWake();
+  if (my !== wakeSeq || !els || !els.wakeStatus) return;
+  setMsg(els.wakeStatus, { text: wakeStatusText(s), kind: '' });
+}
+
+/** With each visit the address field shows what is stored, unless something was typed into it; the secret field stays empty. */
+async function loadWakeForm() {
+  if (!els || !els.wakeUrl || !deps.wake) return;
+  const s = await readWake();
+  if (!els || !els.wakeUrl) return;
+  if (document.activeElement !== els.wakeUrl && els.wakeUrl.dataset.dirty !== '1') {
+    els.wakeUrl.value = s && typeof s.url === 'string' ? s.url : '';
+  }
+  await paintWake();
+}
+
+/** Leaving the tab: a secret typed and not saved does not wait in the field, and the answer leaves with the visit. */
+function clearWakeForm() {
+  if (!els || !els.wakeSecret) return;
+  els.wakeSecret.value = '';
+  hideFreshSecret();
+  setMsg(els.wakeMsg, null);
+}
+
+/** The made secret is shown once: it leaves the screen after a save and with the visit. */
+function hideFreshSecret() {
+  if (!els || !els.wakeFresh) return;
+  els.wakeFresh.value = '';
+  showIf(els.wakeFresh, false);
+  showIf(els.wakeFreshHint, false);
+}
+
 /** The live box, above the device list: whichever peek this phone is viewing. It is shown in every
  *  phase but idle — a refusal too, so the parent reads why nothing started. */
 function peekLiveBox() {
@@ -771,7 +1251,7 @@ function buildControls(c, controlled) {
   ]);
   c.controls.replaceChildren(
     w.offline, quick, w.fb,
-    playSection(c), volumeSection(c), lockSection(c), containSection(c), messageSection(c), mediaSection(c), peekSection(c), moreSection(c)
+    playSection(c), volumeSection(c), lockSection(c), containSection(c), messageSection(c), mediaSection(c), peekSection(c), locateSection(c), moreSection(c)
   );
 }
 
@@ -864,6 +1344,7 @@ function updateCard(c, d, e, now) {
   setMsg(w.dimFb, wantLine(c, e, 'dim'));
   paintSiteLock(c, d);
   paintPeek(c, d);
+  paintLocate(c, d);
   if (c.sitesFor !== c.profileId) { c.sitesFor = c.profileId; refreshSiteChoices(c).catch(() => {}); }
 
   if (stat) {
@@ -901,7 +1382,8 @@ function paintSelf(s) {
   showIf(els.selfHeld, !!heldText);
   setText(els.selfHeldText, heldText);
   showIf(els.self, usable || !!heldText);
-  if (!usable) return;
+  selfOpen = false;
+  if (!usable) { paintSelfDevice(); return; }
   if (document.activeElement !== els.selfName && els.selfName.dataset.dirty !== '1') {
     const v = s.customName || '';
     if (els.selfName.value !== v) els.selfName.value = v;
@@ -911,6 +1393,8 @@ function paintSelf(s) {
   const parent = s.role === 'parent';
   if (document.activeElement !== els.selfParent && els.selfParent.checked !== parent) els.selfParent.checked = parent;
   paintSelfPeek(parent);
+  selfOpen = !parent;
+  paintSelfDevice();
 }
 
 function paintDevices(e, s) {
@@ -995,6 +1479,8 @@ function paint() {
   paintSelf(s);
   paintDevices(e, s);
   paintLive();
+  paintWake().catch(() => {});
+  paintStun();
   paintAdvanced(e, s);
 }
 
@@ -1204,7 +1690,8 @@ function buildSkeleton() {
     h('div', { class: 'rc-field' }, [h('span', { class: 'rc-field-label', text: 'השם שהמכשירים האחרים רואים' }), h('div', { class: 'rc-inline' }, [els.selfName, nameSave])]),
     h('label', { class: 'switch-row rc-switch' }, [els.selfParent, h('span', { text: 'זה מכשיר של הורה — לא לשלוט בו מרחוק' })]),
     h('p', { class: 'hint rc-sub', text: 'מכשיר של הורה לא מקבל פקודות ולא מדווח מה מתנגן בו, אבל אפשר לשלוט ממנו בשאר המכשירים.' }),
-    peekArmRow()
+    peekArmRow(),
+    ...selfDeviceRows()
   ]);
   els.selfHeldText = h('p', { class: 'form-msg rc-line warn' });
   const release = button('שחרור כל ההגבלות במכשיר הזה', { cls: 'btn-danger', act: 'self-release' });
@@ -1225,7 +1712,7 @@ function buildSkeleton() {
   ]);
 
   buildAdvanced();
-  root.replaceChildren(h('p', { class: 'hint', text: INTRO }), els.link, els.notice, els.setup, peekLiveBox(), els.devWrap, clipsBox(), els.self, els.adv);
+  root.replaceChildren(h('p', { class: 'hint', text: INTRO }), els.link, els.notice, els.setup, peekLiveBox(), els.devWrap, clipsBox(), locHistoryBox(), wakeBox(), stunBox(), els.self, els.adv);
 }
 
 /* ---------------- public ---------------- */
@@ -1238,6 +1725,15 @@ function buildSkeleton() {
  *   media: { pick(source) → File | null        the file picker ('file') or the camera app ('camera')
  *            upload(file) → { ok, id, at } | { ok: false, error }   into the family's Drive
  *            sweep(at) }                       old recordings leave that Drive (never throws)
+ *   location: { armed() → boolean, setArmed(on) → Promise<boolean>,   THIS device's location switch
+ *               history() → { ok: true, rows, skipped } | { ok: false, code },   the phone's list
+ *               open(url) }                    a point's https map link, opened by the app
+ *   admin: { status() → { active } | null, request() → { started } }   THIS device's device admin
+ *   calls: { on() → boolean, setOn(on) → Promise<boolean>,            THIS device's video-call switch (ON by default)
+ *            grants() → Promise<boolean|null>, askGrants() → Promise<boolean> }   the camera and microphone of THIS device
+ *   stun: { on() → boolean, setOn(on) → Promise<{ ok, on }>, refresh() → Promise<boolean>   the FAMILY's experiment switch for calls outside the home network (a synced account setting, OFF by default)
+ *   wake: { settings() → { url, secret } (or a Promise of it), save(url, secret) → { ok, code? } }
+ *   Each of the four may be absent: its rows are then not shown. None is called before the parent code.
  * → { show, hide, refresh }
  */
 export function mountRemotePanel(rootEl, d) {
@@ -1257,7 +1753,7 @@ async function showPanel() {
     ticks = 0;
     clock = setInterval(() => {
       ticks += 1;
-      if (ticks % HELD_EVERY_TICKS === 0) readHeld().then(schedulePaint, schedulePaint);
+      if (ticks % HELD_EVERY_TICKS === 0) Promise.all([readHeld(), readSelfAdmin()]).then(schedulePaint, schedulePaint);
       else schedulePaint();
     }, CLOCK_TICK_MS);
     reloadForms();
@@ -1272,6 +1768,14 @@ async function showPanel() {
   schedulePaint();
   // the kept clips are read when the tab comes on screen (the refresh button reads them again)
   if (visible) loadPeekClips().catch(() => { /* the list line says that it could not be read */ });
+  // v1.3.0: the location list, this device's admin state and the wake form are read with each visit
+  if (visible) {
+    loadLocHistory().catch(() => { /* the list line says that it could not be read */ });
+    readSelfAdmin().then(schedulePaint, schedulePaint);
+    readSelfGrants().then(schedulePaint, schedulePaint);
+    loadWakeForm().catch(() => {});
+    refreshStun();
+  }
 }
 
 /** The tab (or the whole parent screen) was left: stop watching — a tablet nobody looks at
@@ -1292,5 +1796,10 @@ function hidePanel() {
   // (its playback stops and its object address is given back)
   for (const c of cards.values()) c.peekNote = null;
   closePeekClip();
+  adminNote = null;
+  notifyNote = null;
+  callsGrantNote = null;
+  clearWakeForm();
+  if (els && els.stunMsg) setMsg(els.stunMsg, null);
   remoteWatch(false).catch(() => {});
 }

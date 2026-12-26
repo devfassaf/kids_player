@@ -47,15 +47,19 @@ test('a start is read only with a session; a stop needs nothing; everything else
 });
 
 test('judgePeek: the FIRST failing condition is the answer, in the order the parent can act on', () => {
-  const all = { action: 'start', supported: true, armed: true, foreground: true, capturing: false, covered: false, permitted: true };
+  const all = { action: 'start', supported: true, armed: true, foreground: true, capturing: false, callActive: false, covered: false, permitted: true };
   assert.deepEqual(P.judgePeek(all), { ok: true, code: 'ok' });
   const refuse = (patch, code) => assert.deepEqual(P.judgePeek({ ...all, ...patch }), { ok: false, code }, code);
-  refuse({ supported: false, armed: false, foreground: false, capturing: true, covered: true, permitted: false }, 'native');
-  refuse({ armed: false, foreground: false, capturing: true, covered: true, permitted: false }, 'not-armed');
-  refuse({ foreground: false, capturing: true, covered: true, permitted: false }, 'not-foreground');
-  refuse({ capturing: true, covered: true, permitted: false }, 'peeking');
+  refuse({ supported: false, armed: false, foreground: false, capturing: true, callActive: true, covered: true, permitted: false }, 'native');
+  refuse({ armed: false, foreground: false, capturing: true, callActive: true, covered: true, permitted: false }, 'not-armed');
+  refuse({ foreground: false, capturing: true, callActive: true, covered: true, permitted: false }, 'not-foreground');
+  refuse({ capturing: true, callActive: true, covered: true, permitted: false }, 'peeking');
+  // C8: a call on the device refuses a peek — before the covered and permission answers, after its own screen's
+  refuse({ callActive: true, covered: true, permitted: false }, 'in-call');
+  refuse({ callActive: true, permitted: false }, 'in-call');
   refuse({ covered: true, permitted: false }, 'covered');
   refuse({ permitted: false }, 'no-permission');
+  assert.equal(P.judgePeek({ ...all, callActive: 'yes' }).ok, true, 'callActive is read as a refusal only when it is literally true (the caller fails closed)');
   // junk is a refusal, never a yes: only a literal true opens a gate
   for (const junk of ['yes', 1, {}, []]) {
     assert.equal(P.judgePeek({ ...all, armed: junk }).ok, false, 'armed=' + String(junk));

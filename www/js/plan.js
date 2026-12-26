@@ -2143,6 +2143,18 @@ export function deniedRestorePrompt(count = 0, { isPlaylist = false } = {}) {
 export const LINKS_IMPORT_MAX = 1000;
 
 /**
+ * The bounds on a links import's Drive FOLDER lines (v1.3.0). Each line is a whole Drive walk
+ * — up to DRIVE_TREE_MAX_FOLDERS listings and DRIVE_TREE_MAX_FILES files — so a line costs
+ * what a thousand video lines do not. At most this many lines are walked per import (across
+ * every profile of a multi-profile list); the rest are refused and the parent is told to
+ * import the list in parts (linksfile.planLinksFolderWalks).
+ */
+export const LINKS_FOLDER_IMPORT_MAX = 25;
+/** …and the valve across those walks: once the walks of one import have LISTED this many
+ *  files, no further folder line is walked, and the outcome says so. */
+export const LINKS_FOLDER_FILES_MAX = 5000;
+
+/**
  * PURE: a counted Hebrew noun phrase. "1 ערוצים" is wrong in a way a parent notices
  * immediately, and every count in these messages can legitimately be 1 (one channel, one
  * revived video, one duplicate). Hebrew puts the numeral BEFORE a plural noun but says
@@ -2177,15 +2189,19 @@ export function linksImportConfirm(counts, { targetName = '', profileName = '', 
   const vid = Math.max(0, c.videos | 0);
   const bad = Math.max(0, c.invalid | 0);
   const rm = Math.max(0, c.removed | 0);
+  const fo = Math.max(0, c.folders | 0);
   const parts = [];
   if (ch) parts.push(hebCount(ch, 'ערוץ', 'ערוצים'));
   if (pl) parts.push(hebCountF(pl, 'רשימת השמעה', 'רשימות השמעה'));
+  if (fo) parts.push(hebCountF(fo, 'תיקיית דרייב', 'תיקיות דרייב'));
   if (vid) parts.push(hebCount(vid, 'סרטון', 'סרטונים'));
   const what = parts.length ? parts.join(' · ') : 'שום דבר שאפשר להוסיף';
   let text = `בקובץ: ${what}.`;
   if (bad) text += ` ${bad} שורות לא זוהו ויידלגו.`;
   if (rm) text += ` ${rm} שורות מסומנות כמוסרות ויידלגו.`;
   if (ch || pl) text += ' סרטונים מערוץ או מרשימה ימתינו לאישורכם, אלא אם סומן auto.';
+  if (fo) text += FOLDER_CONFIRM_NOTE;
+  if (fo > LINKS_FOLDER_IMPORT_MAX) text += FOLDER_CAP_NOTE;
   const target = String(targetName || '').trim();
   const out = {
     emoji: '📄',
@@ -2207,29 +2223,123 @@ export function linksImportConfirm(counts, { targetName = '', profileName = '', 
  * staring at an unchanged screen.
  */
 export function linksImportOutcome({ channels = 0, playlists = 0, videos = 0, pending = 0,
-  existed = 0, skippedDenied = 0, revived = 0, failed = 0, invalid = 0 } = {}) {
+  existed = 0, skippedDenied = 0, revived = 0, failed = 0, invalid = 0,
+  folders = 0, folderFiles = 0, foldersFailed = 0, foldersTruncated = 0, foldersPartial = 0,
+  folderSkippedDenied = 0, foldersStopped = 0, foldersRefused = 0 } = {}) {
   const ch = Math.max(0, channels | 0);
   const pl = Math.max(0, playlists | 0);
   const vid = Math.max(0, videos | 0);
-  const added = ch + pl + vid;
+  const fo = Math.max(0, folders | 0);
+  // Everything a folder line did besides "added", each in its own words (folderNotes).
+  const lost = folderNotes({ foldersFailed, foldersTruncated, foldersPartial, folderSkippedDenied,
+    foldersStopped, foldersRefused }).join(' · ');
+  const added = ch + pl + vid + fo;
   if (!added) {
-    if (existed) return `כל הלינקים בקובץ (${existed}) כבר קיימים בספרייה — לא נוסף כלום`;
-    if (skippedDenied) return `כל הלינקים בקובץ (${skippedDenied}) הוסרו בעבר ולא הוחזרו — לא נוסף כלום`;
-    if (failed) return `לא הצלחנו לזהות ${hebCount(failed, 'מקור', 'מקורות')} בקובץ — בדקו את הלינקים ונסו שוב`;
+    // A Drive folder that could not be read is its OWN cause, never "nothing new here".
+    if (lost && !existed && !skippedDenied && !failed) return `${lost} — לא נוסף כלום`;
+    const tail = lost ? ` · ${lost}` : '';
+    if (existed) return `כל הלינקים בקובץ (${existed}) כבר קיימים בספרייה — לא נוסף כלום${tail}`;
+    if (skippedDenied) return `כל הלינקים בקובץ (${skippedDenied}) הוסרו בעבר ולא הוחזרו — לא נוסף כלום${tail}`;
+    if (failed) return `לא הצלחנו לזהות ${hebCount(failed, 'מקור', 'מקורות')} בקובץ — בדקו את הלינקים ונסו שוב${tail}`;
     if (invalid) return 'אף שורה בקובץ לא זוהתה כלינק נתמך — לא נוסף כלום';
     return 'לא נוסף כלום — הקובץ לא הכיל לינקים חדשים';
   }
   const parts = [];
   if (ch) parts.push(hebCount(ch, 'ערוץ', 'ערוצים'));
   if (pl) parts.push(hebCountF(pl, 'רשימת השמעה', 'רשימות השמעה'));
+  if (fo) parts.push(folderAddedText(fo, folderFiles));
   if (vid) parts.push(hebCount(vid, 'סרטון', 'סרטונים'));
-  let msg = `${added === 1 ? 'נוסף' : 'נוספו'} ${parts.join(' · ')} ✅`;
+  let msg = `${addedVerb(added, fo)} ${parts.join(' · ')} ✅`;
   if (pending) msg += ` · ${hebCount(pending, 'סרטון', 'סרטונים')} ${pending === 1 ? 'ממתין' : 'ממתינים'} לאישור ברשימת "ממתינים" 👀`;
   if (revived) msg += ` · ${revived} ${revived === 1 ? 'הוחזר' : 'הוחזרו'} ממחיקה`;
   if (skippedDenied) msg += ` · ${skippedDenied} ${skippedDenied === 1 ? 'דולג' : 'דולגו'} (הוסרו בעבר)`;
   if (existed) msg += ` · ${existed} ${existed === 1 ? 'כבר היה' : 'כבר היו'} בספרייה`;
   if (failed) msg += ` · ${failed} ${failed === 1 ? 'מקור לא זוהה' : 'מקורות לא זוהו'}`;
+  if (lost) msg += ` · ${lost}`;
   return msg;
+}
+
+/** The confirm's sentence for a list carrying Drive folders: they are READ from Drive. */
+const FOLDER_CONFIRM_NOTE = ' כל תיקיית דרייב תיקרא מדרייב עם כל הקבצים שבה — צריך חיבור לאינטרנט, והתיקיה צריכה להיות משותפת "לכל מי שיש לו הקישור".';
+
+/** "תיקיית דרייב אחת (12 קבצים)" — a folder line that was imported, with what it brought. */
+function folderAddedText(n, files) {
+  const f = Math.max(0, Number(files) | 0);
+  return hebCountF(n, 'תיקיית דרייב', 'תיקיות דרייב') + (f ? ` (${hebCount(f, 'קובץ', 'קבצים')})` : '');
+}
+
+/** A folder line that FAILED is said, never folded into a success ('' for none). */
+function folderFailText(n) {
+  const k = Math.max(0, Number(n) | 0);
+  if (!k) return '';
+  return k === 1
+    ? 'תיקיית דרייב אחת לא נקראה — ודאו שהיא משותפת "לכל מי שיש לו הקישור" והדביקו את הלינק שלה שוב'
+    : `${k} תיקיות דרייב לא נקראו — ודאו שהן משותפות "לכל מי שיש לו הקישור" והדביקו את הלינקים שלהן שוב`;
+}
+
+/** The confirm's sentence for a list with more folder lines than one import walks. */
+const FOLDER_CAP_NOTE = ` אפשר לייבא עד ${LINKS_FOLDER_IMPORT_MAX} תיקיות דרייב בפעם אחת — השאר לא ייובאו; ייבאו את הרשימה בחלקים.`;
+
+/**
+ * "נוסף" / "נוספה" / "נוספו": ONE added thing takes the gender of its noun — a Drive folder
+ * (תיקיה) is feminine, a channel, a playlist count or a video masculine in these sentences —
+ * and two or more are plural. Shared by both import outcomes so they cannot disagree.
+ */
+function addedVerb(added, folders) {
+  if ((added | 0) !== 1) return 'נוספו';
+  return (folders | 0) === 1 ? 'נוספה' : 'נוסף';
+}
+
+/**
+ * Every fact about a links import's Drive FOLDER lines that is not "added", in the parent's
+ * words and in a fixed order ([] for none). A line that could not be read, a walk cut short
+ * at the walk's own caps, a sub-folder that could not be read, a file skipped because it was
+ * removed before, a line the import's valve stopped, a line beyond the per-import bound —
+ * each is SAID (the v1.0.37 rule), never folded into a success, and never dropped the way
+ * the links import used to drop importDriveFolder's own message.
+ */
+function folderNotes({ foldersFailed = 0, foldersTruncated = 0, foldersPartial = 0,
+  folderSkippedDenied = 0, foldersStopped = 0, foldersRefused = 0 } = {}) {
+  const k = (v) => Math.max(0, Number(v) | 0);
+  const out = [];
+  const lost = folderFailText(foldersFailed);
+  if (lost) out.push(lost);
+  const tr = k(foldersTruncated);
+  if (tr) {
+    out.push(tr === 1 ? 'תיקיית דרייב אחת גדולה מאוד, אז נוספה רק ההתחלה שלה'
+      : `${tr} תיקיות דרייב גדולות מאוד, אז נוספה רק ההתחלה שלהן`);
+  }
+  const pa = k(foldersPartial);
+  if (pa) {
+    out.push(pa === 1 ? 'בתיקיית דרייב אחת חלק מתת-התיקיות לא נקראו — ודאו שכולן משותפות'
+      : `ב-${pa} תיקיות דרייב חלק מתת-התיקיות לא נקראו — ודאו שכולן משותפות`);
+  }
+  const sd = k(folderSkippedDenied);
+  if (sd) {
+    out.push(sd === 1 ? 'קובץ אחד מתיקיות הדרייב דולג (הוסר בעבר)'
+      : `${sd} קבצים מתיקיות הדרייב דולגו (הוסרו בעבר)`);
+  }
+  const st = k(foldersStopped);
+  if (st) {
+    const why = `הייבוא הזה הגיע למקסימום של ${thousands(LINKS_FOLDER_FILES_MAX)} קבצים מדרייב`;
+    out.push(st === 1 ? `תיקיית דרייב אחת לא נקראה — ${why}; ייבאו אותה בנפרד`
+      : `${st} תיקיות דרייב לא נקראו — ${why}; ייבאו אותן בנפרד`);
+  }
+  const rf = k(foldersRefused);
+  if (rf) {
+    const why = `אפשר לייבא עד ${LINKS_FOLDER_IMPORT_MAX} תיקיות דרייב בפעם אחת; ייבאו את הרשימה בחלקים`;
+    out.push(rf === 1 ? `תיקיית דרייב אחת לא יובאה — ${why}` : `${rf} תיקיות דרייב לא יובאו — ${why}`);
+  }
+  return out;
+}
+
+/** Export/copy: a sentence only when the list carries Drive folders ('' otherwise). */
+function folderExportNote(c) {
+  const fo = Math.max(0, (c && c.folders) | 0);
+  if (!fo) return '';
+  return fo === 1
+    ? ' · תיקיית הדרייב נשמרה כלינק אחד — בייבוא כל הקבצים שלה ייקראו מדרייב'
+    : ` · ${fo} תיקיות הדרייב נשמרו כלינק אחד לכל תיקיה — בייבוא כל הקבצים שלהן ייקראו מדרייב`;
 }
 
 /**
@@ -2299,7 +2409,7 @@ function exportWho(profiles, empty) {
 export function linksExportOutcome({ delivery = 'none', name = '', dir = '', counts = null,
   profiles = [], empty = [] } = {}) {
   const c = counts || {};
-  const n = Math.max(0, (c.channels | 0) + (c.playlists | 0) + (c.videos | 0));
+  const n = Math.max(0, (c.channels | 0) + (c.playlists | 0) + (c.folders | 0) + (c.videos | 0));
   const where = dir ? `${dir}${name}` : name;
   const { who, left } = exportWho(profiles, empty);
   switch (delivery) {
@@ -2308,7 +2418,7 @@ export function linksExportOutcome({ delivery = 'none', name = '', dir = '', cou
     case 'nothing':
       return { ok: false, text: 'אין עדיין תוכן לייצוא — הוסיפו סרטון או ערוץ קודם' };
     case 'native':
-      return { ok: true, text: `נשמר קובץ עם ${n} לינקים${who} ונפתחה חלונית שיתוף. הקובץ במכשיר: ${where}${left}` };
+      return { ok: true, text: `נשמר קובץ עם ${n} לינקים${who} ונפתחה חלונית שיתוף. הקובץ במכשיר: ${where}${folderExportNote(c)}${left}` };
     case 'file-only':
       return { ok: true,
         text: `הקובץ נשמר במכשיר ✅ ${where} — אבל חלונית השיתוף לא נפתחה. אפשר להעתיק את הרשימה בכפתור "📋 העתקת הרשימה" ולהדביק אותה בכל אפליקציה.${left}` };
@@ -2339,7 +2449,7 @@ export function linksExportOutcome({ delivery = 'none', name = '', dir = '', cou
  */
 export function linksCopyOutcome({ how = 'none', counts = null, chars = 0, profiles = [], empty = [] } = {}) {
   const c = counts || {};
-  const n = Math.max(0, (c.channels | 0) + (c.playlists | 0) + (c.videos | 0));
+  const n = Math.max(0, (c.channels | 0) + (c.playlists | 0) + (c.folders | 0) + (c.videos | 0));
   const { who, left } = exportWho(profiles, empty);
   if (how === 'no-selection') return { ok: false, text: 'סמנו לפחות פרופיל אחד להעתקה' };
   if (how === 'nothing') return { ok: false, text: 'אין עדיין תוכן להעתקה — הוסיפו סרטון או ערוץ קודם' };
@@ -2350,7 +2460,7 @@ export function linksCopyOutcome({ how = 'none', counts = null, chars = 0, profi
     if (long) {
       text += ` ⚠️ הרשימה ארוכה (${thousands(chars)} תווים) — וואטסאפ עלול לחתוך אותה. במייל, או כקובץ בכפתור 📤, היא תגיע שלמה.`;
     }
-    return { ok: true, long, text: text + left };
+    return { ok: true, long, text: text + folderExportNote(c) + left };
   }
   return { ok: false, shown: true,
     text: 'לא הצלחנו להעתיק אוטומטית — הרשימה מוצגת למטה: לחיצה ארוכה עליה ← "העתק"' };
@@ -2362,6 +2472,7 @@ function linksWhat(c) {
   const parts = [];
   if (x.channels | 0) parts.push(hebCount(x.channels, 'ערוץ', 'ערוצים'));
   if (x.playlists | 0) parts.push(hebCountF(x.playlists, 'רשימת השמעה', 'רשימות השמעה'));
+  if (x.folders | 0) parts.push(hebCountF(x.folders, 'תיקיית דרייב', 'תיקיות דרייב'));
   if (x.videos | 0) parts.push(hebCount(x.videos, 'סרטון', 'סרטונים'));
   return parts.join(', ');
 }
@@ -2386,6 +2497,9 @@ export function linksSectionsConfirm({ targets = [], activeName = '' } = {}) {
   if (t.some((x) => { const c = x.section.counts || {}; return (c.channels | 0) + (c.playlists | 0) > 0; })) {
     text += ' סרטונים מערוץ או מרשימה ימתינו לאישורכם, אלא אם סומן auto.';
   }
+  const folderLines = t.reduce((n, x) => n + Math.max(0, (x.section.counts || {}).folders | 0), 0);
+  if (folderLines) text += FOLDER_CONFIRM_NOTE;
+  if (folderLines > LINKS_FOLDER_IMPORT_MAX) text += FOLDER_CAP_NOTE;
   const active = String(activeName || '').trim();
   return {
     emoji: '📄',
@@ -2408,15 +2522,19 @@ export function linksSectionsOutcome({ results = [], pending = 0 } = {}) {
   const r = (Array.isArray(results) ? results : []).filter(Boolean);
   const each = r.map(({ name, created, res }) => {
     const x = res || {};
-    const added = (x.channels | 0) + (x.playlists | 0) + (x.videos | 0);
+    const added = (x.channels | 0) + (x.playlists | 0) + (x.folders | 0) + (x.videos | 0);
     const label = `${name || 'הפרופיל הפתוח'}${created ? ' (פרופיל חדש)' : ''}`;
-    if (added) return `${label}: ${added === 1 ? 'נוסף' : 'נוספו'} ${linksWhat(x)}`;
-    if (x.existed) return `${label}: הכול כבר היה בספרייה`;
-    if (x.skippedDenied) return `${label}: הכול הוסר בעבר ולא הוחזר`;
-    if (x.failed) return `${label}: המקורות לא זוהו`;
+    const lost = folderNotes(x).join(' · ');
+    const tail = lost ? ` (${lost})` : '';
+    // the verb follows linksImportOutcome's gender rule (addedVerb): one Drive folder is "נוספה"
+    if (added) return `${label}: ${addedVerb(added, x.folders)} ${linksWhat(x)}${tail}`;
+    if (lost && !x.existed && !x.skippedDenied && !x.failed) return `${label}: ${lost}`;
+    if (x.existed) return `${label}: הכול כבר היה בספרייה${tail}`;
+    if (x.skippedDenied) return `${label}: הכול הוסר בעבר ולא הוחזר${tail}`;
+    if (x.failed) return `${label}: המקורות לא זוהו${tail}`;
     return `${label}: לא נוסף כלום`;
   });
-  const total = r.reduce((n, { res }) => n + ((res && ((res.channels | 0) + (res.playlists | 0) + (res.videos | 0))) | 0), 0);
+  const total = r.reduce((n, { res }) => n + ((res && ((res.channels | 0) + (res.playlists | 0) + (res.folders | 0) + (res.videos | 0))) | 0), 0);
   let text = `${total ? '✅ ' : ''}${each.join(' · ')}`;
   if (pending | 0) text += ` · ${hebCount(pending, 'סרטון', 'סרטונים')} ${pending === 1 ? 'ממתין' : 'ממתינים'} לאישור ברשימת "ממתינים" 👀`;
   const later = r.filter(({ active, name, res }) => !active && name && res && ((res.channels | 0) + (res.playlists | 0)) > 0);
@@ -2566,12 +2684,18 @@ export function naturalCompare(a, b) {
  * Non-media (a PDF, a subfolder) is filtered; a file already in the library, or one whose
  * key carries an active deny tombstone, is skipped.
  *
+ * `skipKeys` (v1.3.0): keys a links list marks `# הוסר`. Such a file is not added and is
+ * NOT a denied key — no question is asked about it and no tombstone is written or revoked:
+ * the same rule the list's own video rows follow (parseSourceRows), so a removal row wins
+ * over the same file reached through a folder line. A file already here stays (a removal
+ * row never deletes).
  * -> { add: [{driveId,name,media}], skipped: {existing,denied,nonMedia} }
  */
 export function planDriveFolderImport({ files = [], existingKeys = null, denyKeys = null,
-  mediaKindOf = null } = {}) {
+  mediaKindOf = null, skipKeys = null } = {}) {
   const have = existingKeys instanceof Set ? existingKeys : new Set(existingKeys || []);
   const denied = denyKeys instanceof Set ? denyKeys : new Set(denyKeys || []);
+  const skip = skipKeys instanceof Set ? skipKeys : new Set(skipKeys || []);
   const kindOf = typeof mediaKindOf === 'function' ? mediaKindOf : () => null;
   const add = [];
   const skipped = { existing: 0, denied: 0, nonMedia: 0 };
@@ -2591,6 +2715,7 @@ export function planDriveFolderImport({ files = [], existingKeys = null, denyKey
     if (media !== 'audio' && media !== 'video') { skipped.nonMedia += 1; continue; }
     const key = 'file:drive:' + f.id;
     if (have.has(key)) { skipped.existing += 1; alreadyHere.push(key); continue; }
+    if (skip.has(key)) continue; // a `# הוסר` row: never added, never asked about
     if (denied.has(key)) { skipped.denied += 1; deniedKeys.push(key); continue; }
     add.push({ driveId: f.id, name: String(f.name || ''), media });
   }
@@ -2637,7 +2762,7 @@ export function uniqueFolderTitle(want, taken, { max = 60 } = {}) {
  * has exactly one answer in this app.
  */
 export function planDriveTreeImport({ folders = [], existingFolders = [], existingKeys = null,
-  denyKeys = null, mediaKindOf = null, rootId = null } = {}) {
+  denyKeys = null, mediaKindOf = null, rootId = null, skipKeys = null } = {}) {
   const byDriveId = new Map();
   for (const f of existingFolders || []) if (f && f.driveFolderId) byDriveId.set(f.driveFolderId, f);
   // v1.0.94 — a REBUILT placeholder's name is a guess that this very walk is about to
@@ -2661,7 +2786,7 @@ export function planDriveTreeImport({ folders = [], existingFolders = [], existi
   for (const node of folders || []) {
     if (!node || typeof node.id !== 'string' || !node.id) continue;
     const plan = planDriveFolderImport({
-      files: node.files || [], existingKeys, denyKeys, mediaKindOf: kindOf
+      files: node.files || [], existingKeys, denyKeys, mediaKindOf: kindOf, skipKeys
     });
     totals.existing += plan.skipped.existing;
     totals.denied += plan.skipped.denied;
@@ -3253,8 +3378,14 @@ export function planOrphanFolderRepair({ scopeId = null, filed = null, rows = []
  * would undo a grouping the parent may have made on purpose. The SAME predicate runs twice:
  * here on the walk's snapshot, and again inside the write (db.placeVideos `accept`) on the
  * record as it is then — so a song that moved meanwhile stays where it went.
+ *
+ * `refileLoose: false` (v1.3.0) — a walk started by a LINKS IMPORT's folder line is a first
+ * import but never pulls a song out of the loose list: the list already says where each file
+ * is (a file the parent moved out of the folder travels as its own line), and putting it back
+ * would undo that move on the other device. The paste keeps it (the default), and the refresh
+ * never had it.
  */
-export function refileEligible(rec, { targetFolderId = null, rowsById = null, first = false } = {}) {
+export function refileEligible(rec, { targetFolderId = null, rowsById = null, first = false, refileLoose = true } = {}) {
   if (!rec || !targetFolderId) return false;
   const home = homeOf(rec);
   if (!home || home === targetFolderId) return false;
@@ -3262,7 +3393,7 @@ export function refileEligible(rec, { targetFolderId = null, rowsById = null, fi
     const rows = rowsById instanceof Map ? rowsById : new Map(Object.entries(rowsById || {}));
     return !rows.get(home);
   }
-  return home === 'sheet' && !!first;
+  return home === 'sheet' && !!first && refileLoose !== false;
 }
 
 /** PURE (v1.0.94): the moves refileEligible allows for one walked folder, deduplicated.
@@ -3270,7 +3401,7 @@ export function refileEligible(rec, { targetFolderId = null, rowsById = null, fi
  *  -> [{ key, folderId }] — applied by db.placeVideos (normalize.placeInto decides the
  *     parking-aware fields, against the record as it is when written). */
 export function planDriveRefile({ keys = [], targetFolderId = null, recordsByKey = null, rowsById = null,
-  first = false } = {}) {
+  first = false, refileLoose = true } = {}) {
   const recs = recordsByKey instanceof Map ? recordsByKey : new Map(Object.entries(recordsByKey || {}));
   const rows = rowsById instanceof Map ? rowsById : new Map(Object.entries(rowsById || {}));
   if (!targetFolderId) return [];
@@ -3279,7 +3410,7 @@ export function planDriveRefile({ keys = [], targetFolderId = null, recordsByKey
   for (const key of keys || []) {
     if (seen.has(key)) continue;
     seen.add(key);
-    if (refileEligible(recs.get(key), { targetFolderId, rowsById: rows, first })) out.push({ key, folderId: targetFolderId });
+    if (refileEligible(recs.get(key), { targetFolderId, rowsById: rows, first, refileLoose })) out.push({ key, folderId: targetFolderId });
   }
   return out;
 }

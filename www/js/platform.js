@@ -847,6 +847,131 @@ export async function mediaPermissions() {
   } catch { return { camera: false, microphone: false }; }
 }
 
+/* ---------------- v1.3.0 Phase 2 (docs/REMOTE_CONTROL.md §14.3) ----------------
+ * Device-admin screen-off, the on-demand location read and the wake's FCM token. Each one
+ * resolves the bridge per call, and every doubt (no bridge, an older APK, a throw, junk)
+ * answers the status quo: not active, not granted, nothing read. */
+
+/** Is the one-policy device admin (force-lock) switched on? → { active } */
+export async function adminStatus() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.adminStatus) return { active: false };
+  try {
+    const r = await kids.adminStatus();
+    return { active: !!r && r.active === true };
+  } catch { return { active: false }; }
+}
+
+/** Open the system's activation screen → { started }. Only a person on the device can confirm it. */
+export async function adminRequest() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.adminRequest) return { started: false };
+  try {
+    const r = await kids.adminRequest();
+    return { started: !!r && r.started === true };
+  } catch (e) {
+    // refused under screen pinning: the reason travels, so the parent is told WHY it did not open
+    return isLockedRefusal(e) ? { started: false, error: 'locked' } : { started: false };
+  }
+}
+
+/** Turn the screen off (DevicePolicyManager.lockNow) → { ok: true } or { ok: false, error }. */
+export async function screenOff() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.screenOff) return { ok: false, error: 'noadmin' };
+  try {
+    const r = await kids.screenOff();
+    return r && r.ok === true ? { ok: true } : { ok: false, error: 'failed' };
+  } catch (e) {
+    return { ok: false, error: e && e.code === 'noadmin' ? 'noadmin' : 'failed' };
+  }
+}
+
+/**
+ * Hold the device's PiP close while a peek clip is still on its way to Drive (KidsNative.setExitHold,
+ * a flag the close reads before it ends the process) → whether the bridge took it. Without the bridge
+ * there is nothing to hold, and that is not an error.
+ */
+export async function setExitHold(on) {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.setExitHold) return false;
+  try { await kids.setExitHold({ on: on === true }); return true; } catch { return false; }
+}
+
+/** Is a location grant held (fine OR coarse)? READ, never asked for → { granted } */
+export async function locationPermission() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.locationPermission) return { granted: false };
+  try {
+    const r = await kids.locationPermission();
+    return { granted: !!r && r.granted === true };
+  } catch { return { granted: false }; }
+}
+
+/** Ask for the location grant on the device itself → { granted } */
+export async function locationRequest() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.locationRequest) return { granted: false };
+  try {
+    const r = await kids.locationRequest();
+    return { granted: !!r && r.granted === true };
+  } catch { return { granted: false }; }
+}
+
+/** The refusals the native read names; any other rejection is the generic 'error'. */
+const LOCATION_READ_CODES = Object.freeze(['no-permission', 'disabled', 'timeout']);
+
+/**
+ * One location read → { lat, lon, acc, at, src }, or { error: code } when the native read
+ * REFUSED (code ∈ 'no-permission' | 'disabled' | 'timeout' | 'error' — a parent is told which),
+ * or null with no bridge and for a junk answer. `acc` is metres (null when the fix has none),
+ * `at` the fix's own time in ms, `src` 'last' (a cached fix under two minutes old) or the
+ * provider that answered.
+ */
+export async function locationRead() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.locationRead) return null;
+  let r;
+  try {
+    r = await kids.locationRead();
+  } catch (e) {
+    let code;
+    try { code = e && typeof e === 'object' ? e.code : undefined; } catch { code = undefined; }
+    return { error: LOCATION_READ_CODES.includes(code) ? code : 'error' };
+  }
+  try {
+    if (!r || typeof r !== 'object') return null;
+    const { lat, lon, acc, at, src } = r;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+    return {
+      lat, lon,
+      acc: Number.isFinite(acc) && acc >= 0 ? acc : null,
+      at: Number.isFinite(at) ? at : null,
+      src: typeof src === 'string' ? src : ''
+    };
+  } catch { return null; }
+}
+
+/** The wake's FCM registration token → a string, or null when there is none. */
+export async function fcmToken() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.fcmToken) return null;
+  try {
+    const r = await kids.fcmToken();
+    return r && typeof r.token === 'string' && r.token ? r.token : null;
+  } catch { return null; }
+}
+
+/** Ask for the notification grant the wake needs (Android 13+) → { granted } */
+export async function notifyPermission() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.notifyPermission) return { granted: false };
+  try {
+    const r = await kids.notifyPermission();
+    return { granted: !!r && r.granted === true };
+  } catch { return { granted: false }; }
+}
+
 /**
  * Set the media volume -> the volume the stream actually has afterwards (0..100), or null.
  * The parent's ceiling clamps it natively unless `force` is LITERALLY true — and force is

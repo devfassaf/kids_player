@@ -60,8 +60,12 @@ import java.util.ArrayDeque;
 // default, and v1.0.63 shipped without ever asking — so the background-playback service
 // started (the audio kept playing) and its notification was silently suppressed. Reported
 // from a device: "השיר המשיך אבל לא הופיע כפתור".
+// v1.3.0 — the second alias, LOC: the on-demand location read (docs/REMOTE_CONTROL.md §14.3).
+// Asked only from locationRequest, which JS calls on the device itself; never at launch.
 @CapacitorPlugin(name = "KidsNative", permissions = {
-    @Permission(strings = { Manifest.permission.POST_NOTIFICATIONS }, alias = KidsNativePlugin.NOTIF)
+    @Permission(strings = { Manifest.permission.POST_NOTIFICATIONS }, alias = KidsNativePlugin.NOTIF),
+    @Permission(strings = { Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION },
+        alias = KidsNativePlugin.LOC)
 })
 public class KidsNativePlugin extends Plugin {
 
@@ -371,6 +375,16 @@ public class KidsNativePlugin extends Plugin {
      * launchers the app just minimizes. finishAndRemoveTask() removes the whole task;
      * the delayed System.exit ensures the process dies even if a plugin holds it alive.
      */
+    /**
+     * The JS's clip hold (platform.setExitHold): while a peek clip is on its way to Drive, a PiP close
+     * waits for it (closeDismissedPip). The flag is read by the close and by nothing else.
+     */
+    @PluginMethod
+    public void setExitHold(PluginCall call) {
+        exitHold = call.getBoolean("on", false);
+        call.resolve();
+    }
+
     @PluginMethod
     public void exitApp(PluginCall call) {
         call.resolve(); // resolve first — the webview is about to die
@@ -532,6 +546,244 @@ public class KidsNativePlugin extends Plugin {
         JSObject o = new JSObject();
         o.put("granted", granted);
         call.resolve(o);
+    }
+
+    /** v1.3.0 — the wake's notification prompt; the same alias and answer as above. */
+    @PluginMethod
+    public void notifyPermission(PluginCall call) { ensureNotificationPermission(call); }
+
+    /* ---------------- v1.3.0 Phase 2: device-admin screen-off ---------------- */
+    // ONE policy (res/xml/device_admin.xml: force-lock). A person activates it on the device,
+    // through the system's own screen; the app never confirms it. No wipe, no password policy.
+    // Never stopLockTask here: unpinning raises the keyguard (v1.0.36).
+
+    private android.content.ComponentName adminComponent() {
+        return new android.content.ComponentName(getContext(), KidsAdminReceiver.class);
+    }
+
+    private boolean adminActive() {
+        try {
+            android.app.admin.DevicePolicyManager dpm = (android.app.admin.DevicePolicyManager)
+                getContext().getSystemService(Context.DEVICE_POLICY_SERVICE);
+            return dpm != null && dpm.isAdminActive(adminComponent());
+        } catch (Throwable t) { return false; }
+    }
+
+    @PluginMethod
+    public void adminStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("active", adminActive());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void adminRequest(PluginCall call) {
+        Activity a = getActivity();
+        if (a == null) { call.reject("no-activity"); return; }
+        if (refuseUnderLockTask(call)) return;
+        noteLegitLeave(); // the system's activation screen is a deliberate way out
+        try {
+            Intent i = new Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                .putExtra(android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent())
+                .putExtra(android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "מאפשר להורה לכבות את המסך מרחוק. אפשר לבטל בכל רגע מההגדרות.");
+            a.startActivity(i);
+            JSObject ret = new JSObject();
+            ret.put("started", true);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            call.reject("failed", "FAILED");
+        }
+    }
+
+    @PluginMethod
+    public void screenOff(PluginCall call) {
+        if (!adminActive()) { call.reject("noadmin", "noadmin"); return; }
+        try {
+            android.app.admin.DevicePolicyManager dpm = (android.app.admin.DevicePolicyManager)
+                getContext().getSystemService(Context.DEVICE_POLICY_SERVICE);
+            dpm.lockNow();
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            call.reject("noadmin", "noadmin");
+        }
+    }
+
+    /* ---------------- v1.3.0 Phase 2: on-demand location read ---------------- */
+    // Overt and opt-in on the device: the grant is asked on the tablet itself, and a read
+    // happens only when called. Foreground grants only — no ACCESS_BACKGROUND_LOCATION.
+
+    static final String LOC = "location";
+    private static final long LOC_FRESH_MS = 120_000L;
+    private static final long LOC_TIMEOUT_MS = 6_000L; // JS LOC_NATIVE_TIMEOUT_MS: under the engine's 10 s answer
+
+    private boolean hasLocationGrant() {
+        try {
+            Context ctx = getContext();
+            return androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED
+                || androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) { return false; }
+    }
+
+    @PluginMethod
+    public void locationPermission(PluginCall call) { resolveGranted(call, hasLocationGrant()); }
+
+    @PluginMethod
+    public void locationRequest(PluginCall call) {
+        if (hasLocationGrant()) { resolveGranted(call, true); return; }
+        requestPermissionForAlias(LOC, call, "locPermCallback");
+    }
+
+    @PermissionCallback
+    private void locPermCallback(PluginCall call) {
+        // fine OR coarse: Android 12's "approximate" grant is a grant
+        resolveGranted(call, hasLocationGrant());
+    }
+
+    private static long locationAgeMs(android.location.Location l) {
+        long nanos = l.getElapsedRealtimeNanos();
+        if (nanos > 0) return (android.os.SystemClock.elapsedRealtimeNanos() - nanos) / 1_000_000L;
+        return System.currentTimeMillis() - l.getTime();
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private static android.location.Location lastKnown(android.location.LocationManager lm, String provider) {
+        try { return lm.getLastKnownLocation(provider); } catch (Throwable t) { return null; }
+    }
+
+    private static boolean providerOn(android.location.LocationManager lm, String provider) {
+        try { return lm.isProviderEnabled(provider); } catch (Throwable t) { return false; }
+    }
+
+    private static void resolveLocation(PluginCall call, android.location.Location l, String src) {
+        JSObject ret = new JSObject();
+        ret.put("lat", l.getLatitude());
+        ret.put("lon", l.getLongitude());
+        ret.put("acc", l.hasAccuracy() ? (Object) (double) l.getAccuracy() : org.json.JSONObject.NULL);
+        ret.put("at", l.getTime());
+        ret.put("src", src);
+        call.resolve(ret);
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    @PluginMethod
+    public void locationRead(PluginCall call) {
+        if (!hasLocationGrant()) { call.reject("no-permission", "no-permission"); return; }
+        final android.location.LocationManager lm;
+        try {
+            lm = (android.location.LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+        } catch (Throwable t) { call.reject("disabled", "disabled"); return; }
+        if (lm == null) { call.reject("disabled", "disabled"); return; }
+        final String GPS = android.location.LocationManager.GPS_PROVIDER;
+        final String NET = android.location.LocationManager.NETWORK_PROVIDER;
+        boolean gpsOn = providerOn(lm, GPS);
+        boolean netOn = providerOn(lm, NET);
+        if (!gpsOn && !netOn) { call.reject("disabled", "disabled"); return; }
+
+        android.location.Location a = lastKnown(lm, GPS);
+        android.location.Location b = lastKnown(lm, NET);
+        android.location.Location best = a;
+        if (b != null && (best == null || locationAgeMs(b) < locationAgeMs(best))) best = b;
+        if (best != null && locationAgeMs(best) < LOC_FRESH_MS) { resolveLocation(call, best, "last"); return; }
+
+        // EVERY enabled provider is asked, and the first fix settles the call: indoors the network
+        // answers in about a second while GPS may never get a fix
+        final java.util.List<String> providers = new java.util.ArrayList<>();
+        if (netOn) providers.add(NET);
+        if (gpsOn) providers.add(GPS);
+        final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        final Runnable[] timeout = new Runnable[1];
+        // ONE listener per provider: a second request for the same listener replaces the first (API 30+)
+        final java.util.List<android.location.LocationListener> listeners = new java.util.ArrayList<>();
+        for (final String asked : providers) {
+            listeners.add(new android.location.LocationListener() {
+                @Override public void onLocationChanged(android.location.Location l) {
+                    if (l == null || !settled.compareAndSet(false, true)) return;
+                    h.removeCallbacks(timeout[0]);
+                    for (android.location.LocationListener x : listeners) { try { lm.removeUpdates(x); } catch (Throwable ignored) {} }
+                    resolveLocation(call, l, asked);
+                }
+                // implemented for API < 30, where these are abstract
+                @Override public void onStatusChanged(String p, int status, android.os.Bundle extras) {}
+                @Override public void onProviderEnabled(String p) {}
+                @Override public void onProviderDisabled(String p) {}
+            });
+        }
+        timeout[0] = () -> {
+            if (!settled.compareAndSet(false, true)) return;
+            for (android.location.LocationListener x : listeners) { try { lm.removeUpdates(x); } catch (Throwable ignored) {} }
+            call.reject("timeout", "timeout");
+        };
+        h.post(() -> {
+            if (settled.get()) return;
+            // each provider is asked on its own: one that throws does not stop another that can answer;
+            // the read is refused only when EVERY request failed, with the first failure's code
+            String firstCode = null;
+            int asked = 0;
+            for (int i = 0; i < providers.size(); i++) {
+                String provider = providers.get(i);
+                android.location.LocationListener listener = listeners.get(i);
+                try {
+                    lm.requestSingleUpdate(provider, listener, android.os.Looper.getMainLooper());
+                    asked++;
+                } catch (Throwable t) {
+                    if (firstCode == null) firstCode = t instanceof SecurityException ? "no-permission" : "disabled";
+                }
+            }
+            if (asked > 0) { h.postDelayed(timeout[0], LOC_TIMEOUT_MS); return; }
+            if (!settled.compareAndSet(false, true)) return;
+            for (android.location.LocationListener x : listeners) { try { lm.removeUpdates(x); } catch (Throwable ignored) {} }
+            String code = firstCode != null ? firstCode : "disabled";
+            call.reject(code, code);
+        });
+    }
+
+    /* ---------------- v1.3.0 Phase 2: the wake's FCM token ---------------- */
+    // Firebase is optional at build time. Without google-services.json Firebase never
+    // initialises and getInstance() throws IllegalStateException: fall back to a token a
+    // previous build stored (KidsMessagingService.onNewToken), else 'unavailable'.
+
+    private String storedFcmToken() {
+        try {
+            return getContext().getSharedPreferences(KidsMessagingService.PREFS, Context.MODE_PRIVATE)
+                .getString(KidsMessagingService.KEY_TOKEN, null);
+        } catch (Throwable t) { return null; }
+    }
+
+    private void resolveFcmFallback(PluginCall call, java.util.concurrent.atomic.AtomicBoolean settled) {
+        if (!settled.compareAndSet(false, true)) return;
+        String stored = storedFcmToken();
+        if (stored == null || stored.isEmpty()) { call.reject("unavailable", "unavailable"); return; }
+        JSObject ret = new JSObject();
+        ret.put("token", stored);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void fcmToken(PluginCall call) {
+        final java.util.concurrent.atomic.AtomicBoolean settled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try {
+            com.google.firebase.messaging.FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
+                String t = null;
+                try { if (task.isSuccessful()) t = task.getResult(); } catch (Throwable ignored) {}
+                if (t == null || t.isEmpty()) { resolveFcmFallback(call, settled); return; }
+                if (!settled.compareAndSet(false, true)) return;
+                try {
+                    getContext().getSharedPreferences(KidsMessagingService.PREFS, Context.MODE_PRIVATE)
+                        .edit().putString(KidsMessagingService.KEY_TOKEN, t).apply();
+                } catch (Throwable ignored) {}
+                JSObject ret = new JSObject();
+                ret.put("token", t);
+                call.resolve(ret);
+            });
+        } catch (Throwable t) {
+            resolveFcmFallback(call, settled);
+        }
     }
 
     /* ---------------- background playback (v1.0.63) ---------------- */
@@ -718,8 +970,14 @@ public class KidsNativePlugin extends Plugin {
         }
     }
 
-    /** MainActivity.onResume → here: an EXPAND back into the full app (pip → resumed). */
-    static void onPipActivityResumed() { pipExitAt = 0L; }
+    /** MainActivity.onResume → here: an EXPAND back into the full app (pip → resumed). The app being
+     *  back on screen voids a PiP close that has not ended the process yet: the close checks the count
+     *  it was scheduled under, and a process exit already scheduled is cancelled. */
+    static void onPipActivityResumed() {
+        pipExitAt = 0L;
+        pipGeneration++;
+        if (pipExitHandler != null) { pipExitHandler.removeCallbacksAndMessages(null); pipExitHandler = null; }
+    }
 
     /**
      * MainActivity.onStop → here. Two shapes mean "the floating window is no longer
@@ -729,17 +987,74 @@ public class KidsNativePlugin extends Plugin {
      *     onResume in between — an EXPAND resumes instead of stopping, which is the tell).
      * No appStateChange fires for either: the activity already paused when PiP began.
      */
-    static void onPipActivityStopped() {
+    static void onPipActivityStopped(Activity a) {
         boolean dismissed = !pipActive && pipExitAt > 0
                 && android.os.SystemClock.uptimeMillis() - pipExitAt < 2000L;
         if (!pipActive && !dismissed) return;
         pipExitAt = 0L;
+        // v1.3.0 — the X closes the APP (closeDismissedPip). Decided here, natively: the JS
+        // handler below still runs and banks the playhead before the finish lands.
+        if (dismissed) closeDismissedPip(a);
         KidsNativePlugin p = instance;
         if (p != null) {
             JSObject o = new JSObject();
             o.put("dismissed", dismissed);
             p.notifyListeners("pipHidden", o, true);
         }
+    }
+
+    /** v1.3.0 — the delay between the X and the finish: long enough for the JS pipHidden
+     *  handler to bank the playhead (its writes are asynchronous), short enough to read as
+     *  a close. */
+    private static final long PIP_CLOSE_FINISH_MS = 350L;
+    /** …and between the finish and the process exit: the finishing WebView must be torn down
+     *  before the process dies. */
+    private static final long PIP_CLOSE_KILL_MS = 1500L;
+    /** A clip still on its way to Drive (JS: platform.setExitHold) holds the close: polled every
+     *  EXIT_HOLD_POLL_MS, and never longer than EXIT_HOLD_MAX_MS from the X. */
+    private static final long EXIT_HOLD_POLL_MS = 250L;
+    private static final long EXIT_HOLD_MAX_MS = 30_000L;
+    private static volatile boolean exitHold = false;
+    /** Bumped by every return to the foreground: a PiP close scheduled before the bump is void. */
+    private static int pipGeneration = 0;
+    /** The process exit a PiP close has scheduled, so a return to the foreground can cancel it. */
+    private static android.os.Handler pipExitHandler = null;
+
+    /**
+     * v1.3.0 — THE PiP WINDOW'S X CLOSES THE APP. Before, the X only backgrounded it: the
+     * media notification stayed, and the next launch reopened a paused video (field reports
+     * on v1.0.97–v1.1.1). The decision is native and does not wait for JS: the JS exitApp
+     * route was tried in v1.0.99 and regressed (a leftover floating layer on the warm
+     * reopen), so the close here is the finish-and-kill of exitApp, reached directly.
+     *   - noteLegitLeave(): the re-front watchdog must not pull the app back over its own close;
+     *   - finishAndRemoveTask(): the activity destroys, and MainActivity.onDestroy's isFinishing
+     *     gate stops PlaybackService, so the media notification goes with it;
+     *   - System.exit after a delay: the next launch is a COLD start, and no warm layer survives.
+     * Never under screen pinning: a pinned task cannot finish, and stopLockTask would raise the
+     * keyguard (v1.0.36). PiP itself is refused under pinning, so this is a belt, not a path.
+     */
+    private static void closeDismissedPip(Activity a) {
+        try {
+            if (a == null || inLockTaskStatic(a)) return;
+            noteLegitLeave();
+            final int generation = pipGeneration;
+            final long asked = android.os.SystemClock.uptimeMillis();
+            final android.os.Handler close = new android.os.Handler(android.os.Looper.getMainLooper());
+            close.postDelayed(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (generation != pipGeneration) return; // the app came back on screen first: this close is void
+                        if (exitHold && android.os.SystemClock.uptimeMillis() - asked < EXIT_HOLD_MAX_MS) {
+                            close.postDelayed(this, EXIT_HOLD_POLL_MS); // a clip is still on its way to Drive
+                            return;
+                        }
+                        a.finishAndRemoveTask();
+                        pipExitHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+                        pipExitHandler.postDelayed(() -> System.exit(0), PIP_CLOSE_KILL_MS);
+                    } catch (Throwable ignored) { }
+                }
+            }, PIP_CLOSE_FINISH_MS);
+        } catch (Throwable ignored) { }
     }
 
     /** ⏮/⏯/⏭ taps, registered only while the window is up and always unregistered with it. */

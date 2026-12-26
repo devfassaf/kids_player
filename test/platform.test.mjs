@@ -412,3 +412,142 @@ test('the device levers resolve the bridge on EVERY call — a plugin that appea
   assert.deepEqual(await plat.deviceStatus(), { volume: 10 });
   assert.equal(await plat.setScreenBrightness(40), true);
 });
+
+/* ---------------- Phase 2: screen-off, location, the wake (v1.3.0) ---------------- */
+// Eight wrappers over KidsNativePlugin's Phase 2 block. Each is pinned on the same things as
+// the levers above: a missing bridge, an older APK without the method, a throwing bridge (sync
+// and async) and junk all answer the status quo; a genuine answer comes through.
+const NO_BRIDGE = [
+  () => withPlugins({}),
+  () => withPlugins({ KidsNative: {} }),
+  () => { delete globalThis.window; }
+];
+async function statusQuo(name, fallback) {
+  for (const setup of NO_BRIDGE) {
+    setup();
+    assert.deepEqual(await plat[name](), fallback, `${name}: no bridge`);
+  }
+  for (const fn of [boom, reject]) {
+    withPlugins({ KidsNative: { [name]: fn } });
+    assert.deepEqual(await plat[name](), fallback, `${name}: a throwing bridge`);
+  }
+}
+
+test('adminStatus answers active only for a literal true (v1.3.0)', async () => {
+  await statusQuo('adminStatus', { active: false });
+  for (const junk of [null, 'yes', 1, [], { active: 'true' }, { active: 1 }]) {
+    withPlugins({ KidsNative: { adminStatus: async () => junk } });
+    assert.deepEqual(await plat.adminStatus(), { active: false }, `junk ${JSON.stringify(junk)}`);
+  }
+  withPlugins({ KidsNative: { adminStatus: async () => ({ active: true }) } });
+  assert.deepEqual(await plat.adminStatus(), { active: true });
+});
+
+test('adminRequest says started only when the system screen was opened (v1.3.0)', async () => {
+  await statusQuo('adminRequest', { started: false });
+  withPlugins({ KidsNative: { adminRequest: async () => ({ started: 'yes' }) } });
+  assert.deepEqual(await plat.adminRequest(), { started: false });
+  let args = null;
+  withPlugins({ KidsNative: { adminRequest: async (...a) => { args = a; return { started: true }; } } });
+  assert.deepEqual(await plat.adminRequest(), { started: true });
+  assert.deepEqual(args, [], 'nothing crosses the bridge: the explanation is fixed natively');
+});
+
+test('setExitHold tells the device to hold its PiP close, is off for anything but a literal true, and says nothing without a bridge', async () => {
+  assert.equal(await plat.setExitHold(true), false, 'no bridge: nothing to hold, and no error');
+  let sent = null;
+  withPlugins({ KidsNative: { setExitHold: async (o) => { sent = o; } } });
+  assert.equal(await plat.setExitHold(true), true);
+  assert.deepEqual(sent, { on: true });
+  assert.equal(await plat.setExitHold(1), true);
+  assert.deepEqual(sent, { on: false }, 'only a literal true holds');
+  withPlugins({ KidsNative: { setExitHold: async () => { throw new Error('boom'); } } });
+  assert.equal(await plat.setExitHold(true), false, 'a refused call is not an error to the capture');
+});
+
+test('adminRequest says WHY a pinned screen refused it: a LOCKED rejection reads error "locked", any other failure stays the plain refusal', async () => {
+  withPlugins({ KidsNative: { adminRequest: async () => { throw Object.assign(new Error('locked'), { code: 'LOCKED' }); } } });
+  assert.deepEqual(await plat.adminRequest(), { started: false, error: 'locked' }, 'the native code');
+  withPlugins({ KidsNative: { adminRequest: async () => { throw new Error('locked'); } } });
+  assert.deepEqual(await plat.adminRequest(), { started: false, error: 'locked' }, 'the native message');
+  withPlugins({ KidsNative: { adminRequest: async () => { throw Object.assign(new Error('FAILED'), { code: 'FAILED' }); } } });
+  assert.deepEqual(await plat.adminRequest(), { started: false }, 'any other failure is not "locked"');
+});
+
+test('screenOff: ok only for a literal ok, noadmin by default and for the native noadmin refusal (v1.3.0)', async () => {
+  for (const setup of NO_BRIDGE) {
+    setup();
+    assert.deepEqual(await plat.screenOff(), { ok: false, error: 'noadmin' });
+  }
+  withPlugins({ KidsNative: { screenOff: async () => { const e = new Error('noadmin'); e.code = 'noadmin'; throw e; } } });
+  assert.deepEqual(await plat.screenOff(), { ok: false, error: 'noadmin' });
+  // any other failure is not taken for "no admin" — the phone must not tell a parent to activate what is active
+  for (const fn of [boom, reject]) {
+    withPlugins({ KidsNative: { screenOff: fn } });
+    assert.deepEqual(await plat.screenOff(), { ok: false, error: 'failed' });
+  }
+  withPlugins({ KidsNative: { screenOff: async () => ({ ok: 'true' }) } });
+  assert.deepEqual(await plat.screenOff(), { ok: false, error: 'failed' });
+  withPlugins({ KidsNative: { screenOff: async () => ({ ok: true }) } });
+  assert.deepEqual(await plat.screenOff(), { ok: true });
+});
+
+test('locationPermission and locationRequest answer granted only for a literal true (v1.3.0)', async () => {
+  for (const name of ['locationPermission', 'locationRequest']) {
+    await statusQuo(name, { granted: false });
+    for (const junk of [null, 'yes', 1, [], { granted: 'true' }]) {
+      withPlugins({ KidsNative: { [name]: async () => junk } });
+      assert.deepEqual(await plat[name](), { granted: false }, `${name}: junk ${JSON.stringify(junk)}`);
+    }
+    withPlugins({ KidsNative: { [name]: async () => ({ granted: true }) } });
+    assert.deepEqual(await plat[name](), { granted: true });
+  }
+});
+
+// A refusal carries its code through (review item 7): a parent must read "location services are
+// off" or "no fix in time", not the generic error. Any other rejection is { error: 'error' }.
+test('locationRead hands back a sane fix, the native refusal\'s code, and null for every junk answer (v1.3.0)', async () => {
+  for (const setup of NO_BRIDGE) { setup(); assert.equal(await plat.locationRead(), null, 'no bridge'); }
+  for (const fn of [boom, reject]) {
+    withPlugins({ KidsNative: { locationRead: fn } });
+    assert.deepEqual(await plat.locationRead(), { error: 'error' }, 'a throwing bridge is the generic error, never a fix');
+  }
+  for (const code of ['no-permission', 'disabled', 'timeout']) {
+    withPlugins({ KidsNative: { locationRead: async () => { const e = new Error(code); e.code = code; throw e; } } });
+    assert.deepEqual(await plat.locationRead(), { error: code }, code);
+  }
+  for (const thrown of [new Error('boom'), null, 'x', { code: 'constructor' }, { code: 7 }]) {
+    withPlugins({ KidsNative: { locationRead: async () => { throw thrown; } } });
+    assert.deepEqual(await plat.locationRead(), { error: 'error' }, String(thrown));
+  }
+  for (const junk of [null, 'here', 7, [], {}, { lat: '32', lon: 34 }, { lat: NaN, lon: 34 }, { lat: 91, lon: 34 }, { lat: 32, lon: -181 }]) {
+    withPlugins({ KidsNative: { locationRead: async () => junk } });
+    assert.equal(await plat.locationRead(), null, `junk ${JSON.stringify(junk)}`);
+  }
+  const fix = { lat: 32.08, lon: 34.78, acc: 12.5, at: 1766650000000, src: 'last' };
+  withPlugins({ KidsNative: { locationRead: async () => fix } });
+  assert.deepEqual(await plat.locationRead(), fix);
+  // a fix without accuracy keeps the place and says the accuracy is unknown
+  withPlugins({ KidsNative: { locationRead: async () => ({ lat: 1, lon: 2, acc: null, at: 'x', src: 5 }) } });
+  assert.deepEqual(await plat.locationRead(), { lat: 1, lon: 2, acc: null, at: null, src: '' });
+});
+
+test('fcmToken hands back a non-empty token string, and null otherwise (v1.3.0)', async () => {
+  await statusQuo('fcmToken', null);
+  for (const junk of [null, 'tok', {}, { token: '' }, { token: 7 }]) {
+    withPlugins({ KidsNative: { fcmToken: async () => junk } });
+    assert.equal(await plat.fcmToken(), null, `junk ${JSON.stringify(junk)}`);
+  }
+  withPlugins({ KidsNative: { fcmToken: async () => { const e = new Error('unavailable'); e.code = 'unavailable'; throw e; } } });
+  assert.equal(await plat.fcmToken(), null);
+  withPlugins({ KidsNative: { fcmToken: async () => ({ token: 'abc:123' }) } });
+  assert.equal(await plat.fcmToken(), 'abc:123');
+});
+
+test('notifyPermission answers granted only for a literal true (v1.3.0)', async () => {
+  await statusQuo('notifyPermission', { granted: false });
+  withPlugins({ KidsNative: { notifyPermission: async () => ({ granted: 1 }) } });
+  assert.deepEqual(await plat.notifyPermission(), { granted: false });
+  withPlugins({ KidsNative: { notifyPermission: async () => ({ granted: true }) } });
+  assert.deepEqual(await plat.notifyPermission(), { granted: true });
+});

@@ -265,6 +265,9 @@
       <div class="home-actions">
         <button id="search-open" class="search-launcher" type="button">🔍 חיפוש סרטון…</button>
         <button id="sites-open" class="search-launcher hidden" type="button">🌐 אתרי אינטרנט</button>
+        <!-- v1.3.0: a live video call to another device of the family (ui/callpanel.js). Hidden
+             unless calls are switched on on this device and another device can be called. -->
+        <button id="home-call-btn" class="search-launcher hidden" type="button">📞 שיחת וידאו</button>
       </div>
 
       <!-- v1.0.62 — the swipe viewport. It exists so the NEIGHBOURING page can sit
@@ -1159,6 +1162,59 @@
       <button id="rc-ring-ok" class="btn btn-primary rc-ok" type="button">מצאנו 👍</button>
     </div>
   </div>
+
+  <!-- ===================== LIVE VIDEO CALL (v1.3.0) =====================
+       docs/REMOTE_CONTROL.md §14.3 Phase 3; filled and wired by ui/callpanel.js, driven by
+       callsession.js. A call is OVERT: a lens opens on a callee only after a person taps
+       "לענות" on #call-ring, and #call-banner is up while a lens may be on.
+       WHERE THESE STAND IN THE STACK (decided, not inherited): they are NOT parent's cards —
+       none carries the `rc-overlay` class, so the three cards above keep their order, their
+       BACK chain and their remote focus exactly as they are. They come AFTER the siren's card
+       in the document and the style sheet lifts them by CLASS above it, so the document order
+       and the drawing order still agree: the call screen (.call-panel) over every card, and
+       the incoming ring (.call-overlay) on top of everything else — a ring waits 40 seconds
+       for a tap and must be seen. The siren keeps sounding under them; its card is there again
+       when the call's screens go. app.js routes BACK on them (BACK on the call = hang up). -->
+  <div id="call-panel" class="call-panel hidden" role="dialog" aria-modal="true" aria-label="שיחת וידאו">
+    <video id="call-remote" class="call-remote" autoplay playsinline></video>
+    <video id="call-local" class="call-local" autoplay playsinline muted></video>
+    <p id="call-status" class="call-status" role="status" aria-live="polite"></p>
+    <div id="call-floats" class="call-floats" aria-hidden="true"></div>
+    <div id="call-chat-log" class="call-chat-log" aria-live="polite"></div>
+    <div class="call-controls">
+      <div id="call-filters" class="call-chips" role="group" aria-label="פילטר לתמונה שלי"></div>
+      <div id="call-reactions" class="call-reactions" role="group" aria-label="תגובות"></div>
+      <form id="call-chat-form" class="call-chat-form" autocomplete="off">
+        <input id="call-chat-input" class="call-chat-input" type="text" maxlength="300" dir="auto" placeholder="הודעה…" aria-label="הודעה בשיחה" />
+        <button id="call-chat-send" class="btn call-chat-send" type="submit">שליחה</button>
+      </form>
+      <button id="call-hangup" class="btn call-hangup" type="button">📵 ניתוק</button>
+    </div>
+  </div>
+  <div id="call-ring" class="call-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="call-ring-title">
+    <div class="call-ring-card">
+      <div class="call-ring-emoji" aria-hidden="true">📞</div>
+      <h2 id="call-ring-title" class="call-ring-title">שיחת וידאו נכנסת</h2>
+      <p id="call-ring-name" class="call-ring-name"></p>
+      <p id="call-ring-count" class="call-ring-count" role="timer" aria-live="off"></p>
+      <div class="call-ring-btns">
+        <button id="call-accept" class="btn btn-primary call-accept" type="button">✅ לענות</button>
+        <button id="call-decline" class="btn call-decline" type="button">❌ לא עכשיו</button>
+      </div>
+    </div>
+  </div>
+  <!-- the home picker: which device to call (opened by #home-call-btn) -->
+  <div id="call-picker" class="call-picker hidden" role="dialog" aria-modal="true" aria-labelledby="call-picker-title">
+    <div class="call-picker-sheet">
+      <h2 id="call-picker-title" class="call-picker-title">למי להתקשר?</h2>
+      <div id="call-picker-list" class="call-picker-list"></div>
+      <button id="call-picker-close" class="btn call-picker-close" type="button">ביטול</button>
+    </div>
+  </div>
+  <!-- while a lens may be on: a banner nobody can dismiss (it takes no tap) -->
+  <div id="call-banner" class="call-banner hidden" role="status" aria-live="polite"></div>
+  <!-- while the tablet reads its location for a parent (§14.3): said on the screen, takes no tap -->
+  <div id="loc-banner" class="loc-banner" hidden role="status" aria-live="polite"></div>
   <div id="rc-countdown" class="rc-countdown hidden" role="status" aria-live="polite"></div>
 
   <!-- hidden file input for import -->

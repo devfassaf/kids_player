@@ -8,7 +8,7 @@
 // one thing that must never happen — a camera left open after the peek is over.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPeekCapture, createPeekViewer, PEEK_BANNER_ID, CAPTURE_CONSTRAINTS, CLIP_SLICE_MS, START_MEDIA_MS, CLIP_VIDEO_BPS, CLIP_AUDIO_BPS, PEEK_ACK_WAIT_MS } from '../www/js/peek.js';
+import { createPeekCapture, createPeekViewer, createCallMedia, PEEK_BANNER_ID, CAPTURE_CONSTRAINTS, CLIP_SLICE_MS, START_MEDIA_MS, CLIP_VIDEO_BPS, CLIP_AUDIO_BPS, PEEK_ACK_WAIT_MS } from '../www/js/peek.js';
 import * as P from '../www/js/peeklogic.js';
 
 const SESSION = 's0123456789abcdefghi';
@@ -151,6 +151,7 @@ function tablet(over = {}) {
   const deps = {
     now: clk.now, setTimer: clk.setTimer, clearTimer: clk.clearTimer,
     supported: () => true, foreground: () => true, covered: async () => false, permitted: async () => true,
+    callActive: async () => false,
     requestPermission: async () => perm,
     audit: (e) => log.audits.push(e),
     sigPut: async (s, k, v) => { log.sigs.set(s + '/' + k, v); return { ok: true }; },
@@ -214,7 +215,10 @@ test('a start is refused, with the first failing word, and the camera is NOT ope
     [{ supported: () => false }, 'native', 'not-armed'],
     [{ foreground: () => false }, 'not-foreground', 'armed'],
     [{ covered: async () => true }, 'covered', 'armed'],
-    [{ permitted: async () => false }, 'no-permission', 'armed']
+    [{ permitted: async () => false }, 'no-permission', 'armed'],
+    // a call on this device holds the lens (C8): refused, and an unreadable call state refuses too
+    [{ callActive: async () => true }, 'in-call', 'armed'],
+    [{ callActive: () => { throw new Error('the call state cannot be read'); } }, 'in-call', 'armed']
   ];
   for (const [over, code] of cases) {
     const t = tablet(over);
@@ -231,6 +235,18 @@ test('a start is refused, with the first failing word, and the camera is NOT ope
   await t.cap.arm();
   assert.deepEqual(await t.cap.start('junk', 'p'), { ok: false, code: 'bad' });
   assert.equal(t.log.streams.length, 0, 'a session that is not a session opens nothing');
+});
+
+test('a call on this device refuses a peek until the call is over — the dependency reaches the capture (C8)', async () => {
+  // the regression this pins: makeEnv once left callActive out, so the factory read it as undefined and
+  // refused EVERY start as "in-call" — the app's own wiring (app.js passes callActive) never worked
+  let inCall = true;
+  const t = tablet({ callActive: async () => inCall });
+  await t.cap.arm();
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'in-call' }, 'a call holds the lens');
+  assert.equal(t.log.streams.length, 0, 'no camera is opened while the call holds it');
+  inCall = false;
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: true, code: 'ok' }, 'once the call is over the peek starts');
 });
 
 test('a judged start opens the camera and the microphone with the stated constraints, and records', async () => {
@@ -289,6 +305,101 @@ test('a stop that arrives WHILE the camera is opening ends the start, and its la
   assert.equal(t.log.recorders.length, 0, 'nothing was recorded');
   assert.ok(t.log.streams[0].tracks.every((x) => x.stopped));
   assert.equal(t.cap.state(), 'armed');
+});
+
+test('a PARENT stop that arrives while the camera opens is refused "stopped", not "covered" — whether the camera comes late or never', async () => {
+  // the camera opens after the stop: its stream is released and the answer names the stop
+  let resolveStream;
+  const late = tablet({ getUserMedia: () => new Promise((resolve) => { resolveStream = resolve; }) });
+  await late.cap.arm();
+  const pendingLate = late.cap.start(SESSION, 'p');
+  await late.clk.flush();
+  await late.cap.stop('parent');
+  resolveStream(fakeStream(late.log));
+  assert.deepEqual(await pendingLate, { ok: false, code: 'stopped' }, 'the stop is the answer, not a covered screen');
+  assert.ok(late.log.streams[0].tracks.every((x) => x.stopped), 'the late camera is released');
+  assert.equal(late.log.recorders.length, 0, 'nothing was recorded');
+
+  // the camera never opens: the wait runs out after the stop
+  const never = tablet({ getUserMedia: () => new Promise(() => {}) });
+  await never.cap.arm();
+  const pendingNever = never.cap.start(SESSION, 'p');
+  await never.clk.flush();
+  await never.cap.stop('parent');
+  await never.clk.advance(START_MEDIA_MS + 10);
+  assert.deepEqual(await pendingNever, { ok: false, code: 'stopped' }, 'the same answer when the wait runs out');
+});
+
+test('the screen is judged AGAIN once the camera is open: a site or a full-screen video that came up while it opened refuses the start, and nothing is recorded', async () => {
+  let covered = false;
+  let resolveStream;
+  const t = tablet({ covered: async () => covered, getUserMedia: () => new Promise((resolve) => { resolveStream = resolve; }) });
+  await t.cap.arm();
+  const pending = t.cap.start(SESSION, 'p');
+  await t.clk.flush();
+  covered = true; // a site viewer came up while the camera was opening
+  resolveStream(fakeStream(t.log));
+  assert.deepEqual(await pending, { ok: false, code: 'covered' });
+  assert.equal(t.log.recorders.length, 0, 'nothing was recorded');
+  assert.ok(t.log.streams[0].tracks.every((x) => x.stopped), 'the camera is released');
+  assert.equal(t.doc.getElementById(PEEK_BANNER_ID), null, 'and no banner is shown');
+  assert.equal(t.cap.state(), 'armed');
+});
+
+test('a stop that arrives while the tablet fetches the phone\'s offer makes NO connection for it', async () => {
+  let releaseOffer = null;
+  const offer = { type: 'offer', sdp: 'v=0 offer' };
+  const t = tablet({ sigGet: () => new Promise((resolve) => { releaseOffer = () => resolve({ ok: true, value: offer }); }) });
+  assert.equal((await startPeek(t)).ok, true, 'the peek started');
+  assert.equal(typeof releaseOffer, 'function', 'the tablet is waiting for the phone\'s offer');
+  await t.cap.stop('parent');
+  releaseOffer();
+  await t.clk.flush();
+  assert.equal(t.log.pcs.length, 0, 'no connection is made for a peek that has already ended');
+  assert.equal(t.cap.state(), 'armed');
+});
+
+test('a clip still on its way to Drive holds the exit: on while it is sealed and sent, one call each way for overlapping clips, and off once the last one has ended — refused or not', async () => {
+  const holds = [];
+  const sends = [];
+  const t = tablet({
+    holdExit: (on) => { holds.push(on); },
+    uploadClip: () => new Promise((resolve) => { sends.push(() => resolve({ ok: false, error: 'network' })); })
+  });
+  await startPeek(t);
+  await t.cap.stop('parent'); // the first clip is saved and sent
+  await t.clk.flush();
+  assert.deepEqual(holds, [true], 'the hold is on while the clip is on its way');
+  assert.equal((await startPeek(t, 's' + 'b'.repeat(19))).ok, true, 'a second peek starts');
+  await t.cap.stop('parent'); // an overlapping clip: no second call while one is still held
+  await t.clk.flush();
+  assert.deepEqual(holds, [true], 'overlapping clips cost one call each way');
+  sends[0]();
+  await t.clk.flush();
+  assert.deepEqual(holds, [true], 'the hold stays on while another clip is still on its way');
+  sends[1]();
+  await t.clk.flush();
+  assert.deepEqual(holds, [true, false], 'off when the last clip has ended, whether Drive took it or not');
+});
+
+test('askGrants waits for the parent to answer the permission dialogs, past START_MEDIA_MS, and stops what it was granted; it never throws', async () => {
+  const clk = clock();
+  let resolveGrant;
+  const stream = fakeStream({ streams: [] });
+  const media = createCallMedia({
+    now: clk.now, setTimer: clk.setTimer, clearTimer: clk.clearTimer,
+    getUserMedia: () => new Promise((resolve) => { resolveGrant = resolve; })
+  });
+  let settled = false;
+  const pending = media.askGrants().then(() => { settled = true; });
+  await clk.advance(START_MEDIA_MS + 10);
+  assert.equal(settled, false, 'still waiting after START_MEDIA_MS: the parent is still answering the dialogs');
+  resolveGrant(stream);
+  await pending;
+  assert.ok(stream.tracks.every((x) => x.stopped), 'the granted tracks are stopped at once');
+
+  const refused = createCallMedia({ getUserMedia: async () => { throw new Error('NotAllowedError'); } });
+  await refused.askGrants(); // a refusal is read by the caller afterwards; it does not reject here
 });
 
 /* ---------------- the tablet: the indication ---------------- */

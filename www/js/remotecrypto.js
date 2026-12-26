@@ -76,6 +76,18 @@ export function isFamilyKey(s) {
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
 
 /**
+ * The Google account a family key belongs to, as a value that may sit in the synced settings:
+ * SHA-256 (lowercase hex) of the account's Drive permission id under a fixed label. The id is
+ * never stored — only this digest. '' when the id is unknown or WebCrypto is absent; callers
+ * treat '' as "cannot tell", never as a match.
+ */
+export async function ownerBinding(permissionId) {
+  if (typeof permissionId !== 'string' || permissionId === '' || !cryptoAvailable()) return '';
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode('kp-owner|' + permissionId));
+  return hex(new Uint8Array(digest));
+}
+
+/**
  * Family key → { fid, encKey }, or null (bad key, no WebCrypto). The AES key is imported
  * NON-EXTRACTABLE: once derived, not even this page's own code can read its bytes back.
  */

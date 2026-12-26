@@ -285,4 +285,178 @@ export const REMOTE_DB_URL = 'https://<שם-הפרויקט-שלכם>-default-rtd
 **חשוב באמת:** המפתח של המשפחה שמור בגיבוי שבחשבון ה-Google שלכם. מי ששולט בחשבון — שולט
 במכשירים. **הפעילו אימות דו־שלבי בחשבון Google.**
 
+## השכמה של טאבלט שהאפליקציה בו סגורה (רשות)
+
+עד כאן, פקודה מגיעה לטאבלט רק כשהאפליקציה פתוחה עליו. **השכמה** מוסיפה צעד אחד: כששולחים פקודה
+לטאבלט שמופיע כלא מחובר, הטלפון מבקש קודם מ"ממסר" קטן של המשפחה לשלוח לטאבלט הודעת השכמה דרך
+Google (Firebase Cloud Messaging), ואחר כך שולח את הפקודה כרגיל. ההשכמה **לא מכילה שום פקודה ולא
+קוראת שום דבר** — היא רק מעירה את האפליקציה, וזו פותחת את תיבת הדואר של המשפחה ושופטת את מה שמצאה
+בדיוק כמו תמיד. הממסר הוא Google Apps Script שרץ בחשבון ה-Google של המשפחה, בחינם ובלי כרטיס אשראי,
+והוא לא רואה אף פעם את המפתח של המשפחה.
+
+זה חלק רשות: בלעדיו הכול עובד כמו קודם. ההגדרה נעשית פעם אחת, במחשב.
+
+**1. לרשום את אפליקציית האנדרואיד בפרויקט ה-Firebase של המשפחה.**
+באותו פרויקט משלב 1: ⚙️ **Project settings** ← **General** ← **Add app** ← אנדרואיד. שם החבילה:
+`com.assaf.kidsplayer`. מי שמתקין גם את גרסת הפיתוח רושם אפליקציה שנייה עם
+`com.assaf.kidsplayer.dev`.
+
+**2. להוריד את `google-services.json` לתיקייה `android/app/`** — רק למי שבונה את האפליקציה בעצמו.
+הקובץ מופיע ב-`.gitignore`: **אסור להעלות אותו ל-git**. בלעדיו האפליקציה נבנית כרגיל, רק בלי השכמה.
+
+**3. ליצור מפתח של חשבון שירות.**
+במסוף Google Cloud של אותו פרויקט: **IAM & Admin** ← **Service Accounts** ← חשבון חדש עם התפקיד
+**Firebase Cloud Messaging API Admin** ← **Keys** ← **Add key** ← JSON. הקובץ שירד הוא סוד: מי
+שמחזיק בו יכול לשלוח הודעות לכל המכשירים של הפרויקט. שומרים אותו רק במקום הבא, ומוחקים את
+ההעתק מהמחשב.
+
+**4. להקים את הממסר.**
+ב-[script.google.com](https://script.google.com) ← **New project** ← מדביקים את כל התוכן של
+[`tools/apps-script/wake-relay.gs`](../tools/apps-script/wake-relay.gs). ב-⚙️ **Project Settings** ←
+**Script Properties** מוסיפים:
+
+| שם | ערך |
+|---|---|
+| `WAKE_SECRET` | 32 תווים: ספרות ואותיות `a`–`f` קטנות. לא ממציאים אותו: האפליקציה יוצרת אותו בכפתור "🎲 סוד חדש" בלשונית "שליטה מרחוק", מעתיקים אותו לכאן, ורק אז שומרים באפליקציה בצעד 5 |
+| `SA_JSON` | כל הטקסט של קובץ ה-JSON מצעד 3 |
+| `FCM_PROJECT_ID` | רשות — בלעדיו נלקח מזהה הפרויקט מתוך `SA_JSON` |
+
+ואז **Deploy** ← **New deployment** ← **Web app**, עם **Execute as: Me** ו-**Who has access:
+Anyone**. מעתיקים את הכתובת שמתקבלת — היא נראית כך:
+`https://script.google.com/macros/s/…/exec`. פתיחה שלה בדפדפן מחזירה `{"ok":true,…}`: הממסר חי.
+
+**5. להדביק בלשונית "שליטה מרחוק"** את כתובת הממסר ואת אותו קוד בן 32 התווים. שניהם נשמרים
+בגיבוי של המשפחה ומגיעים לבד לשאר המכשירים, כמו המפתח.
+
+**מה ההשכמה עושה ומה לא:**
+- טלפון שולח לכל טאבלט השכמה אחת לכל היותר בדקה, ורק כשהטאבלט לא מחובר. הממסר מגביל בעצמו גם
+  הוא (כמה השכמות בעשר דקות לכל מכשיר, וכמה בשעה לכל המשפחה).
+- כשההשכמה נכשלת הפקודה נשלחת בכל זאת, ומחכה בתיבה עד שתפוג. הלשונית אומרת במילים מה קרה: הכתובת
+  של הטאבלט התיישנה (הוא מפרסם חדשה בפעם הבאה שהאפליקציה נפתחת בו), הקוד לא תואם לממסר, נשלחו
+  יותר מדי השכמות, הממסר לא מוגדר, או ש-Google סירבה.
+- כתובת הממסר והקוד הם יכולת להעיר את המכשירים של המשפחה — לא לשלוט בהם. גם מי שמחזיק בשניהם לא
+  יכול לשלוח פקודה: פקודה בלי המפתח של המשפחה היא רעש.
+
+**מה תלוי במכשיר עצמו (ולא נבדק עדיין על מכשיר אמיתי):**
+- באנדרואיד 13 ומעלה, הטאבלט צריך את ההרשאה להתראות.
+- **באנדרואיד 14 ומעלה**, כדי שהאפליקציה תיפתח מהרקע צריך לאשר לה בהגדרות המכשיר **"התראות במסך
+  מלא"**. בלי האישור הזה ייתכן שההשכמה תגיע אבל האפליקציה לא תעלה למסך.
+- גם עם כל האישורים, האפליקציה נפתחת **רק אם מערכת ההפעלה מרשה** באותו רגע: מצב חיסכון בסוללה,
+  Doze, או יצרן שסוגר אפליקציות ברקע — כל אלה יכולים לעכב השכמה או לבלוע אותה.
+
 </div>
+
+## v1.3.0 setup: wake, location, device admin
+
+*(English. This section adds to the Hebrew guide above; it does not replace it. Nothing in it has
+been run on a device yet: every step is what the code supports, not a verified walkthrough.)*
+
+All of this is optional. Without it the remote control works as before, for a tablet whose app is
+open.
+
+### 1. Register the Android app in the family's Firebase project (for the wake)
+
+1. In the same Firebase project as the database: ⚙️ **Project settings** → **General** →
+   **Add app** → Android. Package name: `com.assaf.kidsplayer`. If you also build the debug app,
+   register a second Android app with `com.assaf.kidsplayer.dev` (debug builds carry the `.dev`
+   suffix).
+2. Download `google-services.json` and put it in `android/app/`. **It is gitignored and is NOT in
+   the repository: whoever builds the APK adds it.** Never commit it.
+3. Build. The Google Services Gradle plugin is applied only when that file exists; without it the
+   app builds as before, Firebase never starts, the tablet publishes no FCM token, and no phone
+   will ever try to wake it.
+
+### 2. The FCM server side: a service account
+
+In the Google Cloud console of the same project: **IAM & Admin** → **Service Accounts** → create
+one with the role **Firebase Cloud Messaging API Admin** → **Keys** → **Add key** → JSON. That
+file is a secret (whoever holds it can send messages to the project's devices). Its whole text
+goes into the relay's Script Property `SA_JSON` (step 3) and nowhere else; delete the downloaded
+copy afterwards.
+
+### 3. Deploy the relay as a web app
+
+1. [script.google.com](https://script.google.com) → **New project** → paste the whole of
+   [`tools/apps-script/wake-relay.gs`](../tools/apps-script/wake-relay.gs) (V8 runtime). The file
+   holds no secret.
+2. ⚙️ **Project Settings** → **Script Properties**:
+
+   | Property | Value |
+   |---|---|
+   | `WAKE_SECRET` | the 32-character secret (lowercase hex) generated in the app — step 4. Do not invent one. |
+   | `SA_JSON` | the whole text of the service-account JSON from step 2 |
+   | `FCM_PROJECT_ID` | optional; without it the relay uses `project_id` from `SA_JSON` |
+
+3. **Deploy** → **New deployment** → **Web app**, **Execute as: Me**, **Who has access:
+   Anyone**. Copy the web app URL; it must look exactly like
+   `https://script.google.com/macros/s/<deployment id>/exec` (the app refuses any other shape).
+4. Open that URL in a browser: it answers `{"ok":true,"code":"ok","status":200}` when the relay
+   is alive. (That answer does not check the properties; a wake sent to a relay without a valid
+   `WAKE_SECRET` or `SA_JSON` is answered `unavailable`.)
+
+### 4. The secret and the URL in the app
+
+On a parent's device, in the remote tab ("שליטה מרחוק"), the wake box:
+
+1. Press **🎲 סוד חדש**. The app generates the secret on the device (`crypto.getRandomValues`) and
+   shows it once, with the hint to copy it to Apps Script as `WAKE_SECRET` before saving.
+2. Copy it into the relay's `WAKE_SECRET` property (step 3.2).
+3. Paste the relay's URL into the URL field and press **שמירה**. Both values are synced account
+   settings: they travel in the family's Drive backup and reach the other devices like the family
+   key. The form never shows a stored secret again; to change it, generate a new one, put it in
+   the relay, and save again.
+
+A phone wakes a tablet at most once a minute, and only when the tablet's card says it is offline
+and carries a token; the relay also limits itself (4 wakes per device per 10 minutes, 120 per hour
+in all). When a wake fails, its command is still sent at once and waits in the mailbox until it
+expires. When a wake is accepted, the phone holds the command for up to 60 seconds, reading the
+tablet's presence each second, and sends it only once the tablet reports online; if the tablet does
+not come up in that minute, the command is not sent and the parent is told so. The phone's clock
+matters too: the relay answers `skew` when the phone's clock is more than two minutes away from the
+relay's own, and the app then says that the phone's clock is not set correctly. A relay copied from an
+older `wake-relay.gs` answers `auth` to such a request, so copy the current file. The tablet reads its
+FCM token for at most 3 seconds when the app starts; a token that comes later is not put on the card
+until the app is started again, and the tablet cannot be woken before then.
+
+### 5. On the tablet: notifications and full-screen notifications
+
+- **Android 13+**: the wake's notification needs the notification permission. In this version the
+  app asks for it only when a parent turns on background playback; otherwise allow notifications
+  for the app in Android's settings.
+- **Android 14+**: to let the wake bring the app to the screen, allow **Full screen notifications**
+  for the app: Settings → Apps → Special app access → Full screen notifications. Without it the
+  wake arrives as an ordinary heads-up notification that waits for a tap.
+- Battery saving, Doze and manufacturers that close apps in the background can delay or drop a
+  wake. A force-stopped app receives no FCM messages until it is opened again (Android's rule).
+
+### 6. On the tablet: the device admin (remote screen-off)
+
+On the tablet itself, in its remote tab, the section "המכשיר הזה" → **הפעלת מנהל המכשיר**. It
+opens Android's own activation screen; confirm there. The admin holds one policy only, *lock the
+screen*. While it is active the app **cannot be uninstalled until the admin is deactivated** (in
+Android's settings, under device admin apps). While the screen is pinned (kiosk) the activation screen cannot
+open, and the tab says so. "Screen off" from a phone is a one-shot lock: the tablet can be woken and used again as
+usual.
+
+### 7. On the tablet: location
+
+1. **The permission.** The read uses Android's location permission (precise or approximate; there
+   is no background location). The app asks for it when a parent arms the location switch, on the
+   parent's own press (Android's own dialog). If that grant was refused, allow
+   **Location** for the app in Android's settings (Settings → Apps → the app → Permissions →
+   Location → "Allow only while using the app"). A read without it is refused as "אין הרשאת מיקום
+   במכשיר שהתבקש".
+2. **The switch.** On the tablet, in its remote tab, "המכשיר הזה" → **איתור מיקום במכשיר הזה**
+   (behind the parent code). It is off by default, kept on this tablet only (never synced), and
+   stays as set across restarts.
+3. A read happens only while the app is on the tablet's screen. A banner says the location is being
+   read, then that it was saved. The point is sealed with the family key and stored in the family's
+   own Drive; the history in the phone's remote tab lists the points with a map link. Points older
+   than 30 days are deleted at the next launch of the app on any device.
+
+### 8. The overt peek: camera and microphone prompts
+
+On the tablet, in its remote tab, arming the peek (behind the parent code) asks Android for the
+camera and the microphone. Refusing either leaves the peek off. Arming is off again after every
+restart of the app. On a parent's phone, the first press of the recorded message's camera button
+may also ask for the camera permission (CAMERA is declared since v1.3.0).

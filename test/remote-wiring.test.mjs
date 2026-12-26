@@ -168,6 +168,94 @@ test('the cipher has no fallback: WebCrypto AES-256-GCM bound to the node, or no
 
 /* ------------------------------------------------------------------ the family key */
 
+test('R6: the tablet samples its inbox by cadence on the polling fallback ONLY — a parent phone keeps POLL_MS — and every touch and foreground return reaches the engine', () => {
+  const remote = code('remote.js');
+  const host = code('remotehost.js');
+  const app = code('app.js');
+  const logic = code('remotelogic.js');
+  // the cadence is ONE pure function of the touch time, the in-use read and the watch (no clock, no DOM)
+  assert.match(logic, /export function cadenceFor\(\{ now, lastTouchAt, inUse, watched \} = \{\}\) \{/,
+    'the cadence is the pure rule — a second copy in the engine would drift from the tested one');
+  // the tick applies it to the CONTROLLED role only: a parent phone's inbox is what rings
+  const tick = fnBody(remote, '\n  function tick(', 'remote.js');
+  assert.match(tick, /if \(inbox && st\.role === 'controlled'\) \{/,
+    'a parent phone is never slowed: its inbox is what rings for a call');
+  assert.match(tick, /cadenceFor\(\{ now, lastTouchAt, inUse: !!inUse\(\), watched: !!leaseLive\(lease, serverNow\(\)\) \}\) === 'idle'/,
+    'fed by the touch time, the in-use read and the parent\'s watch lease');
+  assert.match(tick, /\} catch \{ idle = false; \}/, 'a throw in the read is "use" — the faster poll');
+  assert.match(tick, /inbox\.setBaseGap\(idle \? IDLE_POLL_MS : POLL_MS\);/, 'the inbox gap follows the cadence');
+  // the engine: a touch stamps the monotonic clock, and coming to the foreground is a touch
+  assert.match(remote, /function touch\(\) \{ lastTouchAt = mono\(\); \}/, 'touch() stamps the monotonic clock');
+  assert.match(fnBody(remote, '\n  function bringUp(', 'remote.js'), /lastTouchAt = mono\(\);/,
+    'coming to the foreground is a touch: the tablet is in use for a while');
+  assert.match(remote, /    init, setForeground, refreshKey, tick, touch,/, 'the touch is part of the engine API');
+  // the flood's backoff is never lowered by the cadence, and a read that succeeds resets to the base gap
+  assert.match(fnBody(remote, '\n    function setBaseGap(', 'remote.js'), /if \(!floodBacked\) pollGap = ms;/,
+    'a flood backoff is kept: the cadence cannot undo the thinning of a flooded node');
+  assert.match(remote, /      pollGap = baseGapMs;\n      floodBacked = false;/,
+    'a read that succeeds resets to the base gap and clears the flood');
+  // the host: the in-use read is synchronous, answers "in use" when unset, and the touch reaches the live engine
+  assert.match(host, /inUse: \(\) => syncHook\('inUse', true\),/, 'unset means "in use" — the faster poll');
+  assert.match(host, /export function remoteTouch\(\) \{\n  try \{ if \(engine\) engine\.touch\(\); \}/,
+    'the touch reaches the live engine');
+  // the app: every touch and key is a touch, and the in-use read is the one the engine asks
+  assert.match(app, /function onUserInput\(e\) \{\n  remoteTouch\(\);/,
+    'every touch and key reaches the engine from the one input handler');
+  assert.match(app, /      appStatus: remoteAppStatus,\n      inUse: remoteInUse,/, 'the app hands its in-use read to the engine');
+  assert.match(fnBody(app, 'function remoteInUse(', 'app.js'), /if \(st && st\.playing\) return true;/,
+    'a video that is playing is use — the field is the one playbackState() really has');
+  assert.match(fnBody(app, 'function remoteInUse(', 'app.js'),
+    /return callActive\(\) \|\| isModalOpen\(\) \|\| peekCapture\.state\(\) === 'capturing' \|\| \[\.\.\.remoteHolds\]\.length > 0;/,
+    'a call, a modal, a clip being recorded or a card on the screen is use — each one a child can see or hear');
+});
+
+test('a family key belongs to ONE Google account: one binding, written key-first, one door to the account (isolation, R7/R8)', () => {
+  // The key is uploaded to the account's Drive document, and a device signed into ANOTHER account used to upload it
+  // there. The binding (the account's permission id, hashed) travels with the key, is named in remotehost.js only,
+  // and the account is asked for by the one Drive call in drive.js.
+  for (const [file, src] of CODE) {
+    if (file === 'www/js/remotehost.js') continue;
+    assert.doesNotMatch(src, /\bOWNER_SETTING\b|'remoteOwner'/, `${file} names the key's binding — only remotehost.js may`);
+  }
+  const host = code('remotehost.js');
+  assert.match(host, /export const OWNER_SETTING = 'remoteOwner';/, 'the binding setting was renamed — every device would read it as unclaimed');
+  assert.equal(count(host, /putSetting\(ACCOUNT, OWNER_SETTING,/g), 4,
+    'the binding is written in exactly four places: mint, rotate, switch off, and the claim of an unproven key');
+  // a binding written over a foreign key would make that key this account's: the key is always written first
+  const enable = fnBody(host, 'export async function enableRemote(', 'remotehost.js');
+  assert.ok(enable.indexOf('putSetting(ACCOUNT, KEY_SETTING, key)') < enable.indexOf('putSetting(ACCOUNT, OWNER_SETTING, mine)'),
+    'enableRemote writes the binding before the key');
+  const rotate = fnBody(host, 'export async function rotateRemoteKey(', 'remotehost.js');
+  assert.ok(rotate.indexOf('putSetting(ACCOUNT, KEY_SETTING, key)') < rotate.indexOf('putSetting(ACCOUNT, OWNER_SETTING, mine)'),
+    'rotate writes the binding before the key');
+  // the account is named ONCE, by the one Drive call; no other module asks Drive who the account is
+  const drive = code('drive.js');
+  assert.equal(count(drive, /about\?fields=user\(permissionId\)/g), 1, 'the permission id is read in exactly one place');
+  for (const [file, src] of CODE) {
+    if (file === 'www/js/drive.js') continue;
+    assert.doesNotMatch(src, /\/about\?fields=|user\(permissionId\)/, `${file} asks Drive which account this is — only drive.js may`);
+  }
+  // a push consults the family-key guard BEFORE it merges or uploads anything, and decides the forced read first
+  const push = fnBody(drive, 'export async function pushDrive(', 'drive.js');
+  const guard = push.indexOf('fam.filterFamilySettings(');
+  assert.ok(guard > 0, 'pushDrive no longer runs the family-key guard');
+  assert.ok(guard < push.indexOf('mergeDbFiles(localDoc, remoteRead.doc)'), 'the guard runs after the merge — a withheld key would already be uploaded');
+  assert.ok(push.indexOf('fam.familyKeyNeedsRemote()') < push.indexOf('readDbFile(token, fileId)'), 'the forced read is decided after the document is read');
+  // a key whose owner is unproven or foreign is never uploaded past a document that could not be read
+  const abort = push.indexOf('if (fileId && settingsNeedRemote && !haveRemote) {');
+  assert.ok(abort > 0, 'pushDrive no longer refuses to upload past an unreadable account document');
+  assert.ok(abort < push.indexOf('fam.filterFamilySettings('), 'the refusal comes AFTER the guard that withholds the key');
+  assert.match(push.slice(abort, abort + 200), /patchDriveMeta\(\{ pendingPush: true \}\);\s*return \{ ok: false, error: 'remote-unreadable:settings' \};/,
+    'the refusal must keep the push pending and say why');
+  // the owner of the account is asked for ONCE per token: a changed token (a re-authorization) is never answered from the old one
+  assert.match(drive, /if \(permissionIdCache\.token === token\) return permissionIdCache\.id;/,
+    'the account id is cached without the token it belongs to');
+  // the device tells the host which account it is signed into — through the one hook app.js hands over
+  const app = code('app.js');
+  assert.match(app, /accountId: \(\) => import\('\.\/drive\.js'\)\.then\(\(m\) => m\.accountPermissionId\(\)\),/,
+    'app.js no longer names the signed-in account to the host');
+});
+
 test('the family key is named in ONE module and can leave the device by ONE door (v1.2.0)', () => {
   // The key IS the family: whoever holds it may command every tablet. It is a synced
   // setting, so its one door out is the Drive document. Everything else that serializes
@@ -231,19 +319,26 @@ test('what could not be READ is never taken for empty: the identity, the key, th
   assert.match(set, /^\{\s*try \{ await prefSet\(key, JSON\.stringify\(value\)\); \} catch \{\s*\}\s*\}$/,
     'remotehost.js: a failed WRITE of the engine\'s state can now throw into the engine');
 
+  // The family key is judged by keyVerdict (the account it belongs to is part of the judgement), and readKey
+  // is a thin verdict on top of it: the STRICT read lives in keyVerdict, and readKey may not swallow a failure.
   const readKey = fnBody(host, 'async function readKey(', 'remotehost.js');
-  assert.match(readKey, /await getSettingStrict\(ACCOUNT, KEY_SETTING, ''\)/,
-    'remotehost.js: the family key is read through the forgiving read — "could not read" becomes "no key", and the session is wiped');
+  assert.match(readKey, /await keyVerdict\(\)/, 'remotehost.js: readKey must judge the key through keyVerdict');
+  assert.match(readKey, /throw new Error\('account-unknown'\)/, 'remotehost.js: an account that cannot be named must REJECT, never read as "no key"');
   assert.doesNotMatch(readKey, /\bcatch\b|\bgetSetting\(/, 'remotehost.js: readKey swallows the failure it exists to report');
+  const verdictOf = fnBody(host, 'async function keyVerdict(', 'remotehost.js');
+  assert.match(verdictOf, /await getSettingStrict\(ACCOUNT, KEY_SETTING, ''\)/,
+    'remotehost.js: the family key is read through the forgiving read — "could not read" becomes "no key", and the session is wiped');
+  assert.match(verdictOf, /await getSettingStrict\(ACCOUNT, OWNER_SETTING, ''\)/, 'remotehost.js: the owner binding is read through the forgiving read');
+  assert.doesNotMatch(verdictOf, /\bcatch\b|\bgetSetting\(/, 'remotehost.js: keyVerdict swallows the failure it exists to report');
   assert.match(host, /\breadFamilyKey: readKey,/, 'the engine is handed some other reader of the family key');
   assert.match(host, /\breadDedup: \(\) => getSettingStrict\(ACCOUNT, DEDUP_SETTING, ''\),/,
     'the engine reads the "same press" windows through the forgiving read — one failed read resets every window to its default');
 
   // "is there a key already?" must be ANSWERED before one is minted
   const enable = fnBody(host, 'export async function enableRemote(', 'remotehost.js');
-  const asked = at(enable, /try \{ held = await readKey\(\); \} catch \{ return \{ ok: false, reason: 'retry' \}; \}/, 'enableRemote',
+  const asked = at(enable, /try \{ kv = await keyVerdict\(\); \} catch \{ return \{ ok: false, reason: 'retry' \}; \}/, 'enableRemote',
     'a key store that could not be read no longer stops the switch — a second family key is minted beside the unseen one');
-  const planned = at(enable, 'enablePlan({ hasKey: isFamilyKey(held),', 'enableRemote', 'the plan no longer rests on the key that was read');
+  const planned = at(enable, 'enablePlan({ hasKey,', 'enableRemote', 'the plan no longer rests on the key that was read');
   assert.ok(asked < planned && planned < at(enable, 'putSetting(ACCOUNT, KEY_SETTING, key)', 'enableRemote', 'lost the mint'),
     'enableRemote plans, or mints, before it knows whether a key exists');
 
@@ -385,7 +480,9 @@ test('the app itself captures NOTHING outside peek.js — and the one door to th
   // in it is refused by the engine before any app code runs. (`media` SHOWS a recording a
   // parent made; it records nothing.)
   assert.deepEqual(Object.keys(COMMANDS).sort(),
-    ['exit', 'home', 'media', 'next', 'pause', 'peek', 'ping', 'play', 'profile', 'refresh', 'rename', 'resume', 'ring', 'say', 'stop', 'volume'],
+    // v1.3.0 — the three new verbs, each a product decision (docs/REMOTE_CONTROL.md §14.3–§14.4):
+    // `call` (the live video call), `screen` (the device-admin screen-off), `locate` (the location read)
+    ['call', 'exit', 'home', 'locate', 'media', 'next', 'pause', 'peek', 'ping', 'play', 'profile', 'refresh', 'rename', 'resume', 'ring', 'say', 'screen', 'stop', 'volume'],
     'the command catalog changed — a new verb is a new thing a phone can do to a child\'s tablet, and belongs in a review');
   assert.deepEqual(Object.keys(WANTS).sort(), ['contain', 'dim', 'lock', 'volmax'],
     'the desired-state catalog changed — a new standing restriction belongs in a review');
@@ -425,7 +522,9 @@ test('the engine and the pure layer stay node-testable, and there is ONE engine 
 
 test('the parent tab builds its DOM by hand, only READS the library, and says only what the pure layer wrote (v1.2.0)', () => {
   const panel = code('ui/remotepanel.js');
-  assert.deepEqual(importsOf(panel), ['../db.js', '../medialogic.js', '../remotehost.js', '../remotelogic.js', '../search.js', './modal.js', './toast.js'],
+  // v1.3.0: locationlogic.js (the map link and the history rows) and wakesettings.js (the relay
+  // address's shape) are PURE — no DOM, no network, no device — so the tab may read them.
+  assert.deepEqual(importsOf(panel), ['../db.js', '../locationlogic.js', '../medialogic.js', '../remotehost.js', '../remotelogic.js', '../search.js', '../wakesettings.js', './modal.js', './toast.js'],
     'the parent tab imports a module outside its lane (app.js is a cycle; platform.js would let a view drive the device; ' +
     'drivemedia.js would let it talk to Drive — it is HANDED its three verbs)');
   // A device's NAME, a video's TITLE and a child's message come from other devices: as
@@ -510,7 +609,10 @@ test('a command is judged against the screen BEFORE it runs, and a late one is j
   // `peek` (v1.3.0) is judged by ITS door, not by commandGate: it is in no gate list (the
   // remotelogic tests pin that), and its screen rules are peek.js's — foreground, covered, armed.
   const cases = [...block(run, sw).matchAll(/case '(\w+)':/g)].map((m) => m[1]).sort();
-  assert.deepEqual(cases, ['exit', 'home', 'media', 'next', 'pause', 'peek', 'play', 'profile', 'refresh', 'resume', 'ring', 'say', 'stop', 'volume'],
+  // `locate` and `screen` (v1.3.0, Phase 2) and `call` (v1.3.0, Phase 3) are each judged BEFORE anything
+  // runs: locationlogic.judgeLocate, the device admin's own refusal, calllogic.judgeRing. Listed here, so
+  // a new verb is a decision made in this file and not an accident in the switch.
+  assert.deepEqual(cases, ['call', 'exit', 'home', 'locate', 'media', 'next', 'pause', 'peek', 'play', 'profile', 'refresh', 'resume', 'ring', 'say', 'screen', 'stop', 'volume'],
     'the app executes a verb this guard does not know');
   assert.match(run, /case 'peek': return remotePeekCommand\(cmd\);/,
     'the overt peek is no longer dispatched — or it is dispatched through something else');
@@ -1028,8 +1130,8 @@ test('a card from the parent leaves fullscreen, holds the video — and the sire
   // pause, and never under a MESSAGE: a parent's "play" under a message card is allowed.
   const started = fnBody(app, 'function remoteVideoStarted(');
   assert.doesNotMatch(started, /markUserToggle/, 'the siren\'s pause is marked as the child\'s own — the video never carries on after it');
-  assert.match(started, /^\{\s*pauseRemoteMedia\(\);\s*if \(!remoteHolds\.has\('ring'\) \|\| !currentWatch \|\| !isPlayerLive\(\)\) return;\s*remoteHeldKey = currentWatch\.key;\s*pauseCurrent\(\);\s*\}$/,
-    'a video that starts while the siren sounds plays on at full volume — or one started under a message card is stopped too');
+  assert.match(started, /^\{\s*pauseRemoteMedia\(\);\s*if \(!\(remoteHolds\.has\('ring'\) \|\| remoteHolds\.has\('call'\)\) \|\| !currentWatch \|\| !isPlayerLive\(\)\) return;\s*remoteHeldKey = currentWatch\.key;\s*pauseCurrent\(\);\s*\}$/,
+    'a video that starts while the siren sounds, or while a call is on, plays on — or one started under a message card is stopped too');
   assert.equal(count(app, /\bremoteVideoStarted\(/g), 2, 'the player\'s "it started" is handled from a place this guard does not know');
   // …and what is OVER is not held: the count to the next video waits under a card (below),
   // so a card can leave while the finished player is still the current one — its leaving
@@ -1254,8 +1356,8 @@ test('a recorded message: the tablet only PLAYS — a file the family\'s own Dri
   // PLAYING: only while its card can be SEEN, on top — and never beside the video under it.
   // In the system's floating window the window shows the player alone: the card is under
   // it, and a recording would play there with nothing to see and no "close" to press.
-  assert.match(app, /const remoteMediaCovered = \(\) => remoteHolds\.has\('ring'\) \|\| remoteHolds\.has\('msg'\) \|\| inPipMode;/,
-    'a recorded message no longer knows what covers it — the siren, a written message, or the floating window');
+  assert.match(app, /const remoteMediaCovered = \(\) => remoteHolds\.has\('ring'\) \|\| remoteHolds\.has\('msg'\) \|\| remoteHolds\.has\('call'\) \|\| inPipMode;/,
+    'a recorded message no longer knows what covers it — the siren, a written message, a call, or the floating window');
   const play = fnBody(app, 'function playRemoteMedia(');
   assert.match(play, /^\{\s*const m = remoteMediaCard;\s*if \(!m \|\| !m\.el \|\| remoteMediaCovered\(\)\) return;/,
     'a recorded message plays under the siren (the level is at 100, for the siren) or under a message nobody can see past');
@@ -1363,11 +1465,19 @@ test('the Drive door for recorded messages: ONE, never a consent screen on a chi
   // (v1.3.0): the tablet UPLOADS it — through the capture's own deps, once a peek has ended — and
   // SWEEPS the clips at launch (sweepPeekClips, never a command); the PHONE lists and reads them.
   // Nothing a command can reach writes to Drive: pinned right below.
-  const callers = { info: 1, download: 1, upload: 1, sweep: 1, uploadClip: 1, sweepClips: 1, listClips: 1, downloadClip: 1 };
+  // the location's four sealed-file verbs (v1.3.0, Phase 2) are called ONLY from locationDeps() — the one
+  // adapter that hands them to locationsession.js — pinned just below with the same exactness.
+  const callers = { info: 1, download: 1, upload: 1, sweep: 1, uploadClip: 1, sweepClips: 1, listClips: 1, downloadClip: 1,
+    uploadSealedFile: 1, listSealedFiles: 1, downloadSealedFile: 1, deleteSealedFile: 1 };
   for (const [verb, n] of Object.entries(callers)) {
     assert.equal(count(app, new RegExp('\\bdriveMedia\\.' + verb + '\\(', 'g')), n, `driveMedia.${verb} is called from a place this guard does not know`);
   }
-  assert.equal(count(app, /\bdriveMedia\b/g), 9, 'the Drive door is used outside its eight verbs');
+  // 13 = the declaration plus the twelve calls above (eight for recordings and clips, four sealed-file
+  // verbs for the location). code() strips comments before the count, so a comment that names the door
+  // does not move it. A new use of the door (a verb not listed above) moves this number, and must say why.
+  assert.equal(count(app, /\bdriveMedia\b/g), 13, 'the Drive door is used outside its verbs');
+  assert.equal(count(fnBody(app, 'function locationDeps('), /\bdriveMedia\.\w+\(/g), 4,
+    'the location reaches the Drive door from somewhere other than locationDeps()');
   assert.doesNotMatch(fnBody(app, 'async function runRemoteCommand('), /driveMedia\./, 'a command reaches the Drive door');
   assert.doesNotMatch(fnBody(app, 'async function remotePeekCommand('), /driveMedia\./, 'the peek command reaches the Drive door directly');
   assert.match(fnBody(app, 'function sweepPeekClips('), /driveMedia\.sweepClips\(Date\.now\(\)\)/, 'the clip sweep moved, or no longer sweeps with the clock');

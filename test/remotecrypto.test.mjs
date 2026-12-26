@@ -156,7 +156,11 @@ test('the LENGTH of an envelope does not say which button was pressed, or what t
     media: { file: 'A'.repeat(100), auto: true },
     // …and the overt peek's start, which carries a 20-character session id (the longest value a
     // command has): it must hide in the same block as everything else
-    peek: { action: 'start', session: 's' + 'a'.repeat(19) }
+    peek: { action: 'start', session: 's' + 'a'.repeat(19) },
+    // v1.3.0 — a ring carries a 20-character session AND a name of up to 40 characters (the
+    // longest value a command has now): it, too, must hide in the same block
+    call: { action: 'ring', session: 's' + 'a'.repeat(19), name: 'ה'.repeat(40) },
+    screen: { action: 'off' }
   };
   const sizes = new Map();
   const note = (what, env) => { sizes.set(what, env.c.length); };

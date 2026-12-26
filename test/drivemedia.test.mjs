@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { makeDriveMedia, INFO_TIMEOUT_MS, CALL_TIMEOUT_MS } from '../www/js/drivemedia.js';
+import { makeDriveMedia, readSealedKinds, INFO_TIMEOUT_MS, CALL_TIMEOUT_MS } from '../www/js/drivemedia.js';
 import {
   MEDIA_MAX_BYTES, MEDIA_ONE_REQUEST_MAX, MEDIA_KEEP_MS, MEDIA_SWEEP_MAX, MEDIA_ANSWER_WAIT_MS, MEDIA_TRANSFER_BASE_MS,
   MEDIA_NAME_PREFIX, MEDIA_TAG_KEY, MEDIA_TAG_VALUE, sweepQuery, mediaTransferTimeoutMs
@@ -85,6 +85,9 @@ function fakeDrive() {
       const p2 = text.indexOf('\r\n\r\n', part2Start);
       const meta = JSON.parse(Buffer.from(part1.slice(p1 + 4), 'latin1').toString('utf8'));
       rec.parts = { metaHeaders: part1.slice(0, p1), mediaHeaders: text.slice(part2Start, p2), meta };
+      // Drive answers 404 for a parent it no longer has: a folder deleted, or moved to the trash, in Drive
+      const gone = (meta.parents || []).find((p) => !store.has(p) || store.get(p).trashed);
+      if (gone) return json(404, { error: { message: `File not found: ${gone}.` } });
       return created(meta, new Uint8Array(raw.subarray(p2 + 4, raw.length - close.length)));
     }
     if (u.pathname === '/upload/drive/v3/files' && init.method === 'POST' && rec.query.uploadType === 'resumable') {
@@ -595,6 +598,30 @@ test('a clip goes up as sealed bytes, tagged and named, into ONE clip folder tha
   assert.equal([...drive.store.values()].filter((f) => f.mimeType === FOLDER_MIME).length, 1, 'the folder is reused, never made twice');
 });
 
+test('a clip folder deleted in Drive is found again, and the clip goes into the folder that is there now — not refused on every later clip', async () => {
+  const { drive, dm } = setup({ folderMime: FOLDER_MIME });
+  assert.equal((await dm.uploadClip(bytesOf(900, 3), CLIP_NAME('20261223T101530'))).ok, true);
+  const [old] = [...drive.store.values()].filter((f) => f.mimeType === FOLDER_MIME);
+  old.trashed = true; // the family deletes the folder in Drive: it sits in the trash there
+  const second = await dm.uploadClip(bytesOf(10, 9), CLIP_NAME('b'));
+  assert.equal(second.ok, true, 'the clip is not refused for a folder that is gone: ' + JSON.stringify(second));
+  const live = [...drive.store.values()].filter((f) => f.mimeType === FOLDER_MIME && !f.trashed);
+  assert.equal(live.length, 1, 'one live clip folder, made again');
+  const upload = drive.calls.filter((c) => c.query.uploadType === 'multipart').pop();
+  assert.deepEqual(upload.parts.meta.parents, [live[0].id], 'the clip is filed in the folder that is there now');
+  assert.equal((await dm.uploadClip(bytesOf(10, 8), CLIP_NAME('c'))).ok, true, 'and the next clip goes up too');
+});
+
+test('a clip refused for any reason but a missing folder is NOT sent again: one request, and no second folder', async () => {
+  const { drive, dm } = setup({ folderMime: FOLDER_MIME });
+  drive.intercept = async (rec) => (rec.method === 'POST' && rec.query.uploadType === 'multipart'
+    ? new Response(JSON.stringify({ error: { message: 'Backend Error' } }), { status: 500, headers: { 'Content-Type': 'application/json' } })
+    : null);
+  assert.deepEqual(await dm.uploadClip(bytesOf(64), CLIP_NAME('x')), { ok: false, error: 'refused' });
+  assert.equal(drive.calls.filter((c) => c.query.uploadType === 'multipart').length, 1, 'one attempt, not two');
+  assert.equal([...drive.store.values()].filter((f) => f.mimeType === FOLDER_MIME).length, 1, 'and no second folder was made');
+});
+
 test('the clips list is what Drive keeps under the clip tag, newest first — and a file that only looks like a clip is not one', async () => {
   const { drive, dm } = setup({ folderMime: FOLDER_MIME });
   drive.put(clipRec('1ClipOldaaaaaaaaaaaaaaaaaaaa', 'old', T0 - 3 * 86400000));
@@ -912,4 +939,202 @@ test('sweep: a list it could not read removes nothing; a dead line stops it; onl
   assert.equal(await d.dm.sweep(T0), MEDIA_SWEEP_MAX);
   assert.equal(d.drive.store.size, 5);
   assert.ok(d.timers.every((t) => t.cleared && t.ms === CALL_TIMEOUT_MS), 'list and removals are small calls');
+});
+
+/* ---------------- sealed files of another kind (the location point): the same door ---------------- */
+const LOC = { tag: 'kpLoc', prefix: 'kids-player-loc-' };
+const KINDS = { sealedKinds: { kpLoc: 'kids-player-loc-' } };
+const LOC_NAME = (at, tok = 'abc123') => `kids-player-loc-${at}-${tok}.kploc`;
+const locRec = (id, at, createdMs, over = {}) => ({
+  id, name: LOC_NAME(at), mimeType: 'application/octet-stream', appProperties: { kpLoc: '1' }, createdTime: iso(createdMs), bytes: bytesOf(40), ...over
+});
+/** The fake Drive answers the location list query (only that one) from its store, newest first. */
+function withLocList(drive, extra = []) {
+  drive.intercept = async (rec) => {
+    if (rec.path !== '/drive/v3/files' || rec.method !== 'GET' || !/kpLoc/.test(rec.query.q || '')) return null;
+    rec.locList = true;
+    if (rec.query.q !== "appProperties has { key='kpLoc' and value='1' } and trashed = false") return new Response('{}', { status: 400 });
+    const hits = [...drive.store.values()].filter((f) => !f.trashed && f.appProperties && f.appProperties.kpLoc === '1')
+      .map((f) => ({ id: f.id, name: f.name, createdTime: f.createdTime, size: String(f.bytes.length), appProperties: f.appProperties }));
+    return new Response(JSON.stringify({ files: [...hits, ...extra] }), { status: 200 });
+  };
+}
+
+test('a sealed point goes up as opaque bytes, tagged with its kind\'s tag ONLY, in one request — an unknown kind, a foreign name or bad bytes never reach the network', async () => {
+  const { drive, dm } = setup(KINDS);
+  for (const bad of [
+    { ...LOC, tag: 'kpApp' }, { ...LOC, tag: 'kpMsg' }, { ...LOC, tag: 'kpPeek', prefix: 'kids-player-peek-' },
+    { ...LOC, prefix: 'kids-player-' }, {}, null
+  ]) assert.deepEqual(await dm.uploadSealedFile({ ...(bad || {}), name: LOC_NAME(T0), bytes: bytesOf(10) }), { ok: false, error: 'refused' }, JSON.stringify(bad));
+  assert.deepEqual(await dm.uploadSealedFile({ ...LOC, name: 'kids-player-db.json', bytes: bytesOf(10) }), { ok: false, error: 'refused' });
+  assert.deepEqual(await dm.uploadSealedFile({ ...LOC, name: LOC_NAME(T0) + '/x', bytes: bytesOf(10) }), { ok: false, error: 'refused' });
+  assert.deepEqual(await dm.uploadSealedFile({ ...LOC, name: LOC_NAME(T0), bytes: new Uint8Array(0) }), { ok: false, error: 'empty' });
+  assert.deepEqual(await dm.uploadSealedFile({ ...LOC, name: LOC_NAME(T0), bytes: 'text' }), { ok: false, error: 'empty' });
+  assert.deepEqual(await dm.uploadSealedFile({ ...LOC, name: LOC_NAME(T0), bytes: bytesOf(64 * 1024 + 1) }), { ok: false, error: 'size' });
+  assert.deepEqual(await dm.uploadSealedFile(), { ok: false, error: 'refused' });
+  assert.equal(drive.calls.length, 0, 'nothing refused reached the network');
+
+  const sealed = bytesOf(300, 4);
+  const r = await dm.uploadSealedFile({ ...LOC, name: LOC_NAME(T0), bytes: sealed });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.at, T0, 'Drive\'s own stamp');
+  const stored = drive.store.get(r.id);
+  assert.deepEqual(stored.appProperties, { kpLoc: '1' }, 'the one tag, never the backup\'s, a recording\'s or a clip\'s');
+  assert.equal(stored.mimeType, 'application/octet-stream');
+  assert.ok(sameBytes(stored.bytes, sealed));
+  assert.equal(drive.calls.length, 1, 'one request');
+  const up = drive.calls[0];
+  assert.equal(up.query.uploadType, 'multipart');
+  assert.equal(up.parts.meta.parents, undefined, 'a point is not filed in the clips folder');
+  assert.match(up.parts.mediaHeaders, /^Content-Type: application\/octet-stream$/);
+
+  const off = setup({ ...KINDS, getToken: async () => null });
+  assert.deepEqual(await off.dm.uploadSealedFile({ ...LOC, name: LOC_NAME(T0), bytes: sealed }), { ok: false, error: 'no-token' });
+});
+
+test('the sealed list is the kind\'s tag only, newest first with Drive\'s stamp — the backup, a clip or a file with any other property never passes — and a failed list is never an empty one', async () => {
+  const { drive, dm } = setup(KINDS);
+  drive.put(locRec('1LocOldaaaaaaaaaaaaaaaaaaaaa', T0 - 9000, T0 - 86400000));
+  drive.put(locRec('1LocNewaaaaaaaaaaaaaaaaaaaaa', T0 - 1000, T0 - 3600000));
+  // the backup named like a point and tagged like one too — it carries its own tags, so it is not one
+  drive.put(locRec(BACKUP, T0 - 5000, T0 - 7200000, { appProperties: { kpLoc: '1', kpApp: 'kids-player', kpKind: 'db' } }));
+  drive.put(locRec('1LocNamedWrongaaaaaaaaaaaaaa', T0, T0, { name: 'kids-player-peek-x.kpclip' }));
+  withLocList(drive, [{ id: '1NoStampaaaaaaaaaaaaaaaaaaaa', name: LOC_NAME(T0 - 3), appProperties: { kpLoc: '1' } }]);
+  const r = await dm.listSealedFiles(LOC);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.files.map((f) => [f.id, f.createdAt]), [
+    ['1LocNewaaaaaaaaaaaaaaaaaaaaa', T0 - 3600000], ['1LocOldaaaaaaaaaaaaaaaaaaaaa', T0 - 86400000], ['1NoStampaaaaaaaaaaaaaaaaaaaa', null]
+  ]);
+  assert.equal(r.files[0].size, 40);
+  const call = drive.calls.find((c) => c.locList);
+  assert.equal(call.query.orderBy, 'createdTime desc');
+
+  assert.deepEqual(await dm.listSealedFiles({ tag: 'kpApp', prefix: 'kids-player-loc-' }), { ok: false, files: [] });
+  const broken = setup(KINDS);
+  broken.drive.intercept = async () => new Response('<html>', { status: 200 });
+  assert.deepEqual(await broken.dm.listSealedFiles(LOC), { ok: false, files: [] }, 'an unreadable answer is not an empty list');
+  const dead = setup(KINDS);
+  dead.drive.token = 'tok-dead';
+  assert.deepEqual(await dead.dm.listSealedFiles(LOC), { ok: false, files: [] });
+});
+
+/** A paged, oldest-first kpLoc list: pages of `size` in Drive's createdTime order, a nextPageToken
+ *  while more remain (`pages` counts the requests). */
+function withPagedLocList(drive, size = 100) {
+  drive.pages = 0;
+  drive.intercept = async (rec) => {
+    if (rec.path !== '/drive/v3/files' || rec.method !== 'GET' || !/kpLoc/.test(rec.query.q || '')) return null;
+    rec.locList = true;
+    drive.pages += 1;
+    if (rec.query.orderBy !== 'createdTime') return new Response('{}', { status: 400 });
+    if (!/nextPageToken/.test(rec.query.fields || '')) return new Response('{}', { status: 400 });
+    const all = [...drive.store.values()].filter((f) => !f.trashed && f.appProperties && f.appProperties.kpLoc === '1')
+      .sort((a, b) => Date.parse(a.createdTime) - Date.parse(b.createdTime))
+      .map((f) => ({ id: f.id, name: f.name, createdTime: f.createdTime, size: String(f.bytes.length), appProperties: f.appProperties }));
+    const from = rec.query.pageToken ? Number(rec.query.pageToken.slice(1)) : 0;
+    const files = all.slice(from, from + size);
+    const body = { files };
+    if (from + size < all.length) body.nextPageToken = 'p' + (from + size);
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+}
+
+test('the sweep\'s list (oldestFirst) reads OLDEST first, paged, at most 5 pages of 100 — more than 100 old points are reached, and the backup is never in a delete', async () => {
+  const { sweepLocationPoints } = await import('../www/js/locationsession.js');
+  const { LOC_KEEP_MS, LOC_SWEEP_MAX } = await import('../www/js/locationlogic.js');
+  const { drive, dm } = setup(KINDS);
+  const id = (i) => ('1LocPt' + String(i).padStart(4, '0')).padEnd(28, 'a');
+  // 130 recent points (newest-first, a page of 100 holds ONLY these), then 120 old ones
+  for (let i = 0; i < 130; i++) drive.put(locRec(id(i), T0 - 1000 * i, T0 - 60000 * (i + 1)));
+  for (let i = 130; i < 250; i++) drive.put(locRec(id(i), T0 - LOC_KEEP_MS - 1000 * i, T0 - LOC_KEEP_MS - 60000 * i));
+  // the backup, older than all, tagged like a point too — it carries its own tags, so it is not one
+  drive.put(locRec(BACKUP, T0 - LOC_KEEP_MS * 3, T0 - LOC_KEEP_MS * 3, { appProperties: { kpLoc: '1', kpApp: 'kids-player', kpKind: 'db' } }));
+  withPagedLocList(drive);
+
+  const listed = await dm.listSealedFiles({ ...LOC, oldestFirst: true });
+  assert.equal(listed.ok, true);
+  assert.equal(drive.pages, 3, 'every page up to the last');
+  assert.equal(listed.files.length, 250);
+  assert.equal(listed.files[0].id, id(249), 'the oldest first');
+  assert.equal(listed.files.some((f) => f.id === BACKUP), false);
+
+  const r = await sweepLocationPoints({
+    protectedIds: async () => [BACKUP],
+    listSealed: async (args) => { const x = await dm.listSealedFiles(args); if (!x.ok) throw new Error('list'); return x.files; },
+    deleteSealed: (fid) => dm.deleteSealedFile({ ...LOC, id: fid }),
+    now: () => T0
+  });
+  assert.deepEqual(r, { ok: true, removed: LOC_SWEEP_MAX });
+  const dels = drive.calls.filter((c) => c.method === 'DELETE').map((c) => c.path);
+  const due = [];
+  for (let i = 249; i > 249 - LOC_SWEEP_MAX; i--) due.push('/drive/v3/files/' + id(i));
+  assert.deepEqual(dels, due, 'the OLDEST due points, oldest first — none of them in a newest-first page of 100');
+  assert.ok(drive.store.has(id(0)), 'a recent point stays');
+  assert.equal(drive.calls.some((c) => c.method !== 'GET' && c.path.includes(BACKUP)), false, 'the backup is never in a delete');
+  assert.ok(drive.store.has(BACKUP));
+
+  // the bound: never more than 5 pages, however many there are
+  const many = setup(KINDS);
+  for (let i = 0; i < 40; i++) many.drive.put(locRec(id(i), T0 - 1000 * i, T0 - 60000 * (i + 1)));
+  withPagedLocList(many.drive, 5);
+  const capped = await many.dm.listSealedFiles({ ...LOC, oldestFirst: true });
+  assert.equal(many.drive.pages, 5);
+  assert.equal(capped.files.length, 25);
+  // a page that fails fails the whole list: never a partial one
+  const half = setup(KINDS);
+  for (let i = 0; i < 150; i++) half.drive.put(locRec(id(i), T0 - 1000 * i, T0 - 60000 * (i + 1)));
+  withPagedLocList(half.drive);
+  const inner = half.drive.intercept;
+  half.drive.intercept = async (rec) => (rec.query && rec.query.pageToken ? new Response('{}', { status: 500 }) : inner(rec));
+  assert.deepEqual(await half.dm.listSealedFiles({ ...LOC, oldestFirst: true }), { ok: false, files: [] });
+  // the default stays the phone's history: one page, newest first
+  const plain = setup(KINDS);
+  withPagedLocList(plain.drive);
+  await plain.dm.listSealedFiles(LOC);
+  assert.equal(plain.drive.calls.find((c) => c.locList).query.orderBy, 'createdTime desc');
+});
+
+test('a sealed file comes back whole or not at all; a delete asks Drive what the id IS and refuses anything but the kind — the backup above all', async () => {
+  const { drive, dm } = setup(KINDS);
+  const id = '1LocDownaaaaaaaaaaaaaaaaaaaa';
+  drive.put(locRec(id, T0, T0));
+  const got = await dm.downloadSealedFile({ id, size: 40 });
+  assert.equal(got.ok, true);
+  assert.ok(sameBytes(got.bytes, drive.store.get(id).bytes));
+  assert.equal((await dm.downloadSealedFile({ id, size: 39 })).ok, false);
+  assert.equal((await dm.downloadSealedFile({ id: '../x' })).ok, false);
+
+  drive.put(locRec(BACKUP, T0, T0, { appProperties: { kpLoc: '1', kpApp: 'kids-player', kpKind: 'db' } }));
+  const clipId = '1ClipNotLocaaaaaaaaaaaaaaaaa';
+  drive.put(locRec(clipId, T0, T0, { appProperties: { kpPeek: '1' } }));
+  const before = drive.calls.length;
+  assert.deepEqual(await dm.deleteSealedFile({ ...LOC, id: '../x' }), { ok: false, error: 'refused' });
+  assert.deepEqual(await dm.deleteSealedFile({ tag: 'kpPeek', prefix: 'kids-player-peek-', id: clipId }), { ok: false, error: 'refused' });
+  assert.equal(drive.calls.length, before, 'refused before the network');
+  assert.deepEqual(await dm.deleteSealedFile({ ...LOC, id: BACKUP }), { ok: false, error: 'refused' });
+  assert.deepEqual(await dm.deleteSealedFile({ ...LOC, id: clipId }), { ok: false, error: 'refused' });
+  assert.equal(drive.store.has(BACKUP), true, 'the backup is never deleted, whatever a plan said');
+  assert.equal(drive.store.has(clipId), true);
+  assert.equal(drive.calls.filter((c) => c.method === 'DELETE').length, 0);
+  assert.deepEqual(await dm.deleteSealedFile({ ...LOC, id }), { ok: true });
+  assert.equal(drive.store.has(id), false);
+  assert.deepEqual(await dm.deleteSealedFile({ ...LOC, id }), { ok: false, error: 'refused' }, 'a file that is gone is not deleted twice');
+});
+
+test('the sealed kinds are a closed table handed in once: a kind may not reuse a recording\'s or a clip\'s tag or prefix, and a door built without one touches nothing', async () => {
+  assert.deepEqual(readSealedKinds({ kpLoc: 'kids-player-loc-' }), { kpLoc: 'kids-player-loc-' });
+  assert.ok(Object.isFrozen(readSealedKinds({ kpLoc: 'kids-player-loc-' })));
+  for (const bad of [
+    { kpMsg: 'kids-player-loc-' }, { kpPeek: 'kids-player-loc-' }, { kpPeekFolder: 'kids-player-loc-' },
+    { kpLoc: 'kids-player-message-' }, { kpLoc: 'kids-player-peek-' }, { kpLoc: 'kids-player-' },
+    { kpLoc: 'loc-' }, { kpLoc: 7 }, { 'kp Loc': 'kids-player-loc-' }, { loc: 'kids-player-loc-' }
+  ]) assert.deepEqual(readSealedKinds(bad), {}, JSON.stringify(bad));
+  assert.deepEqual(readSealedKinds({ kpLoc: 'kids-player-loc-', kpLoc2: 'kids-player-loc-' }), { kpLoc: 'kids-player-loc-' }, 'one prefix, one kind');
+  for (const junk of [null, undefined, 'x', [], 7]) assert.deepEqual(readSealedKinds(junk), {});
+
+  const { drive, dm } = setup();
+  assert.deepEqual(await dm.uploadSealedFile({ ...LOC, name: LOC_NAME(T0), bytes: bytesOf(10) }), { ok: false, error: 'refused' });
+  assert.deepEqual(await dm.listSealedFiles(LOC), { ok: false, files: [] });
+  assert.deepEqual(await dm.deleteSealedFile({ ...LOC, id: '1LocDownaaaaaaaaaaaaaaaaaaaa' }), { ok: false, error: 'refused' });
+  assert.equal(drive.calls.length, 0, 'a door with no kinds sends nothing');
 });

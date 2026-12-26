@@ -22,12 +22,13 @@
 
 import {
   MEDIA_ONE_REQUEST_MAX, isDriveId, mediaAccept, mediaMetadata, multipartEnds, isUploadSession, mediaTransferTimeoutMs,
-  readUploadResult, readMediaInfo, sweepCutoff, sweepQuery, readSweepList, retentionPlan
+  readUploadResult, readMediaInfo, sweepCutoff, sweepQuery, readSweepList, retentionPlan, OPAQUE_MIME,
+  MEDIA_NAME_PREFIX, MEDIA_TAG_KEY
 } from './medialogic.js';
 
 import {
   PEEK_CLIP_MIME, PEEK_NAME_PREFIX, PEEK_SWEEP_MAX, peekClipsQuery, peekFolderQuery, peekFolderMetadata,
-  peekClipMetadata, pickPeekFolder, peekCutoff, peekRetentionPlan, readPeekList
+  peekClipMetadata, pickPeekFolder, peekCutoff, peekRetentionPlan, readPeekList, PEEK_TAG_KEY, PEEK_FOLDER_TAG_KEY
 } from './peeklogic.js';
 
 const DRIVE = 'https://www.googleapis.com/drive/v3';
@@ -50,6 +51,29 @@ const INFO_FIELDS = 'id,mimeType,size,trashed,appProperties';
 const SWEEP_FIELDS = 'files(id,name,createdTime,appProperties)';
 /** The clips a parent sees: their id, name, Drive's own creation stamp, size and tag. */
 const CLIP_LIST_FIELDS = 'files(id,name,createdTime,size,appProperties)';
+
+const SEALED_TAG_RE = /^kp[A-Z][A-Za-z]{1,14}$/;
+const SEALED_PREFIX_RE = /^kids-player-[a-z]{2,16}-$/;
+
+/** The sealed kinds a door is built with → a frozen { tag: prefix }. An entry whose tag or prefix
+ *  is not plain, or is a recording's or a clip's (or a prefix of one / one of them a prefix of
+ *  it), is dropped; so is a tag or prefix used twice. Anything else → no kinds at all. */
+export function readSealedKinds(x) {
+  const out = {};
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return Object.freeze(out);
+  const taken = [MEDIA_NAME_PREFIX, PEEK_NAME_PREFIX];
+  const usedTags = new Set([MEDIA_TAG_KEY, PEEK_TAG_KEY, PEEK_FOLDER_TAG_KEY]);
+  let entries;
+  try { entries = Object.entries(x); } catch { return Object.freeze(out); }
+  for (const [tag, prefix] of entries) {
+    if (!SEALED_TAG_RE.test(tag) || typeof prefix !== 'string' || !SEALED_PREFIX_RE.test(prefix)) continue;
+    if (usedTags.has(tag) || taken.some((p) => p.startsWith(prefix) || prefix.startsWith(p))) continue;
+    usedTags.add(tag);
+    taken.push(prefix);
+    out[tag] = prefix;
+  }
+  return Object.freeze(out);
+}
 
 /** A fresh, unguessable multipart boundary: the file's own bytes cannot contain it. */
 function randomBoundary() {
@@ -79,7 +103,8 @@ export function makeDriveMedia({
   boundary = randomBoundary,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (id) => clearTimeout(id),
-  folderMime = null
+  folderMime = null,
+  sealedKinds = null
 } = {}) {
   /** `work()`, or `late` once `ms` have passed — whichever is first. What is still running
    *  is not cut here: every call it makes carries its own timer. */
@@ -147,6 +172,13 @@ export function makeDriveMedia({
     }
   }
 
+  /** readUploadResult, with the HTTP status of a FAILURE kept beside it: a clip's retry must tell
+   *  "that folder is gone" (a 404) from every other refusal. The status never leaves this module. */
+  function uploadResult(r) {
+    const got = readUploadResult(r.status, r.data);
+    return got.ok ? got : { ...got, status: r.status };
+  }
+
   /** A file past Drive's one-request size: open an upload session, then send the bytes.
    *  → the upload's result, or null = "no session could be opened" (the caller then sends
    *  it in one request after all: a WebView that cannot READ the session address — the
@@ -157,7 +189,7 @@ export function makeDriveMedia({
     });
     if (open.status === 200 && isUploadSession(open.session)) {
       const put = await call(tok, 'PUT', open.session, { headers: { 'Content-Type': mime }, body: file, timeoutMs: mediaTransferTimeoutMs(file.size) });
-      return readUploadResult(put.status, put.data);
+      return uploadResult(put);
     }
     // a dead token or a full Drive would answer the one-request route the same way —
     // after the whole file had been sent to hear it
@@ -171,7 +203,7 @@ export function makeDriveMedia({
     const r = await call(tok, 'POST', `${UPLOAD}/files?uploadType=multipart&fields=${UPLOAD_FIELDS}`, {
       headers: { 'Content-Type': ends.contentType }, body: new Blob([ends.head, file, ends.tail]), timeoutMs: mediaTransferTimeoutMs(file.size)
     });
-    return readUploadResult(r.status, r.data);
+    return uploadResult(r);
   }
 
   /** The moment Drive stamped on a file it has just taken → ms, or null. */
@@ -308,14 +340,28 @@ export function makeDriveMedia({
     const tok = await token();
     if (tok === SLOW) return { ok: false, error: 'network' };
     if (!tok) return { ok: false, error: 'no-token' };
-    const folderId = await clipFolder();
+    let folderId = await clipFolder();
+    let r = await sendClip(tok, sealed, name, folderId);
+    // The folder this device remembers may have been deleted in Drive since it was found: Drive
+    // answers 404 for a parent it no longer has, and every later clip would be refused the same
+    // way. Find the folder again (or make it) and send the clip once more, into that one.
+    if (!r.ok && r.status === 404 && folderId) {
+      clipFolderId = null;
+      folderId = await clipFolder();
+      r = await sendClip(tok, sealed, name, folderId);
+    }
+    if (!r.ok) return { ok: false, error: r.error };
+    const at = r.at === null ? await stampOf(tok, r.id) : r.at;
+    return { ok: true, id: r.id, at };
+  }
+
+  /** One clip, sent into the given folder (null = the root) → the upload's result. */
+  async function sendClip(tok, sealed, name, folderId) {
     const file = new Blob([sealed], { type: PEEK_CLIP_MIME });
     const meta = peekClipMetadata({ name, folderId });
     let r = file.size > MEDIA_ONE_REQUEST_MAX ? await uploadInSession(tok, file, PEEK_CLIP_MIME, meta) : null;
     if (!r) r = await uploadInOne(tok, file, PEEK_CLIP_MIME, meta, { opaque: true });
-    if (!r.ok) return { ok: false, error: r.error };
-    const at = r.at === null ? await stampOf(tok, r.id) : r.at;
-    return { ok: true, id: r.id, at };
+    return r;
   }
 
   /** The newest clips (up to 100), read the way peeklogic.readPeekList reads them → { ok, files }. */
@@ -363,5 +409,138 @@ export function makeDriveMedia({
     return removed;
   }
 
-  return { upload, info, download, sweep, uploadClip, listClips, downloadClip, sweepClips };
+  /* ---------------- other SEALED files (v1.3.x: the location point) — the same door ----------------
+   * A sealed file is opaque bytes (OPAQUE_MIME, admitted by multipartEnds only as {opaque: true})
+   * carrying EXACTLY ONE appProperty, its kind's tag. The kinds are a closed table, tag → name
+   * prefix, handed in ONCE when the door is built (`sealedKinds`; app.js passes locationlogic's
+   * LOC_TAG → LOC_PREFIX) and checked here: a kind may not reuse a recording's or a clip's tag or
+   * prefix. A file listed or deleted here must carry its kind's tag AND prefix AND no other
+   * property — the backup carries two of its own, so it can never pass, whatever its id or name.
+   * Deciding WHICH old files go is the caller's pure plan (with the backup's ids protected); this
+   * door only refuses to touch anything that is not provably that kind. */
+
+  const SEALED_KINDS = readSealedKinds(sealedKinds);
+  /** A point is a few hundred bytes; anything near this is not one. */
+  const SEALED_MAX_BYTES = 64 * 1024;
+  const SEALED_NAME_RE = /^[A-Za-z0-9._-]{1,160}$/;
+  const SEALED_LIST_FIELDS = 'files(id,name,createdTime,size,appProperties)';
+
+  /** Is (tag, prefix) one of the table's kinds? */
+  const sealedKind = (tag, prefix) => typeof tag === 'string'
+    && Object.prototype.hasOwnProperty.call(SEALED_KINDS, tag) && SEALED_KINDS[tag] === prefix;
+
+  /** Does this Drive file carry exactly the kind's tag, the kind's name, and nothing else? */
+  function isSealedOf(f, tag, prefix) {
+    if (!f || typeof f !== 'object' || !isDriveId(f.id) || f.trashed === true) return false;
+    if (typeof f.name !== 'string' || !f.name.startsWith(prefix) || !SEALED_NAME_RE.test(f.name)) return false;
+    const p = f.appProperties;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+    const keys = Object.keys(p);
+    return keys.length === 1 && keys[0] === tag && p[tag] === '1';
+  }
+
+  const sealedQuery = (tag) => "appProperties has { key='" + tag + "' and value='1' } and trashed = false";
+
+  /** Put a SEALED file of a known kind in the family's Drive (root, tagged) →
+   *  { ok: true, id, at } | { ok: false, error }. Refused before the network: an unknown kind,
+   *  a name outside its prefix, empty or oversized bytes. */
+  async function uploadSealedFile({ tag, prefix, name, bytes } = {}) {
+    if (!sealedKind(tag, prefix)) return { ok: false, error: 'refused' };
+    if (typeof name !== 'string' || !name.startsWith(prefix) || !SEALED_NAME_RE.test(name)) return { ok: false, error: 'refused' };
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0) return { ok: false, error: 'empty' };
+    if (bytes.length > SEALED_MAX_BYTES) return { ok: false, error: 'size' };
+    const tok = await token();
+    if (tok === SLOW) return { ok: false, error: 'network' };
+    if (!tok) return { ok: false, error: 'no-token' };
+    const meta = { name, mimeType: OPAQUE_MIME, appProperties: { [tag]: '1' } };
+    const r = await uploadInOne(tok, new Blob([bytes], { type: OPAQUE_MIME }), OPAQUE_MIME, meta, { opaque: true });
+    if (!r.ok) return { ok: false, error: r.error };
+    const at = r.at === null ? await stampOf(tok, r.id) : r.at;
+    return { ok: true, id: r.id, at };
+  }
+
+  /** The sweep's pages: at most this many pages of 100, oldest first, per call (per launch). */
+  const SEALED_SWEEP_PAGES = 5;
+
+  /** One listed entry → { id, name, createdAt, size }, or null when it is not provably the kind. */
+  function sealedEntry(f, tag, prefix) {
+    if (!isSealedOf(f, tag, prefix)) return null;
+    const at = typeof f.createdTime === 'string' ? Date.parse(f.createdTime) : NaN;
+    const size = Number(f.size);
+    return {
+      id: f.id, name: f.name,
+      createdAt: Number.isFinite(at) && at > 0 ? at : null,
+      size: Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0
+    };
+  }
+
+  /** The sealed files of a kind → { ok: true, files: [{ id, name, createdAt, size }] } or
+   *  { ok: false, files: [] } — a list that could not be read is never an empty one. createdAt is
+   *  DRIVE's creation stamp in ms, or null when it cannot be read.
+   *  Default: the newest 100, newest first (the phone's history).
+   *  `oldestFirst: true` (the launch sweep): OLDEST first, paged, at most SEALED_SWEEP_PAGES pages
+   *  of 100 — a newest-first page would never reach the files that are due. A page that cannot be
+   *  read fails the whole list. */
+  async function listSealedFiles({ tag, prefix, oldestFirst } = {}) {
+    if (!sealedKind(tag, prefix)) return { ok: false, files: [] };
+    const tok = await token();
+    if (!tok || tok === SLOW) return { ok: false, files: [] };
+    const old = oldestFirst === true;
+    const base = `${DRIVE}/files?q=${encodeURIComponent(sealedQuery(tag))}&spaces=drive`
+      + `&orderBy=${old ? 'createdTime' : 'createdTime%20desc'}&pageSize=100`
+      + `&fields=${old ? 'nextPageToken,' : ''}${SEALED_LIST_FIELDS}`;
+    const files = [];
+    let pageToken = '';
+    for (let page = 0; page < (old ? SEALED_SWEEP_PAGES : 1); page += 1) {
+      const r = await call(tok, 'GET', pageToken ? `${base}&pageToken=${encodeURIComponent(pageToken)}` : base);
+      if (r.status !== 200 || !r.data || !Array.isArray(r.data.files)) return { ok: false, files: [] };
+      for (const f of r.data.files) {
+        const e = sealedEntry(f, tag, prefix);
+        if (e) files.push(e);
+      }
+      pageToken = old && typeof r.data.nextPageToken === 'string' ? r.data.nextPageToken : '';
+      if (!pageToken) break;
+    }
+    const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    files.sort(old
+      ? (a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity) || byId(a, b)
+      : (a, b) => (b.createdAt || 0) - (a.createdAt || 0) || byId(a, b));
+    return { ok: true, files };
+  }
+
+  /** A sealed file's bytes ({ id, size? } from listSealedFiles) → { ok: true, bytes } | { ok: false }.
+   *  Only a 200 — of the listed size, when one was listed — is the file. */
+  async function downloadSealedFile(entry) {
+    const e = entry && typeof entry === 'object' ? entry : {};
+    if (!isDriveId(e.id)) return { ok: false };
+    const tok = await token();
+    if (!tok || tok === SLOW) return { ok: false };
+    const r = await call(tok, 'GET', `${DRIVE}/files/${e.id}?alt=media`, { as: 'blob' });
+    if (r.status !== 200 || !r.data) return { ok: false };
+    const got = r.data;
+    if (Number(e.size) > 0 && got.size !== Number(e.size)) return { ok: false };
+    if (got.size > SEALED_MAX_BYTES) return { ok: false };
+    return { ok: true, bytes: new Uint8Array(await got.arrayBuffer()) };
+  }
+
+  /** Delete ONE sealed file for good → { ok: true } | { ok: false, error }. Drive is asked what
+   *  the id IS first, and the file is removed only when it carries the kind's tag and prefix and
+   *  no other property (never the backup, whatever a caller's plan said). */
+  async function deleteSealedFile({ tag, prefix, id } = {}) {
+    if (!sealedKind(tag, prefix) || !isDriveId(id)) return { ok: false, error: 'refused' };
+    const tok = await token();
+    if (tok === SLOW) return { ok: false, error: 'network' };
+    if (!tok) return { ok: false, error: 'no-token' };
+    const look = await call(tok, 'GET', `${DRIVE}/files/${id}?fields=id,name,trashed,appProperties`);
+    if (look.status === 0) return { ok: false, error: 'network' };
+    if (look.status !== 200 || !look.data || look.data.id !== id || !isSealedOf(look.data, tag, prefix)) return { ok: false, error: 'refused' };
+    const r = await call(tok, 'DELETE', `${DRIVE}/files/${id}`);
+    if (r.status === 204) return { ok: true };
+    return { ok: false, error: r.status === 0 ? 'network' : r.status === 401 ? 'auth' : 'refused' };
+  }
+
+  return {
+    upload, info, download, sweep, uploadClip, listClips, downloadClip, sweepClips,
+    uploadSealedFile, listSealedFiles, downloadSealedFile, deleteSealedFile
+  };
 }
