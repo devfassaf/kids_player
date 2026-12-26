@@ -194,6 +194,10 @@ public class MainActivity extends BridgeActivity {
         if (isFinishing()) {
             try { stopService(new Intent(this, PlaybackService.class)); } catch (Throwable ignored) {}
         }
+        // v1.3.0 — the permanent remote-control service lives as long as the engine's screen does. A
+        // destroyed activity takes its WebView, and with it the engine, finishing or not — so the service
+        // that keeps the process alive for that WebView goes too. stopService is always permitted.
+        try { stopService(new Intent(this, RemoteControlService.class)); } catch (Throwable ignored) {}
         super.onDestroy();
     }
 

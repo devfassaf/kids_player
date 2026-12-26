@@ -83,17 +83,17 @@ in the מקורות tab).
 Report what each step showed, with a screenshot of the phone's section. The browser run of the
 phone side is recorded in CLAUDE.md, in the v1.2.1 entry.
 
-### Remote control (v1.2.2) — the page lock ("נעילה לדף") and the padlock's own page
+### Remote control (v1.3.0) — the page lock ("נעילה לדף") and the padlock's own page
 
 The page lock is the website lock's `page` grain: the TABLET names the page the child is on when the
 lock arrives (the phone cannot see it), and locks that page's prefix. The suite proves the want, the
 plan, the version gate, the `no-page` answer and the native read. The real page, the viewer and the
 padlock are device-only.
 
-1. Phone, a 1.2.2 tablet: remote tab → the tablet's card → "נעילה לאפליקציה, לתיקייה או לאתר". With an
+1. Phone, a 1.3.0 tablet: remote tab → the tablet's card → "נעילה לאפליקציה, לתיקייה או לאתר". With an
    approved site picked, both 🌐 "נעילה לאתר" and 🌐 "נעילה לדף שהילד נמצא בו" are enabled.
 2. Phone, a 1.2.1 tablet: the page button is disabled and the note says "נעילה לדף דורשת שהמכשיר יעודכן
-   לגרסה 1.2.2 לפחות". The whole-site button stays enabled.
+   לגרסה 1.3.0 לפחות". The whole-site button stays enabled.
 3. Child on a page of the picked site (not the site's home page). Duration 0 (until released), press the
    page button: "נשלח ✓", then "בוצע ✓✓". The tablet stays on that page, and the toast says "ההורים נעלו
    את הילד על הדף הזה".
@@ -104,7 +104,7 @@ padlock are device-only.
 6. Child on a page of ANOTHER approved site while the picker names this one: the same refusal.
 7. The padlock's own page (a correction in this build): open a site, follow a link to a second page of
    the same site, tap 🔒 and choose "רק הדף הזה". The lock must hold the SECOND page, the one on screen.
-   Before 1.2.2 it held the page the viewer was first opened on.
+   Before 1.3.0 it held the page the viewer was first opened on.
 8. Restart the tablet's app during the page lock: the child lands on the locked page, not on the site's
    home page.
 9. Release with the parent code on the tablet's own padlock: the page lock ends and its site keys are
@@ -151,7 +151,7 @@ an in-memory Drive inside its own test file.
 | `call-stun.test.mjs` | the family's STUN switch for calls outside the home network (`callstun.js`): the value's shape (exactly `on`), the one server, a fresh list per call; the peer link reads the switch when it is made, drops every TURN server, and the live view stays host-only; `app.js` (the getter, the boot read, the settings listener, the write value, fail-to-OFF) and the remote tab (the box, its repaint, the visit's read) by source guard. 11 tests. |
 | `peeklogic.test.mjs` | the overt peek's pure rules (`peeklogic.js`): the session's shape, the refusal order (`judgePeek`), the banner's time, a clip's name and ownership (its tag AND its name), the retention plan (old clips of ours only, bounded, and it fails toward keeping), the Drive queries and the folder choice, the playback type read from the bytes, and the one list of end reasons |
 | `remote-wiring.test.mjs` | the DOM/app wiring node cannot run, pinned at source level (35 guards): the website lock (the tablet's refusals in their order and the whole-site grain, the tile and approval redirects, the owed landing, the phone's picker by id with no address field, the version gate), the handlers, the gates, the foreground rule, the release-on-device promise, the cards (fullscreen left, the website viewer closed and returned, the siren's level put back exactly once — also when the app is closed from the phone mid-siren, and at the next launch when it died under one; **every** card pauses the video, the count to the next video and the play nudge wait under one, a video that ended is not held, nothing plays under the siren, a written message ends the voice of the one before it), the three cards' ONE stacking order and what the TV remote, BACK and the focus do with it, the lock (drawn over nothing, re-asserted after a launch, stamped as a rest where it is written), the parent tab's texts, the recorded message from end to end (the tablet only PLAYS a file the family's own Drive vouches for; ONE Drive door, never a consent screen on a child's tablet, only the phone uploads or deletes; the picker opened by a person's press, the send refused BEFORE anything is uploaded, the sweep only after the upload arrived, a download given up with its card), the tab's two fields for the family's ONE database address (one `saveUrl`, one answer on screen; the advanced forms read again once per visit and the address form with every engine the host builds — never over text being typed, and a field that was only tapped is not one; answers gone with the tab, with a section that left the screen and with the address they were given for) — **and that nothing under `www/js` but `peek.js` can capture a camera, a microphone, a location or the screen**: the page's single `capture` input (the door to the phone's own camera app) is pinned whole, and so is the list of the page's four file pickers |
-| `page-lock.test.mjs` | the page lock (v1.2.2): a `page` grain is read, any other grain is refused, and a whole-site want is unchanged; a whole-site plan carries no grain key; `PAGE_LOCK_FROM` (unknown and junk versions refused); the `no-page` answer is in the catalog and never reported as done; the platform's read of the viewer's page (`siteViewerCurrentUrl`: "" with no viewer, a failing bridge, or a URL that is not text); the native `currentUrl` (answers the page only while the viewer is visible; both java copies byte-identical) |
+| `page-lock.test.mjs` | the page lock (v1.3.0): a `page` grain is read, any other grain is refused, and a whole-site want is unchanged; a whole-site plan carries no grain key; `PAGE_LOCK_FROM` (unknown and junk versions refused); the `no-page` answer is in the catalog and never reported as done; the platform's read of the viewer's page (`siteViewerCurrentUrl`: "" with no viewer, a failing bridge, or a URL that is not text); the native `currentUrl` (answers the page only while the viewer is visible; both java copies byte-identical) |
 | `remote-native.test.mjs`, `platform.test.mjs` | the native half as text (both java copies) and the `platform.js` wrappers |
 
 **Every guard was proven red on a planted regression** — 2010 plants on the JS side:
@@ -1266,10 +1266,10 @@ or carry a picture between two real devices.
 - [ ] **Rules**: paste `firebase/database.rules.json` into the live database again (REMOTE_SETUP.md).
       Before that, the live view fails with a stated reason, and the clip still records and uploads.
 - [ ] **Build and permissions**: `npm run apk` succeeds; `aapt2 dump badging` on the debug APK lists
-      the TWELVE declared in the manifest (INTERNET, REQUEST_INSTALL_PACKAGES, FOREGROUND_SERVICE,
+      the THIRTEEN declared in the manifest (INTERNET, REQUEST_INSTALL_PACKAGES, FOREGROUND_SERVICE,
       FOREGROUND_SERVICE_MEDIA_PLAYBACK, POST_NOTIFICATIONS, REORDER_TASKS, CAMERA, RECORD_AUDIO,
       MODIFY_AUDIO_SETTINGS, and since Phase 2 ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION,
-      USE_FULL_SCREEN_INTENT), plus the ones the libraries merge in (the manifest's own note names
+      USE_FULL_SCREEN_INTENT, FOREGROUND_SERVICE_SPECIAL_USE), plus the ones the libraries merge in (the manifest's own note names
       them — `firebase-messaging` adds WAKE_LOCK, `c2dm.permission.RECEIVE` and
       ACCESS_NETWORK_STATE), and no ACCESS_BACKGROUND_LOCATION; the two `<queries>` actions are
       unchanged.
@@ -1366,6 +1366,47 @@ with its Android version and maker.
       a PiP-X close, which now ends in a cold start.
 - [ ] **Kiosk**: the items in "TV kiosk key guard (v1.0.95)" stay as listed; in addition, with the
       kiosk on, the device-admin button and the wake's notification must not open a way out.
+
+### Permanent service and the screen rule (v1.3.0) — device items (not run yet)
+
+Nothing here has run on a device. The pure rules, the two-engine flows and the native declarations are
+proven in node (REMOTE_CONTROL.md §8.2). Run these on the family's own tablet.
+
+- [ ] **Start**: with remote control on and the app open, the notification "שליטה מרחוק פעילה" appears.
+      It is silent, low-importance and collapsed in the shade, and tapping it opens nothing.
+- [ ] **Screen off, app in the background**: lock the screen, leave the app in the background for ten
+      minutes, then send a volume command and a ping from a phone. The volume command runs at once; the
+      ping waits for the screen, and the phone shows it as sent and not yet answered until the screen
+      comes on. Record the seconds for each.
+- [ ] **The beat**: with the screen off, the parent's card shows a status that moves about every 25
+      seconds. Record the battery use for one hour with the screen off, with the permanent service and
+      with remote control switched off.
+- [ ] **Doze**: leave the tablet off-screen and unplugged overnight. A foreground service should keep
+      listening through Doze; record whether a command at the end of the night arrives, and whether the
+      notification is still there.
+- [ ] **The wake**: with the screen off, a waiting command raises one wake for it (not one per re-check).
+      Two waiting commands update the same notification. A second press while the first wake is still up
+      does not sound again (`setOnlyAlertOnce`). Tapping it opens the app. On Android 14+ the
+      first full-screen launch needs "Full screen notifications" under Special app access; record what the
+      prompt says and where it is.
+- [ ] **Swipe away**: remove the app from recents. The notification must disappear and the tablet must stop
+      listening, because the activity's `onDestroy` stops the service. A command sent now waits for the next
+      opening of the app; that is the intended behaviour. Record it.
+- [ ] **A start the device refuses** (a known bound, REMOTE_CONTROL.md §8.2): the foreground service can be
+      refused at its promotion (for example a missing grant or an OEM policy). Then the phone's card keeps
+      showing the tablet as connected with the screen off, although no service runs. Record what the card
+      shows, and whether the screen coming on asks for the service again.
+- [ ] **The wake's words** (review F7, an open copy question): read "ההורה מחכה לחיבור" on a waiting lock as
+      well as on a waiting message, and record whether the lock's wake reads wrongly. The wording is still a
+      product decision.
+- [ ] **Reboot**: restart the tablet without opening the app. It must not listen (there is no boot receiver).
+      After one opening of the app with the screen on, the service starts again.
+- [ ] **Exit**: the remote "exit" removes the notification and ends the listening.
+- [ ] **Timer throttling**: with the screen off for thirty minutes, the WebView may slow the engine's
+      two-second tick. Check that the status beat still arrives about every 25 seconds, and that a volume
+      command still arrives within a few seconds.
+- [ ] **The website viewer**: the child's website viewer still goes blank when the app is backgrounded (the
+      v1.0.x rule). Check that the remote engine keeps answering while the viewer is blank.
 
 ### Calls outside the home network — the family's STUN switch (v1.3.0) — device items (not run yet)
 

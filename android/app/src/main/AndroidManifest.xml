@@ -95,6 +95,20 @@
             android:name=".PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <!-- v1.3.0 (docs/REMOTE_CONTROL.md §8.2) — the PERMANENT remote-control service. While a parent's remote
+             control is on for this device it keeps the process, and the engine in the WebView, alive with the app
+             off the screen, so the silent verbs (volume, screen) answer. It is started ONLY from the screen (Android
+             refuses a background start), it is NOT sticky and has NO boot receiver, and its one notification has no
+             content intent: a tap must not open the app. The specialUse subtype is what Android 14 asks for; the
+             permission is declared with the others below. -->
+        <service
+            android:name=".RemoteControlService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a parent's remote control of this device connected while the app is off the screen." />
+        </service>
         <!-- v1.3.0 (docs/REMOTE_CONTROL.md §14.3) — device admin for ONE policy, force-lock
              (res/xml/device_admin.xml): a parent can turn the screen off from afar. A person
              switches it on by hand on the device and can switch it off in the settings. -->
@@ -119,7 +133,7 @@
         </service>
     </application>
 
-    <!-- Permissions: TWELVE DECLARED HERE since v1.3.0 (SIX before it, the sixth since v1.0.95; the overt peek's three, Phase 2's two location grants and the wake's USE_FULL_SCREEN_INTENT came with v1.3.0). Three (v1.0.63) belong to ONE opt-in
+    <!-- Permissions: THIRTEEN DECLARED HERE since v1.3.0 (SIX before it, the sixth since v1.0.95; the overt peek's three, Phase 2's two location grants, the wake's USE_FULL_SCREEN_INTENT and the permanent service's FOREGROUND_SERVICE_SPECIAL_USE came with v1.3.0). Three (v1.0.63) belong to ONE opt-in
          feature (keep playing with the screen off), and REORDER_TASKS (v1.0.95) to another —
          the TV kiosk key guard's re-front watchdog; it is a NORMAL install-time permission,
          no prompt. Before v1.0.63 there were exactly two, and that is still what a family
@@ -145,6 +159,9 @@
          setting's hint says out loud rather than degrading in silence. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- v1.3.0 (docs/REMOTE_CONTROL.md §8.2): the permanent remote-control service's type on Android 14+. A normal
+         install-time permission, no prompt; the service names its subtype in its own <property> (above). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- v1.0.95: the TV kiosk key guard's layer 2 — with the exit lock on, a remote's
          app-shortcut button that launched another app is pulled straight back by

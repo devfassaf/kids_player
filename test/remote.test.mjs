@@ -142,7 +142,7 @@ function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup 
   const timers = manualTimers();
   const d = {
     key, dedup, skew, model, timers, busy: true,
-    ran: [], wants: [], changes: [], opens: 0, statusAsked: 0,
+    ran: [], wants: [], changes: [], wakes: [], opens: 0, statusAsked: 0,
     status: { view: 'home', profile: { id: 'p1', name: 'נועם' } },
     statusGate: null,
     respond: () => ({ ok: true }),
@@ -167,6 +167,8 @@ function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup 
     appStatus: async () => { d.statusAsked++; if (d.statusGate) await d.statusGate; return d.status; },
     runCommand: async (cmd) => { d.ran.push(cmd); return d.respond(cmd); },
     applyWant: async (name, plan, ctx) => { d.wants.push({ name, plan, ctx }); return d.wantRespond(name, plan); },
+    // the app is woken (a full-screen notification on a real device) for a command or a want that waits for the screen
+    wakeScreen: (key) => { d.wakes.push(key); },
     onChange: (kind) => d.changes.push(kind),
     // R6: the child is using this device. True by default — the faster poll, as before; a test turns it off.
     inUse: () => d.busy,
@@ -4004,7 +4006,7 @@ test('state().listed: the registry was read THROUGH by this subscription — a c
   } finally { await w.down(); }
 });
 
-test('a PAGE lock (v1.2.2) reaches the tablet as a page request for one approved site; a refused page is answered, never taken for a release; a grain the phone should not send is never sent', async () => {
+test('a PAGE lock (v1.3.0) reaches the tablet as a page request for one approved site; a refused page is answered, never taken for a release; a grain the phone should not send is never sent', async () => {
   const { w, tab, phone } = await pair();
   try {
     const SITE = 'sc:0a1b2c3d';
@@ -4329,5 +4331,61 @@ test('pollAck (C10): an abort during a read ends the wait at once — it does no
     ac.abort();
     await sleep(5);
     assert.equal(out, null, 'the abort waited for the held read');
+  } finally { await w.down(); }
+});
+
+/* ---------------- the screen rule (v1.3.0, docs/REMOTE_CONTROL.md §8.2) ---------------- */
+
+test('off the screen, a command that needs the app waits in the mailbox: one wake, and it runs once the app is back', async () => {
+  const { w, tab, phone } = await pair();
+  try {
+    tab.engine.setScreen(false);
+    const r = await phone.engine.send(tab.id(), 'home');
+    assert.equal(r.ok, true, 'sent');
+    // the wake is the positive anchor: the very pass that found the command waiting raised it
+    await until(() => tab.wakes.length === 1, 'the app is woken for the command');
+    assert.deepEqual(tab.ran, [], 'nothing ran while the app is off the screen');
+    for (let i = 0; i < 12; i++) { w.advance(TICK_MS); w.tickAll(); }
+    // the passes those re-checks started finish while the screen is still off. Without this pause one of
+    // them could run the command AFTER setScreen(true), and the screen rule would look as if it worked
+    await sleep(100);
+    assert.equal(tab.wakes.length, 1, 'one wake for it, however many re-checks ran while it waited');
+    assert.deepEqual(tab.ran, [], 'the re-checks did not run it while the app was off the screen');
+    tab.engine.setScreen(true);
+    // no tick from here on: the screen coming back must start the pass by itself, not the next re-check
+    await until(() => tab.ran.length === 1, 'the waiting command runs as soon as the screen is back');
+    await until(() => sentOf(phone, r.cmdId).state === 'done', 'home acknowledged once the app is back');
+    assert.deepEqual(tab.ran.map((c) => c.t), ['home'], 'it ran exactly once');
+    assert.equal(tab.wakes.length, 1, 'still one wake');
+  } finally { await w.down(); }
+});
+
+test('off the screen, the device\'s own volume and screen run at once, and wake nothing', async () => {
+  const { w, tab, phone } = await pair();
+  try {
+    tab.engine.setScreen(false);
+    assert.equal((await sendAndWait(phone, tab, 'volume', { pct: 30 })).ack.ok, true, 'the volume was applied');
+    assert.equal((await sendAndWait(phone, tab, 'screen', { action: 'off' })).ack.ok, true, 'the screen went dark');
+    assert.deepEqual(tab.ran.map((c) => c.t), ['volume', 'screen'], 'both ran, off the screen');
+    for (let i = 0; i < 3; i++) { w.advance(TICK_MS); w.tickAll(); }
+    assert.deepEqual(tab.wakes, [], 'a silent verb never wakes the child\'s app');
+  } finally { await w.down(); }
+});
+
+test('off the screen, a lock waits for the app (one wake, applied once it is back) while the ceiling applies at once', async () => {
+  const { w, tab, phone } = await pair();
+  try {
+    tab.engine.setScreen(false);
+    assert.equal((await phone.engine.setWant(tab.id(), 'volmax', { max: 30, lockKeys: false })).ok, true, 'the ceiling was sent');
+    assert.equal((await phone.engine.setWant(tab.id(), 'lock', { on: true, durationMs: 20 * MIN })).ok, true, 'the lock was sent');
+    await until(() => tab.wants.some((x) => x.name === 'volmax'), 'the ceiling applied with the screen off');
+    await until(() => tab.wakes.length === 1, 'the app is woken for the lock');
+    assert.equal(tab.wants.some((x) => x.name === 'lock'), false, 'the lock waits for the screen');
+    for (let i = 0; i < 12; i++) { w.advance(TICK_MS); w.tickAll(); }
+    assert.equal(tab.wakes.length, 1, 'one wake for the lock, however many re-checks ran');
+    tab.engine.setScreen(true);
+    await until(() => tab.wants.some((x) => x.name === 'lock'), 'the lock applied once the app is back');
+    assert.equal(tab.wants.filter((x) => x.name === 'lock').length, 1, 'applied once');
+    assert.equal(tab.wants.filter((x) => x.name === 'volmax').length, 1, 'the ceiling applied once');
   } finally { await w.down(); }
 });

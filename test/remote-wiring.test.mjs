@@ -188,7 +188,8 @@ test('R6: the tablet samples its inbox by cadence on the polling fallback ONLY �
   assert.match(remote, /function touch\(\) \{ lastTouchAt = mono\(\); \}/, 'touch() stamps the monotonic clock');
   assert.match(fnBody(remote, '\n  function bringUp(', 'remote.js'), /lastTouchAt = mono\(\);/,
     'coming to the foreground is a touch: the tablet is in use for a while');
-  assert.match(remote, /    init, setForeground, refreshKey, tick, touch,/, 'the touch is part of the engine API');
+  // the engine API grew with the permanent service (v1.3.0): setScreen (the screen rule) and beat (the native heartbeat)
+  assert.match(remote, /    init, setForeground, setScreen, beat, refreshKey, tick, touch,/, 'the touch is part of the engine API');
   // the flood's backoff is never lowered by the cadence, and a read that succeeds resets to the base gap
   assert.match(fnBody(remote, '\n    function setBaseGap(', 'remote.js'), /if \(!floodBacked\) pollGap = ms;/,
     'a flood backoff is kept: the cadence cannot undo the thinning of a flooded node');
@@ -816,7 +817,8 @@ test('"exit" answers first, unpins before it leaves, and is not a third door to 
   // ran inline would kill the process before the phone could be told it worked.
   assert.match(exit, /\}, REMOTE_EXIT_DELAY_MS\);\s*return \{ ok: true \};\s*\}$/, 'remoteExit no longer answers before it exits');
   const timer = block(exit, at(exit, 'setTimeout(() => {', 'remoteExit', 'the exit is no longer deferred'));
-  const bye = at(timer, 'remoteForeground(false)', 'remoteExit', 'the tablet no longer says goodbye before it exits — it reads "connected" for a minute');
+  // the goodbye and the service stop live in remoteQuit (v1.3.0), which the timer awaits (bounded, below)
+  const bye = at(timer, 'await settleWithin(remoteQuit(), REMOTE_GOODBYE_MAX_MS);', 'remoteExit', 'the tablet no longer says goodbye before it exits — it reads "connected" for a minute');
   const unpin = at(timer, 'await unlockTask();', 'remoteExit', 'the task is no longer unpinned first — Android refuses to finish a pinned task');
   const leave = at(timer, 'exitApp();', 'remoteExit', 'remoteExit no longer exits');
   assert.ok(bye < unpin && unpin < leave, 'remoteExit: goodbye → unpin → exit is no longer the order');
@@ -827,7 +829,10 @@ test('"exit" answers first, unpins before it leaves, and is not a third door to 
     '"close the app" during a siren exits without putting the volume back — the tablet stays at full volume');
   assert.ok(hush < bye, 'the siren is ended after the goodbye — the last status still reports the forced volume');
   // bounded: a goodbye that never settles must not hold the exit hostage
-  assert.match(timer, /await settleWithin\(remoteForeground\(false\), REMOTE_GOODBYE_MAX_MS\);/, 'the goodbye is awaited without a bound');
+  assert.match(timer, /await settleWithin\(remoteQuit\(\), REMOTE_GOODBYE_MAX_MS\);/, 'the goodbye is awaited without a bound');
+  const quit = fnBody(code('remotehost.js'), 'export async function remoteQuit(', 'remotehost.js');
+  assert.ok(quit.includes('await engine.setForeground(false);'), 'remoteQuit no longer says goodbye: the tablet reads "connected" for a minute');
+  assert.ok(quit.includes('syncService();'), 'remoteQuit no longer stops the permanent service');
   const delay = /const REMOTE_EXIT_DELAY_MS = (\d+);/.exec(app);
   assert.ok(delay && Number(delay[1]) >= 300 && Number(delay[1]) <= 3000,
     'the exit delay must leave time for the acknowledgement and still feel immediate');
@@ -1697,7 +1702,7 @@ test('a SITE lock is ONE approved site, by its id, checked before anything is wr
   // no rule for the site = nothing to hold the child to
   assert.match(want, /rulesForLockedSite\(siteRulePayload\(\), siteUrl\)\.length\) return \{ ok: false, code: 'no-site' \};/,
     'a site lock with no rule is applied — openLockedSite would then release it with a toast');
-  // the grain is written every time ('host' = the whole site, 'prefix' = a page, v1.2.2), so an earlier page lock cannot narrow it
+  // the grain is written every time ('host' = the whole site, 'prefix' = a page, v1.3.0), so an earlier page lock cannot narrow it
   assert.match(want, /if \(mode === 'site'\) \{[\s\S]*?await prefSet\(containSiteKey\(pid\), siteUrl\);\s*await prefSet\(containGrainKey\(pid\), siteGrain\);\s*\}/,
     'a site lock keeps a grain left by an earlier page lock, or stores no site');
   // a site lock closes any viewer the child is in — the whole-app viewer is not a place inside the lock
@@ -1796,7 +1801,7 @@ test('the phone names a site by its id from the profile\'s own list — it has n
     'a list read for one profile can be painted onto another profile\'s picker');
 });
 
-test('a PAGE lock (v1.2.2) names the page the child is on: read from the viewer BEFORE anything closes or is written, checked against THIS site, refused no-page when it is not on it', () => {
+test('a PAGE lock (v1.3.0) names the page the child is on: read from the viewer BEFORE anything closes or is written, checked against THIS site, refused no-page when it is not on it', () => {
   const want = fnBody(app, 'async function applyRemoteContainWant(');
   assert.match(want, /if \(plan\.grain === 'page'\) \{/, 'a page lock is no longer told apart from a whole-site lock');
   const read = at(want, 'const here = await siteViewerCurrentUrl();', 'applyRemoteContainWant', 'the page is no longer read from the viewer');
@@ -1811,14 +1816,14 @@ test('a PAGE lock (v1.2.2) names the page the child is on: read from the viewer 
   assert.match(want, /await prefSet\(containGrainKey\(pid\), siteGrain\);/, 'the grain stored is no longer the one decided above');
 });
 
-test('the padlock "this page" reads the page the child is on NOW, before the viewer closes (v1.2.2 correction)', () => {
+test('the padlock "this page" reads the page the child is on NOW, before the viewer closes (v1.3.0 correction)', () => {
   const tap = fnBody(app, 'async function onSiteLockTap(');
   const read = at(tap, 'const hereUrl = (await siteViewerCurrentUrl()) || lockCandidateSiteUrl;', 'onSiteLockTap', 'the padlock no longer reads the current page');
   const close = at(tap, 'await closeSiteViewer().catch(() => {});', 'onSiteLockTap', 'the padlock closes the viewer before it reads the page');
   assert.ok(read < close, 'the page is read AFTER the viewer closes, and the native close clears the tracked URL: the lock would fall back to the page the viewer was opened on');
 });
 
-test('the phone offers a PAGE lock on the picked site, sent with the page grain, and disables it for a tablet older than 1.2.2 (v1.2.2)', () => {
+test('the phone offers a PAGE lock on the picked site, sent with the page grain, and disables it for a tablet older than 1.3.0 (v1.3.0)', () => {
   const panel = code('ui/remotepanel.js');
   const section = fnBody(panel, 'function containSection(', 'remotepanel.js');
   assert.match(section, /w\.containPageBtn = wantBtn\(c, 'contain', '🌐 נעילה לדף שהילד נמצא בו', \(\) => \{/, 'the page button is gone');
@@ -1851,4 +1856,117 @@ test('a tablet on an older app is refused a site lock, not sent one — and the 
   // the device record\'s app version is what the gate reads — not a guess from the status
   const rules = code('remotelogic.js');
   assert.match(rules, /export function siteLockSupported\(appVersion\)/, 'the version rule is no longer a pure, node-tested function');
+});
+
+/* ---------------- the permanent service and the screen rule (v1.3.0, docs/REMOTE_CONTROL.md §8.2) ---------------- */
+
+test('a want that waits for the screen does not re-arm the tick: only the COMMANDS that wait are re-checked (F3)', () => {
+  const pass = fnBody(code('remote.js'), 'async function processInbox(', 'remote.js');
+  assert.equal(pass.includes('deferredKeys.add(`want:'), false,
+    'a waiting want keeps the tick re-running the pass every 5 s for as long as the screen is dark (a battery cost with no effect)');
+  assert.ok(pass.includes('deferredKeys.add(key);'), 'the commands that wait are still re-checked on the tick');
+  assert.ok(pass.includes('wantDeferred[name] = envelope.n;'), 'a waiting want is still remembered per stamp, so the app is woken once for it');
+});
+
+test('a teardown forgets the deferred commands and the recheck clock: the tick does not run an empty pass for a session that ended (F6)', () => {
+  const td = fnBody(code('remote.js'), 'function teardown(', 'remote.js');
+  assert.match(td, /deferredKeys = new Set\(\);/, 'teardown does not clear the deferred keys');
+  assert.match(td, /deferredTriedAt = 0;/, 'teardown does not clear the recheck clock');
+});
+
+test('the screen rule is wired: a command or a want that needs the screen is deferred, the app is woken once, and nothing is judged off the screen', () => {
+  const eng = code('remote.js');
+  const pass = fnBody(eng, 'async function processInbox(', 'remote.js');
+  const nudge = at(pass, 'let nudge = false;', 'remote.js', 'the pass lost its nudge flag');
+  const reset = at(pass, 'deferredKeys = new Set();', 'remote.js', 'the pass no longer resets the deferred keys');
+  const step1 = at(pass, "const w = role === 'controlled' ? tree.watch : null;", 'remote.js', 'step 1 moved');
+  assert.equal(count(pass, /deferredKeys = new Set\(\);/g), 1, 'the deferred keys are reset more than once per pass');
+  // the reset must come before any early return (F6: a pass that ends at once must not leave a stale key for the
+  // tick), and before the first step and the want loop (a deferral from the last pass must not be wiped by a loop
+  // that runs after the reset)
+  const early = at(pass, 'if (!fam || !box) return;', 'remote.js', 'the pass lost its family guard');
+  assert.ok(reset < early && reset < step1 && nudge < step1,
+    'the deferred keys are not reset before the early returns and the first step (F6): a stale key keeps the tick running an empty pass');
+  const future = at(pass, "if (verdict === 'future') continue;", 'remote.js', 'the future verdict moved');
+  const wantRule = at(pass, "screenPlan({ type: name, screenOn }) === 'wait'", 'remote.js', 'the want loop has no screen rule');
+  const wantNonce = at(pass, 'wantNonce[name] = envelope.n;', 'remote.js', 'wantNonce moved');
+  assert.ok(future < wantRule && wantRule < wantNonce,
+    'the want screen rule is not between the future verdict and the nonce: a deferred want would be counted as seen and never run when the screen comes on');
+  assert.ok(pass.includes('wantDeferred[name] = envelope.n;') && pass.includes('wakeOnce(`want:${name}:${envelope.n}`);'),
+    'a deferred want is no longer remembered, or the app is no longer woken once for it');
+  const cmdRule = at(pass, "screenPlan({ type: cmd.t, screenOn }) === 'wait'", 'remote.js', 'the command loop has no screen rule');
+  const noted = at(pass, 'const noted = noteCommand(home, { cmd, cmdId: key', 'remote.js', 'the command is no longer noted through the same path');
+  assert.ok(cmdRule < noted,
+    'a command that needs the screen is noted (judged, remembered, answered) before the screen rule: it would be refused as stale while the app is off the screen');
+  assert.ok(pass.includes('deferredKeys.add(key);') && pass.includes('wakeOnce(key);'),
+    'a deferred command is no longer counted, or no longer wakes the app');
+  const waiting = block(eng, at(eng, 'const wantWaiting = () => {', 'remote.js', 'wantWaiting moved'));
+  assert.ok(waiting.includes('wantDeferred[name] !== wants[name].n'),
+    'wantWaiting counts a deferred want as waiting: the tick would run the inbox every 2 s for as long as the screen is dark');
+  assert.match(eng, /const deferredDue = deferredKeys\.size > 0 && now - deferredTriedAt >= DEFER_RECHECK_MS;/,
+    'the deferred recheck is gone: a deferred command would wait for the next change in the mailbox');
+  assert.ok(eng.includes('wantWaiting() || deferredDue'), 'the inbox tick no longer runs for a deferred request');
+});
+
+test('the permanent service follows the one switch: it is asked for from the screen only, a stop always goes, a stale reply is not believed, and the heartbeat and the wake reach the engine', () => {
+  const host = code('remotehost.js');
+  const sync = fnBody(host, 'function syncService(', 'remotehost.js');
+  assert.ok(sync.includes('const plan = servicePlan({ wanted: serviceWanted(), screenOn, serviceOn, force });'),
+    'the service is no longer decided by servicePlan — the one switch and the screen rule live there');
+  assert.ok(sync.includes('serviceAsk++; serviceOn = false; stopRemoteService()'),
+    'a stop no longer invalidates an older start that may still answer');
+  assert.ok(sync.includes('const ask = ++serviceAsk;'), 'a start no longer takes its own ask number');
+  assert.ok(sync.includes('if (ask === serviceAsk) serviceOn = ok === true ? true : null;'),
+    'a late or refused reply may overwrite a newer decision');
+  assert.ok(sync.includes('() => { if (ask === serviceAsk) serviceOn = null; }'),
+    'the failure callback does not check its ask number');
+  const fg = fnBody(host, 'export function remoteForeground(', 'remotehost.js');
+  const set = at(fg, 'screenOn = on === true;', 'remotehost.js', 'the screen flag moved');
+  const live = at(fg, 'const live = keepsConnection();', 'remotehost.js', 'the connection no longer stays with the service');
+  // the rule itself: the screen keeps it, and with the screen dark only a RUNNING service does (F4)
+  const keeps = fnBody(host, 'function keepsConnection(', 'remotehost.js');
+  assert.ok(keeps.includes('screenOn ||') && keeps.includes('serviceWanted() && serviceOn === true'),
+    'a refused or unasked service holds a connection behind the dark screen (F4)');
+  const foreground = at(fg, 'engine.setForeground(live)', 'remotehost.js', 'the connection is not set from the live flag');
+  assert.ok(set < live && live < foreground,
+    'the connection is set before the screen flag is known, or without the service');
+  const wanted = fnBody(host, 'function serviceWanted(', 'remotehost.js');
+  assert.ok(wanted.includes('if (exiting || !engine) return false;'), 'a leaving process may still ask for the service');
+  assert.ok(wanted.includes("s.phase === 'ready' && s.role === 'controlled'"),
+    'the service is wanted for a device that is not a paired controlled device');
+  const quit = fnBody(host, 'export async function remoteQuit(', 'remotehost.js');
+  const leaving = at(quit, 'exiting = true;', 'remotehost.js', 'remoteQuit no longer marks the process as leaving first');
+  const stop = at(quit, 'syncService();', 'remotehost.js', 'remoteQuit no longer decides the service');
+  assert.ok(leaving < stop, 'the service is decided before the process is marked as leaving: it would be kept');
+  assert.match(host, /onRemoteBeat\(\(\) => \{ try \{ if \(engine\) engine\.beat\(\); \}/,
+    'the heartbeat no longer reaches the engine: a permanent service with a dead beat looks offline within a minute');
+  assert.ok(host.includes('wakeScreen: () => remoteWakeApp(),'),
+    'the engine no longer wakes the app for a command that waits for the screen');
+});
+
+test('the platform wrappers of the service call the native methods they name, and believe a start only when the native side confirmed it', () => {
+  const plat = code('platform.js');
+  const start = fnBody(plat, 'export async function startRemoteService(', 'platform.js');
+  assert.ok(start.includes('kids.startRemoteService()') && start.includes('r.started === true'),
+    'the start does not ask the native side, or believes a start it did not confirm');
+  assert.ok(fnBody(plat, 'export async function stopRemoteService(', 'platform.js').includes('kids.stopRemoteService()'),
+    'the stop does not reach the native side');
+  assert.ok(fnBody(plat, 'export async function remoteWakeApp(', 'platform.js').includes('kids.remoteWake()'),
+    'the wake does not reach the native side');
+  assert.match(plat, /kids\.addListener\('remoteBeat', /, 'the heartbeat is not listened to');
+});
+
+test('the app wires the service: a leaving app ends the siren, says goodbye and stops the service before it exits, and a launch or a resume tells the engine the screen is on', () => {
+  const exit = fnBody(app, 'function remoteExit(', 'app.js');
+  const siren = at(exit, 'await settleWithin(stopRemoteRing(), REMOTE_GOODBYE_MAX_MS);', 'app.js', 'the siren is no longer ended before the exit');
+  const quit = at(exit, 'await settleWithin(remoteQuit(), REMOTE_GOODBYE_MAX_MS);', 'app.js', 'the goodbye and the service stop are gone');
+  const unlock = at(exit, 'await unlockTask();', 'app.js', 'the unpin moved');
+  const kill = at(exit, 'exitApp();', 'app.js', 'the exit moved');
+  assert.ok(siren < quit && quit < unlock && unlock < kill,
+    'the exit order changed: the service would outlive the process it keeps alive, or a siren would be left at full volume');
+  const resumed = fnBody(app, 'function remoteResumed(', 'app.js');
+  assert.ok(resumed.includes('remoteForeground(true);'),
+    'a resume no longer tells the engine the screen is on: the connection and the service stay as the background left them');
+  assert.ok(count(app, /remoteForeground\(true\);/g) >= 2,
+    'the launch no longer tells the engine the screen is on, or a resume path was lost');
 });

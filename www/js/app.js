@@ -60,7 +60,7 @@ import { normalizeTitle, homeOf } from './normalize.js';
 import { burst } from './ui/confetti.js';
 import { playUnwrap, playRing, stopRing } from './ui/sound.js';
 import { mountRemotePanel } from './ui/remotepanel.js';
-import { configureRemote, remoteForeground, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch } from './remotehost.js';
+import { configureRemote, remoteForeground, remoteQuit, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch } from './remotehost.js';
 import { makeDriveMedia } from './drivemedia.js';
 import { DRIVE_FOLDER_MIME } from './gdrivepub.js';
 // the overt peek (v1.3.0): the tablet's one capture (peek.js) and the phone's viewer, both wired below
@@ -2687,7 +2687,7 @@ async function onSiteLockTap() {
   // v1.0.76 — release/reopen use the ORIGINALLY locked page; a re-lock or a "dive in" uses
   // the page the child is on NOW, so locking deeper narrows the prefix. The page is read from the
   // viewer BEFORE it closes below (closing clears the tracked URL). lockCandidateSiteUrl is only the
-  // page the viewer was OPENED on: kept for a viewer that does not answer (v1.2.2 correction).
+  // page the viewer was OPENED on: kept for a viewer that does not answer (v1.3.0 correction).
   const lockedUrl = wasLocked ? containState.siteUrl : null;
   const hereUrl = (await siteViewerCurrentUrl()) || lockCandidateSiteUrl;
   await closeSiteViewer().catch(() => {});
@@ -10637,7 +10637,7 @@ function remoteExit() {
       // A siren still sounding ends HERE, level put back: nothing after exitApp() runs, and
       // the tablet would be left at the full volume the siren forced (review finding).
       if (remoteRingRestore !== null) await settleWithin(stopRemoteRing(), REMOTE_GOODBYE_MAX_MS);
-      await settleWithin(remoteForeground(false), REMOTE_GOODBYE_MAX_MS); // the last "went away" status
+      await settleWithin(remoteQuit(), REMOTE_GOODBYE_MAX_MS); // the last "went away" status, and the service stopped
       try { const { unlockTask } = await import('./platform.js'); await unlockTask(); } catch { /* browser preview */ }
       exitApp();
     })();
@@ -11885,7 +11885,7 @@ async function applyRemoteContainWant(plan) {
     siteUrl = row && /^https:/i.test(row.url || '') ? row.url : null;
     if (!siteUrl || !rulesForLockedSite(siteRulePayload(), siteUrl).length) return { ok: false, code: 'no-site' };
     if (plan.grain === 'page') {
-      // v1.2.2 — the PAGE the child is on when the lock arrives. The phone cannot see it, so the tablet
+      // v1.3.0 — the PAGE the child is on when the lock arrives. The phone cannot see it, so the tablet
       // reads it from the viewer BEFORE anything is closed or written (closing clears the tracked URL).
       // It must be a page of THIS approved site, which the site's own rules decide. Otherwise the child
       // is not on the site, and the lock that was there stays exactly as it was.
@@ -12473,10 +12473,11 @@ async function init() {
     // a parent's recorded message is a second player, which the pause above does not reach:
     // it must not play on behind a dark screen either (the v1.0.32 rule)
     pauseRemoteMedia();
-    // v1.2.0 — remote control is FOREGROUND ONLY in this phase: close its connections and
-    // say one goodbye. LAST, and after the PiP gate at the top of this handler: a video in a
-    // floating window is still on screen and must stay controllable, and nothing above this
-    // line may wait on it (the playhead is read and the pause decided synchronously).
+    // v1.3.0 — the SCREEN goes dark here; the CONNECTION stays with a permanent device, which the
+    // native service keeps alive (docs/REMOTE_CONTROL.md §8.2). LAST, and after the PiP gate at the
+    // top of this handler: a video in a floating window is still on screen and must stay
+    // controllable, and nothing above this line may wait on the network (the playhead is read and
+    // the pause decided synchronously).
     remoteForeground(false);
   });
 

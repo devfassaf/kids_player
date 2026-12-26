@@ -481,7 +481,7 @@ function containSection(c) {
     return { mode: 'site', siteId, durationMs: minutesToMs(w.containFor.input.value) };
   }, { act: 'contain-site' });
   // the same approved site, locked to the PAGE the child is on when the lock arrives: the TABLET names
-  // that page (the phone cannot see it), and a tablet that is not on the site refuses it (v1.2.2)
+  // that page (the phone cannot see it), and a tablet that is not on the site refuses it (v1.3.0)
   w.containPageBtn = wantBtn(c, 'contain', '🌐 נעילה לדף שהילד נמצא בו', () => {
     if (!c.profileId) { c.wantErr.contain = 'במכשיר לא נבחר פרופיל עכשיו'; return null; }
     const siteId = w.containSite.value;
@@ -531,7 +531,7 @@ function paintSiteLock(c, d) {
   const w = c.w;
   if (!w.containSiteBtn) return;
   const ok = siteLockSupported(d.rec.app);
-  // a PAGE lock needs 1.2.2: an older tablet would read the request as a lock on the whole site
+  // a PAGE lock needs 1.3.0: an older tablet would read the request as a lock on the whole site
   const pageOk = pageLockSupported(d.rec.app);
   w.containSiteBtn.disabled = !ok;
   w.containPageBtn.disabled = !pageOk;
@@ -540,7 +540,7 @@ function paintSiteLock(c, d) {
     text: 'נעילה לאתר דורשת שהמכשיר יעודכן לגרסה 1.2.1 לפחות. בגרסה הישנה הנעילה לא הייתה חלה בכלל.',
     kind: 'err'
   } : !pageOk ? {
-    text: 'נעילה לדף דורשת שהמכשיר יעודכן לגרסה 1.2.2 לפחות. בגרסה הישנה הנעילה הייתה חלה על כל האתר, לא על הדף.',
+    text: 'נעילה לדף דורשת שהמכשיר יעודכן לגרסה 1.3.0 לפחות. בגרסה הישנה הנעילה הייתה חלה על כל האתר, לא על הדף.',
     kind: 'err'
   } : null);
 }

@@ -116,6 +116,11 @@ public class KidsWebPlugin extends Plugin {
     private static final long PARENT_MODE_GRACE_MS = 60_000L;
     /** The page the child was refused, so the parent's approval knows what it is approving. */
     private String lastBlockedUrl = "";
+    /** v1.3.0 — the page the viewer reopens when the app comes back ("" = none), whether the viewer
+        is blank because the app left the screen, and whether the reopened page's history is cleared. */
+    private String pausedUrl = "";
+    private boolean blanked = false;
+    private boolean restoreAfterBlank = false;
 
     @Override
     public void load() { instance = this; }
@@ -140,16 +145,16 @@ public class KidsWebPlugin extends Plugin {
     /**
      * v1.0.32 replayed: Android does NOT pause a WebView when the activity leaves the
      * foreground, so a site playing audio kept its soundtrack running behind a dark
-     * screen — the exact field report the player fix exists for. pauseTimers() also stops
-     * JS timers and animation, which is what makes the pause real rather than cosmetic.
+     * screen — the exact field report the player fix exists for. v1.3.0 replaced the timer pause: WebView.pauseTimers() is
+     * PROCESS-WIDE, so it stopped the kids engine's own JS timers as well. The viewer now leaves
+     * the screen as a blank page (blankForBackground) and comes back to the same address.
      * The cookie flush is here too: without it a login the parent typed is lost whenever
      * the process is killed, and "enter the password once" quietly becomes "every time".
      */
     static void onActivityPause() {
         if (instance == null || instance.web == null) return;
         instance.pausedAt = System.currentTimeMillis();
-        instance.web.onPause();
-        instance.web.pauseTimers();
+        instance.blankForBackground();
         flushCookies();
     }
 
@@ -169,8 +174,43 @@ public class KidsWebPlugin extends Plugin {
             instance.closeOverlay();
             return;
         }
-        instance.web.resumeTimers();
         instance.web.onResume();
+        instance.reopenAfterBlank();
+    }
+
+    /**
+     * v1.3.0 — the viewer leaves the screen as a BLANK page and remembers the address it was on. A fullscreen
+     * video is left first, so no surface is left detached behind the page. Only a REAL page's address is kept:
+     * the blank page and a blocked page have none to return to. A second pause before a return keeps the
+     * address the first one kept.
+     */
+    private void blankForBackground() {
+        exitFullscreen();
+        if (!blanked) {
+            String url = currentPageUrl;
+            pausedUrl = (url != null && !url.isEmpty() && !url.startsWith("about:")) ? url : "";
+            blanked = true;
+        }
+        restoreAfterBlank = false;
+        try { web.onPause(); } catch (Exception ignored) {}
+        try { web.stopLoading(); web.loadUrl("about:blank"); } catch (Exception ignored) {} // stops the site's audio too
+    }
+
+    /**
+     * v1.3.0 — the app is back on the screen: the viewer reopens the page it was on, through the same
+     * allow-list every navigation passes, so a site the parent has since taken away stays away. Parent mode
+     * reopens unrestricted, exactly as it was browsing. Its history is cleared once the page has loaded
+     * (onPageFinished), so the blank page is not one Back press away.
+     */
+    private void reopenAfterBlank() {
+        if (!blanked) return;
+        blanked = false;
+        String url = pausedUrl;
+        pausedUrl = "";
+        if (url.isEmpty() || web == null) return;
+        if (!parentMode && !allowed(Uri.parse(url))) return;
+        restoreAfterBlank = true;
+        try { web.loadUrl(url); } catch (Exception ignored) {}
     }
 
     private static void flushCookies() {
@@ -236,7 +276,7 @@ public class KidsWebPlugin extends Plugin {
     }
 
     /**
-     * v1.2.2 — the page the child is on NOW, for a remote PAGE lock. The phone cannot see the child's
+     * v1.3.0 — the page the child is on NOW, for a remote PAGE lock. The phone cannot see the child's
      * page, so the tablet names it, from the URL this class tracks on the UI thread (currentPageUrl).
      * Empty when no viewer is open: a closed viewer has no page, and the caller answers "no page"
      * rather than guessing one.
@@ -491,6 +531,9 @@ public class KidsWebPlugin extends Plugin {
     /** Close regardless of the lock — for the app's own reasons only. */
     private void forceClose() {
         childLocked = false;   // the overlay is going; a stale flag would mis-build the next
+        blanked = false;       // v1.3.0: nothing to reopen for a viewer that is gone
+        pausedUrl = "";
+        restoreAfterBlank = false;
         if (overlay == null) return;
         exitFullscreen();                   // never leave a detached video surface behind
         try {
@@ -551,6 +594,12 @@ public class KidsWebPlugin extends Plugin {
 
         @Override
         public void onPageFinished(WebView view, String url) {
+            if (restoreAfterBlank && url != null && !url.startsWith("about:")) {
+                // v1.3.0 — the reopened page becomes the history's only entry: the blank page shown
+                // while the app was away must not sit one Back press away
+                restoreAfterBlank = false;
+                view.clearHistory();
+            }
             updateNavButtons();     // v1.0.76 — canGoForward flips to false once a new nav commits
         }
 

@@ -832,6 +832,58 @@ public class KidsNativePlugin extends Plugin {
         call.resolve();
     }
 
+    /* ---------------- the permanent remote-control service (v1.3.0) ---------------- */
+    //
+    // docs/REMOTE_CONTROL.md §8.2. JS decides WHEN (only while the app is on screen, and only for a
+    // controlled, paired device); these methods do the one thing only the OS can do. The service holds
+    // the process, the heartbeat is the native clock, and the wake is the same full-screen notification
+    // the relay's FCM message posts.
+
+    /** Start the service. Refused from the background on Android 12+, which JS knows — it asks from the screen only. */
+    @PluginMethod
+    public void startRemoteService(PluginCall call) {
+        boolean started = false;
+        Activity a = getActivity();
+        if (a != null) {
+            try {
+                Intent i = new Intent(a, RemoteControlService.class).setAction(RemoteControlService.ACTION_START);
+                if (Build.VERSION.SDK_INT >= 26) a.startForegroundService(i);
+                else a.startService(i);
+                started = true;
+            } catch (Throwable ignored) {
+                // Refused — a background start, or a grant that is missing. Nothing is crashed over it:
+                // JS keeps the device as reachable as it was before, and asks again on the next screen-on.
+            }
+        }
+        JSObject o = new JSObject();
+        o.put("started", started);
+        call.resolve(o);
+    }
+
+    /** Stop the service. Always permitted, from anywhere (including a finishing activity). */
+    @PluginMethod
+    public void stopRemoteService(PluginCall call) {
+        Context c = getContext();
+        if (c != null) {
+            try { c.stopService(new Intent(c, RemoteControlService.class)); } catch (Throwable ignored) {}
+        }
+        call.resolve();
+    }
+
+    /** Put the app on the screen for a command that waits for it: one full-screen wake notification. */
+    @PluginMethod
+    public void remoteWake(PluginCall call) {
+        try { RemoteControlService.postWake(getContext()); } catch (Throwable ignored) {}
+        call.resolve();
+    }
+
+    /** The service's heartbeat, delivered to JS as one plain event (no retained backlog: a late beat is stale). */
+    static void emitRemoteBeat() {
+        KidsNativePlugin p = instance;
+        if (p == null) return;
+        p.notifyListeners("remoteBeat", new JSObject());
+    }
+
     /**
      * A notification button. RETAINED until consumed, like a share intent: the WebView may
      * be frozen when the parent taps ⏭ with the screen off, and a dropped command is a

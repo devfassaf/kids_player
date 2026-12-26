@@ -552,6 +552,40 @@ export async function stopBackgroundPlayback() {
   try { await kids.stopBackgroundPlayback(); return true; } catch { return false; }
 }
 
+/* ---------------- the permanent remote-control service (v1.3.0) ---------------- */
+
+/** Start the service that keeps a controlled device reachable with its screen dark
+ *  (docs/REMOTE_CONTROL.md §8.2). Only from the screen: Android refuses a background start.
+ *  → whether the start was accepted. */
+export async function startRemoteService() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.startRemoteService) return false;
+  try { const r = await kids.startRemoteService(); return !!(r && r.started === true); } catch { return false; }
+}
+
+/** Stop the service. Always allowed, from anywhere. */
+export async function stopRemoteService() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.stopRemoteService) return false;
+  try { await kids.stopRemoteService(); return true; } catch { return false; }
+}
+
+/** Put the app on the screen for a command that waits for it: one full-screen notification on
+ *  the same wake channel the relay's FCM message uses. */
+export async function remoteWakeApp() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.remoteWake) return false;
+  try { await kids.remoteWake(); return true; } catch { return false; }
+}
+
+/** The service's heartbeat, delivered as one plain event. A WebView's own timers may be throttled
+ *  by the system while the screen is dark; the native clock is not. */
+export function onRemoteBeat(fn) {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.addListener) return;
+  try { kids.addListener('remoteBeat', () => { try { fn(); } catch {} }); } catch {}
+}
+
 /** A ⏮/⏯/⏭ tap on the notification. Retained natively, so a frozen WebView loses nothing.
  *  v1.0.97: the EMIT STAMP (`at`, wall-clock ms) rides along to the handler — the retained
  *  channel outlives a page-life, and a zombie session's 'pause' used to cross into the next

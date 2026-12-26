@@ -377,6 +377,41 @@ export function isCommandType(t) {
   return typeof t === 'string' && Object.prototype.hasOwnProperty.call(COMMANDS, t);
 }
 
+/**
+ * THE SILENT VERBS (v1.3.0, docs/REMOTE_CONTROL.md §8.2). What a parent may do to a tablet
+ * whose app is OFF THE SCREEN — backgrounded, or with its screen dark — without waking the
+ * app: the device's own volume (level, ceiling, button lock) and its own screen (off, dim).
+ * Every other verb wakes the app once and runs when the child has it on the screen again.
+ * Frozen and pinned by name: a verb joins this list only in a review.
+ */
+export const SILENT_VERBS = Object.freeze(['volume', 'screen', 'volmax', 'dim']);
+
+/**
+ * → 'run' (now) | 'wait' (the app must come to the screen first; the command stays in the
+ * mailbox until then). Total: only an explicit `screenOn: false` makes anything wait — an
+ * unknown screen state is "on", the fail direction that keeps a parent's button live.
+ */
+export function screenPlan({ type, screenOn } = {}) {
+  if (screenOn !== false) return 'run';
+  return SILENT_VERBS.includes(type) ? 'run' : 'wait';
+}
+
+/**
+ * THE PERMANENT SERVICE (v1.3.0, docs/REMOTE_CONTROL.md §8.2): what the device does with its native
+ * service now. → 'start' | 'stop' | 'none'. `wanted` is the one switch (a controlled device whose remote
+ * control is on). A stop is always allowed. A start is asked only FROM THE SCREEN (Android refuses a
+ * background start), and not again while the last ask is believed to hold, unless `force` (the screen
+ * coming on asks for it: a service the system dropped is started again). `serviceOn`: true = the last
+ * start held; false = nothing running (never asked, or stopped); null = the last start was refused
+ * (asked again at the next screen-on or state change).
+ */
+export function servicePlan({ wanted, screenOn, serviceOn, force } = {}) {
+  if (wanted !== true) return serviceOn === false ? 'none' : 'stop';
+  if (screenOn !== true) return 'none';
+  if (serviceOn === true && force !== true) return 'none';
+  return 'start';
+}
+
 const H = 60 * 60 * 1000;
 
 /**
@@ -420,7 +455,7 @@ export const WANTS = Object.freeze({
       // in its own list of the active profile, and refuses an id it does not hold (no-site)
       const siteId = typeof x.siteId === 'string' ? x.siteId.trim() : '';
       if (x.mode === 'site' && !SITE_ID_RE.test(siteId)) return { ok: false };
-      // v1.2.2 — the grain of a site lock. Absent (every 1.2.1 phone) = the whole site. 'page' = the
+      // v1.3.0 — the grain of a site lock. Absent (every 1.2.1 phone) = the whole site. 'page' = the
       // page the child is on when the lock arrives, which the TABLET names. Any other grain is
       // refused: a lock whose scope cannot be read must never be applied as the wider one.
       if (x.mode === 'site' && x.grain !== undefined && x.grain !== 'host' && x.grain !== 'page') return { ok: false };
@@ -566,7 +601,7 @@ export const ACK_CODES = Object.freeze({
   'outside-lock': 'הסרטון מחוץ לנעילה שהמכשיר נמצא בה',
   'no-folder': 'התיקייה לא נמצאה במכשיר',
   'no-site': 'האתר לא ברשימה המאושרת של הפרופיל במכשיר',
-  // a PAGE lock (v1.2.2): the child is not on a page of the chosen site when the lock arrives
+  // a PAGE lock (v1.3.0): the child is not on a page of the chosen site when the lock arrives
   'no-page': 'הילד לא נמצא עכשיו בדף של האתר הזה במכשיר',
   native: 'לא נתמך במכשיר הזה',
   // the overt peek (v1.3.0): every refusal the tablet can give a start, in the order it judges
@@ -1115,7 +1150,7 @@ export function containPlan(want, serverNow) {
   const plan = { kind: 'set', mode: want.x.mode, folderId: want.x.folderId || null, remainingMs, forever };
   if (want.x.mode === 'site') {
     plan.siteId = want.x.siteId;
-    // a want from before v1.2.2 has no grain: the whole site, as it always was (no key is added for it)
+    // a want from before v1.3.0 has no grain: the whole site, as it always was (no key is added for it)
     if (want.x.grain === 'page') plan.grain = 'page';
   }
   return plan;
@@ -1128,7 +1163,7 @@ export const SITE_ID_RE = /^sc:[0-9a-f]{8}$/;
 export const SITE_LOCK_FROM = '1.2.1';
 
 /** The first app version that can lock a child to the PAGE they are on (the `page` grain of a site lock). */
-export const PAGE_LOCK_FROM = '1.2.2';
+export const PAGE_LOCK_FROM = '1.3.0';
 
 function semver(s) {
   const m = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:[-+].*)?$/.exec(typeof s === 'string' ? s.trim() : '');
@@ -1145,7 +1180,7 @@ export function siteLockSupported(appVersion) {
 }
 
 /**
- * May a PAGE lock be sent to a tablet on this app version? Before 1.2.2 the tablet reads a site lock
+ * May a PAGE lock be sent to a tablet on this app version? Before 1.3.0 the tablet reads a site lock
  * without its grain, so a page request would lock the WHOLE site and be acknowledged as done. The
  * phone therefore disables the page button below PAGE_LOCK_FROM, and for an unknown version too.
  */

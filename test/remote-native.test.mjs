@@ -34,7 +34,11 @@ const JAVA = 'android/app/src/main/java/com/assaf/kidsplayer/';
 const PAIRS = [
   [JAVA + 'KidsNativePlugin.java', 'native-reference/KidsNativePlugin.java'],
   [JAVA + 'MainActivity.java', 'native-reference/MainActivity.java'],
-  ['android/app/src/main/AndroidManifest.xml', 'native-reference/AndroidManifest.xml']
+  ['android/app/src/main/AndroidManifest.xml', 'native-reference/AndroidManifest.xml'],
+  // v1.3.0: the two files the permanent service and the blank-page viewer changed. Both were unpinned
+  // (native-reference/KidsWebPlugin.java still carried the timer pause); now every such file is pinned.
+  [JAVA + 'KidsWebPlugin.java', 'native-reference/KidsWebPlugin.java'],
+  [JAVA + 'RemoteControlService.java', 'native-reference/RemoteControlService.java']
 ];
 const PLUGIN_COPIES = PAIRS[0];
 const ACTIVITY_COPIES = PAIRS[1];
@@ -858,15 +862,15 @@ test('the overt peek reads the camera and microphone grants and asks for neither
   }
 });
 
-test('both manifests declare the TTS and camera-app <queries> actions, nothing else, and exactly TWELVE permissions (six from v1.2.0, the overt peek\'s three, Phase 2\'s two location grants and the wake\'s full-screen grant from v1.3.0)', () => {
+test('both manifests declare the TTS and camera-app <queries> actions, nothing else, and exactly THIRTEEN permissions (six from v1.2.0, the overt peek\'s three, Phase 2\'s two location grants, the wake\'s full-screen grant and the permanent service\'s specialUse grant from v1.3.0)', () => {
   // the overt peek's three are the ONLY additions since v1.2.0, and they are named here so that a
   // fourth can never slip in beside them unreviewed (docs/REMOTE_CONTROL.md §14.2)
   // v1.3.0 Phase 2 (docs/REMOTE_CONTROL.md §14.3) DELIBERATELY added ACCESS_COARSE_LOCATION and
   // ACCESS_FINE_LOCATION for the on-demand location read (foreground only: no BACKGROUND grant).
   // The wake's notification rides on POST_NOTIFICATIONS, declared since v1.0.63; its full-screen
   // intent needs USE_FULL_SCREEN_INTENT on Android 14+ (a special app access the user allows).
-  const TWELVE = ['ACCESS_COARSE_LOCATION', 'ACCESS_FINE_LOCATION', 'CAMERA', 'FOREGROUND_SERVICE',
-    'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'INTERNET', 'MODIFY_AUDIO_SETTINGS',
+  const THIRTEEN = ['ACCESS_COARSE_LOCATION', 'ACCESS_FINE_LOCATION', 'CAMERA', 'FOREGROUND_SERVICE',
+    'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'FOREGROUND_SERVICE_SPECIAL_USE', 'INTERNET', 'MODIFY_AUDIO_SETTINGS',
     'POST_NOTIFICATIONS', 'RECORD_AUDIO', 'REORDER_TASKS', 'REQUEST_INSTALL_PACKAGES',
     'USE_FULL_SCREEN_INTENT'];
   for (const { f, xml } of manifests) {
@@ -897,11 +901,11 @@ test('both manifests declare the TTS and camera-app <queries> actions, nothing e
     assert.equal(blocks.length, 1, `${f}: a second <queries> element appeared`);
     assert.equal(blocks[0].replace(ENTRY, '').replace(/<\/?queries>|\s/g, ''), '',
       `${f}: <queries> holds something besides its two actions`);
-    // …the permissions are the TWELVE named above, and no more: a permission is the one thing this
+    // …the permissions are the THIRTEEN named above, and no more: a permission is the one thing this
     // feature may not add without a review. \b also catches <uses-permission-sdk-23>.
     const names = (xml.match(/<uses-permission\b[^>]*>/g) || [])
       .map((tag) => (/android:name="android\.permission\.([A-Z_]+)"/.exec(tag) || [])[1] || tag).sort();
-    assert.deepEqual(names, TWELVE,
+    assert.deepEqual(names, THIRTEEN,
       `${f}: the declared permissions changed — only a review may add one (docs/REMOTE_CONTROL.md §14.2)`);
   }
   // …and the plugin asks Capacitor for nothing new either
@@ -1114,5 +1118,119 @@ test('the native read is bounded at the JS LOC_NATIVE_TIMEOUT_MS, well under the
     const m = plug.match(/private static final long LOC_TIMEOUT_MS = ([\d_]+)L;/);
     assert.ok(m, `${f}: LOC_TIMEOUT_MS not found`);
     assert.equal(Number(m[1].replace(/_/g, '')), LOC_NATIVE_TIMEOUT_MS, `${f}: the native wait is not the JS bound`);
+  }
+});
+
+/* ---------------- the permanent service (v1.3.0, docs/REMOTE_CONTROL.md §8.2) ---------------- */
+
+test('the permanent service is declared ONCE: specialUse, not exported, its subtype named, its permission declared, and no boot receiver', () => {
+  for (const { f, xml } of manifests) {
+    const decl = xml.match(/<service\b[^>]*android:name="\.RemoteControlService"[\s\S]*?<\/service>/g) || [];
+    assert.equal(decl.length, 1, `${f}: the RemoteControlService declaration is missing or doubled`);
+    assert.match(decl[0], /android:foregroundServiceType="specialUse"/,
+      `${f}: the service must declare specialUse — Android 14 refuses a foreground start without a type`);
+    assert.match(decl[0], /android:exported="false"/, `${f}: the service must not be exported`);
+    assert.match(decl[0], /<property\s+android:name="android\.app\.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\s+android:value="[^"]+"\s*\/>/,
+      `${f}: the specialUse subtype is missing — Android 14 refuses the service`);
+    assert.match(xml, /<uses-permission android:name="android\.permission\.FOREGROUND_SERVICE_SPECIAL_USE" \/>/,
+      `${f}: the specialUse permission is missing`);
+    assert.doesNotMatch(xml, /BOOT_COMPLETED/,
+      `${f}: a boot receiver — the silent verbs wait for the app after a reboot, by design`);
+  }
+});
+
+test('the wake notification alerts once per wake: a re-post while it is up is silent, so a second press does not sound again (F5)', () => {
+  const src = stripComments(read(JAVA + 'RemoteControlService.java'));
+  assert.match(method(src, 'static void postWake(', 'RemoteControlService.java'), /\.setOnlyAlertOnce\(true\)/,
+    'every wake re-posts the same notification with its alert on: a second press would sound again');
+});
+
+test('RemoteControlService: a foreground start names its type on API 34+, it is never sticky, a swipe and a destroy both take it down, and its notification opens nothing', () => {
+  const src = stripComments(read(JAVA + 'RemoteControlService.java'));
+  assert.doesNotMatch(src, /\bSTART_STICKY\b/, 'the service is never sticky: a dead one is not brought back without the screen');
+  assert.match(method(src, 'public int onStartCommand(', 'RemoteControlService.java'), /return START_NOT_STICKY;/);
+  assert.match(method(src, 'private void startForegroundCompat(', 'RemoteControlService.java'),
+    /SDK_INT >= 34[\s\S]*?FOREGROUND_SERVICE_TYPE_SPECIAL_USE/, 'API 34+ must name the specialUse type');
+  for (const sig of ['public void onTaskRemoved(', 'public void onDestroy(']) {
+    const body = method(src, sig, 'RemoteControlService.java');
+    assert.match(body, /removeCallbacks\(beat\)/, `${sig}: the heartbeat must stop`);
+    assert.match(body, /stopForegroundCompat\(\)/, `${sig}: the notification must come down`);
+  }
+  assert.match(method(src, 'public void onTaskRemoved(', 'RemoteControlService.java'), /stopSelf\(\)/,
+    'a swipe from recents ends the service — the zombie rule (v1.0.97)');
+  const notif = method(src, 'private Notification buildNotification(', 'RemoteControlService.java');
+  assert.doesNotMatch(notif, /setContentIntent|setContentAction|setDeleteIntent|setFullScreenIntent|setSound|setVibrate/,
+    'the ongoing notification opens nothing and makes no sound: a tap must not open the app (the containment rule)');
+  assert.match(notif, /setContentTitle\("שליטה מרחוק פעילה"\)/, 'the title is the whole notification');
+  assert.doesNotMatch(notif, /setContentText\(/, 'no status line (decided 26.12)');
+  const chan = method(src, 'private void ensureChannel(', 'RemoteControlService.java');
+  assert.match(chan, /IMPORTANCE_LOW/, 'a silent channel');
+  assert.match(chan, /setSound\(null, null\)/, 'no sound');
+  assert.match(chan, /enableVibration\(false\)/, 'no vibration');
+  assert.match(src, /BEAT_MS = 25_000L/, 'the heartbeat period is pinned, inside the 50 s online window');
+});
+
+test('the wake is ONE notification: the same channel and id as KidsMessagingService, and its only intent opens MainActivity', () => {
+  const svc = stripComments(read(JAVA + 'RemoteControlService.java'));
+  const fcm = stripComments(read(JAVA + 'KidsMessagingService.java'));
+  assert.match(svc, /WAKE_CHANNEL_ID = "kp_wake"/);
+  assert.match(fcm, /CHANNEL = "kp_wake"/, 'the FCM wake and this one share ONE channel');
+  assert.match(svc, /WAKE_NOTIFICATION_ID = 7301/);
+  assert.match(fcm, /NOTIFY_ID = 7301/, 'and ONE id: one wake replaces the other');
+  const wake = method(svc, 'static void postWake(', 'RemoteControlService.java');
+  assert.match(wake, /new Intent\(ctx, MainActivity\.class\)/, 'the wake opens MainActivity');
+  assert.doesNotMatch(wake, /new Intent\((?!ctx, MainActivity\.class\))/, 'and no other intent');
+  assert.match(wake, /setFullScreenIntent\(pi, true\)/);
+  assert.match(wake, /FLAG_IMMUTABLE/, 'an immutable PendingIntent');
+});
+
+test('MainActivity stops the permanent service on destroy, UNCONDITIONALLY (the engine dies with its WebView), and before super.onDestroy()', () => {
+  for (const { f, main } of activities) {
+    const body = method(main, 'public void onDestroy(', f);
+    const at = body.search(/try\s*\{\s*stopService\(new Intent\(this, RemoteControlService\.class\)\);\s*\}\s*catch\s*\(Throwable \w+\)\s*\{\s*\}/);
+    assert.ok(at >= 0, `${f}: the service stop is gone, or is no longer a bare try of its own`);
+    assert.equal(depthAt(body, at), 1, `${f}: the stop sits inside a branch — behind a condition it would survive the destroy that needs it`);
+    assert.ok(ownStatement(body, at), `${f}: something stands in front of the stop`);
+    assert.ok(at < body.indexOf('super.onDestroy()'), `${f}: the stop must run before super.onDestroy()`);
+  }
+});
+
+test('KidsNativePlugin: the service starts as a FOREGROUND start that answers whether it held, stops from anywhere, and the beat reaches JS through the one instance', () => {
+  for (const { f, plug } of plugins) {
+    const start = method(plug, 'public void startRemoteService(', f);
+    assert.match(start, /SDK_INT >= 26\)\s*a\.startForegroundService\(i\);/, `${f}: the start must be a foreground start on API 26+`);
+    assert.match(start, /catch \(Throwable \w+\)/, `${f}: a refused start is caught — it must never crash the app`);
+    assert.match(start, /o\.put\("started", started\);/, `${f}: the answer must say whether the start held`);
+    assert.match(method(plug, 'public void stopRemoteService(', f), /stopService\(new Intent\(c, RemoteControlService\.class\)\)/,
+      `${f}: the stop is not reachable`);
+    assert.match(method(plug, 'public void remoteWake(', f), /RemoteControlService\.postWake\(getContext\(\)\)/, `${f}: the wake does not post`);
+    const beat = method(plug, 'static void emitRemoteBeat(', f);
+    assert.match(beat, /KidsNativePlugin p = instance;/, `${f}: the beat must reach the one instance`);
+    assert.match(beat, /p\.notifyListeners\("remoteBeat", new JSObject\(\)\)/, `${f}: the beat is one plain event, with no retained backlog`);
+  }
+});
+
+test('KidsWebPlugin: the viewer leaves the screen as a BLANK page (no pauseTimers, fullscreen left first, the address kept, the same page reopened, the history cleared)', () => {
+  const src = stripComments(read(JAVA + 'KidsWebPlugin.java'));
+  assert.doesNotMatch(src, /\b(?:pauseTimers|resumeTimers)\b/,
+    'WebView.pauseTimers() is process-wide: it would freeze the engine the permanent service keeps alive');
+  const back = method(src, 'private void blankForBackground(', 'KidsWebPlugin.java');
+  inOrder('KidsWebPlugin.java', back, [
+    ['the fullscreen is left first', 'exitFullscreen();', 1],
+    ['the address is kept', 'pausedUrl = (url', 2],
+    ['the view is paused', 'web.onPause();', 2],
+    ['the page goes blank', 'web.loadUrl("about:blank");', 2]
+  ], 'the blank page replaces the timer pause');
+  assert.match(method(src, 'static void onActivityPause(', 'KidsWebPlugin.java'), /instance\.blankForBackground\(\);/,
+    'the pause blanks the viewer');
+  assert.match(method(src, 'static void onActivityResume(', 'KidsWebPlugin.java'), /instance\.web\.onResume\(\);\s*instance\.reopenAfterBlank\(\);/,
+    'the resume reopens the same page, after the view is back');
+  assert.match(method(src, 'private void reopenAfterBlank(', 'KidsWebPlugin.java'), /if \(!parentMode && !allowed\(Uri\.parse\(url\)\)\) return;/,
+    'a site the parent has since taken away stays away: only parent mode reopens unrestricted');
+  assert.match(src, /if \(restoreAfterBlank && url != null && !url\.startsWith\("about:"\)\) \{\s*restoreAfterBlank = false;\s*view\.clearHistory\(\);/,
+    'the reopened page is the history\'s only entry: the blank page is not one Back press away');
+  const forced = method(src, 'private void forceClose(', 'KidsWebPlugin.java');
+  for (const reset of ['blanked = false;', 'pausedUrl = "";', 'restoreAfterBlank = false;']) {
+    assert.ok(forced.includes(reset), `forceClose must reset the blank-page state: ${reset}`);
   }
 });

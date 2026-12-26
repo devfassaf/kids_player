@@ -32,7 +32,7 @@ import {
   makeAck, readAck, makeDeviceRecord, readDeviceRecord, makeStatus, readStatus, deviceOnline,
   readDedupConfig, commandVerdict, noteCommand, noteResult, failureCode, wantVerdict, nextWantStamp, lockPlan,
   containPlan, statusPublishPlan, backoffMs, transportMode, applyDbEvent, auditPush, outboxPut,
-  outboxDrop, readOutbox, isWantName, isWantEnding
+  outboxDrop, readOutbox, isWantName, isWantEnding, screenPlan
 } from './remotelogic.js';
 import * as remotecrypto from './remotecrypto.js';
 
@@ -43,6 +43,10 @@ export const TICK_MS = 2000;
 /** A sent command with no receipt this long after its life ended reads "no answer". */
 const ACK_GRACE_MS = 4000;
 const OUTBOX_RETRY_MS = 10 * 1000;
+/** A command waiting for the screen is looked at again this often, so that its life can run out here. */
+const DEFER_RECHECK_MS = 5 * 1000;
+/** How many woken command ids are remembered (one wake per id) before the set is emptied. */
+const WAKE_MEMORY = 64;
 /** A device that could not announce itself (it woke before the Wi-Fi did) tries again this often. */
 const HELLO_RETRY_MS = 10 * 1000;
 const ACK_PRUNE_AGE_MS = 10 * 60 * 1000;
@@ -130,6 +134,8 @@ export function createRemote(deps = {}) {
     runCommand = async () => ({ ok: false, code: 'unsupported' }),
     applyWant = async () => ({ ok: false, code: 'unsupported' }),
     onChange = () => {},
+    // v1.3.0: the app is woken for a command that waits for the screen — once per command id
+    wakeScreen = () => {},
     cryptoApi = remotecrypto,
     env = {}
   } = deps;
@@ -176,6 +182,7 @@ export function createRemote(deps = {}) {
   let lease = null;
   let leaseNonce = '';
   let wantNonce = {};
+  let wantDeferred = {}; // name -> the nonce of a want left waiting for the screen (v1.3.0): the tick does not re-read it
   let handledLocal = new Set();
   let junkKeys = new Set();  // inbox nodes known to be noise, still waiting to be deleted
   let inboxRun = { running: false, dirty: false };
@@ -206,6 +213,13 @@ export function createRemote(deps = {}) {
   let leasedAt = {};
   let lastLeaseAt = 0;
   let lastOutboxAt = 0;
+  // v1.3.0 — the SCREEN, apart from the connection: a permanent device keeps its connection with
+  // the screen dark. Off the screen a command that needs it WAITS in the mailbox (screenPlan) and
+  // the app is woken once for it; deferredKeys are the commands waiting now.
+  let screenOn = true;
+  let deferredKeys = new Set();
+  let deferredTriedAt = 0;
+  const wokenKeys = new Set();
   let sent = [];
   let wantsOut = {};
   const wantLanes = new Map(); // "device/name" → the tail of that node's write queue
@@ -682,7 +696,8 @@ export function createRemote(deps = {}) {
 
   /**
    * Publish this device's status — or not. A device nobody is watching writes NOTHING
-   * (remotelogic.statusPublishPlan): the status is not even built. `force` is the pair of
+   * (remotelogic.statusPublishPlan): the status is not even built. The one exception is beat(),
+   * the permanent service's heartbeat (v1.3.0), which writes on the native clock. `force` is the pair of
    * writes every session makes (came forward / went back); `nudge` is "the watcher is
    * waiting for this" (a command just ran) and skips the throttle while a lease is live.
    */
@@ -816,14 +831,21 @@ export function createRemote(deps = {}) {
    * going to look at again read as "waiting".
    */
   const wantUnread = (wants, name) => hasOwn(wants, name) && isObj(wants[name]) && wantNonce[name] !== wants[name].n;
+  // A want left waiting for the screen is not waiting for the tick either: the screen coming on runs the pass
+  // (setScreen), and the want's own life runs out in the verdict below, so nothing re-checks it on a timer (F3).
+  // Only the COMMANDS that wait are re-checked on the tick (deferredKeys).
   const wantWaiting = () => {
     const wants = inbox ? (inbox.tree() || {}).want : null;
-    return isObj(wants) && Object.keys(WANTS).some((name) => wantUnread(wants, name));
+    return isObj(wants) && Object.keys(WANTS).some((name) => wantUnread(wants, name) && wantDeferred[name] !== wants[name].n);
   };
 
   async function processInbox() {
     const g = gen;
     const box = inbox;
+    // the commands that wait for the screen are counted again by THIS pass (the tick re-runs it while any
+    // waits: deferredDue). Reset BEFORE the first early return: a pass that ends at once (no family, no clock
+    // measured yet) must not leave a stale key that keeps the tick running a pass that does nothing (F6).
+    deferredKeys = new Set();
     if (!fam || !box) return;
     const home = st.fam;
     const role = st.role;
@@ -873,6 +895,15 @@ export function createRemote(deps = {}) {
       // a stamp ahead of our clock is NOT consumed: it stays unread (wantWaiting), so the
       // tick runs this pass again until the clock reaches it, or a newer request takes its place
       if (verdict === 'future') continue;
+      // THE SCREEN RULE FOR WANTS (v1.3.0, R11, docs/REMOTE_CONTROL.md §8.2): a lock or a containment is UI,
+      // so it waits for the screen like a command does, and the app is woken once for it. The want stays
+      // UNREAD (not consumed): the pass the screen coming on starts runs it, and its own life still runs out
+      // in the verdict above. The ceiling and the dimming are the device's own and apply at once (SILENT_VERBS).
+      if (verdict === 'apply' && screenPlan({ type: name, screenOn }) === 'wait') {
+        wantDeferred[name] = envelope.n;
+        wakeOnce(`want:${name}:${envelope.n}`);
+        continue;
+      }
       wantNonce[name] = envelope.n;
       if (verdict !== 'apply') continue;
       const plan = name === 'lock' ? lockPlan(want, now)
@@ -982,6 +1013,17 @@ export function createRemote(deps = {}) {
         // refused here: it is remembered and answered like any judged command, and nothing runs. A verdict
         // that already says "not now" (expired, a repeat, a stamp ahead of the clock) keeps its own word.
         const phoneRefuses = role !== 'controlled' && cmd.t !== 'call';
+        // THE SCREEN RULE (v1.3.0, R11, docs/REMOTE_CONTROL.md §8.2). A fresh command that needs the screen
+        // is not judged, remembered or answered while the app is off it: it stays in the mailbox, the app
+        // is woken ONCE for it, and the pass after setScreen(true) runs it. Its life still runs out — a
+        // pass that finds it expired answers it like any other. Presses that wait together meet the
+        // same-press window on the way out, exactly as they would online.
+        if (verdict.run && !phoneRefuses && screenPlan({ type: cmd.t, screenOn }) === 'wait') {
+          handledLocal.delete(key); // not handled: the next pass decrypts and judges it again
+          deferredKeys.add(key);
+          wakeOnce(key);
+          continue;
+        }
         const noted = noteCommand(home, { cmd, cmdId: key, serverNow: now, ran: verdict.run && !phoneRefuses, future: verdict.reason === 'future' });
         home.seen = noted.seen;
         home.recent = noted.recent;
@@ -1262,7 +1304,10 @@ export function createRemote(deps = {}) {
     if (tickTimer !== null) { clearT(tickTimer); tickTimer = null; }
     if (inbox) { inbox.stop(); inbox = null; }
     if (pub) { pub.stop(); pub = null; }
-    lease = null; leaseNonce = ''; wantNonce = {}; handledLocal = new Set(); junkKeys = new Set();
+    lease = null; leaseNonce = ''; wantNonce = {}; wantDeferred = {}; handledLocal = new Set(); junkKeys = new Set();
+    // a command that waited for the screen is not waited for across a teardown: the tick must not keep
+    // re-running a pass for a session that has ended (F6)
+    deferredKeys = new Set(); deferredTriedAt = 0;
     owed = new Map(); owedTriedAt = 0;
     view = emptyView();
     leasedAt = {};
@@ -1428,6 +1473,37 @@ export function createRemote(deps = {}) {
     if (goodbye) await publishStatus({ force: true });
   }
 
+  /**
+   * The app came to the screen, or left it (v1.3.0). The CONNECTION is setForeground's business: a
+   * permanent device keeps it with the screen dark. Off the screen, a command that needs the screen
+   * waits (screenPlan); on it, the waiting ones are judged at once. Nothing is sent or written here.
+   */
+  function setScreen(on) {
+    on = on === true;
+    if (on === screenOn) return;
+    screenOn = on;
+    wokenKeys.clear();
+    notify('state');
+    if (on && inbox && phase === 'ready' && foreground && fam) coalesce(inboxRun, processInbox);
+  }
+
+  /** The app is woken for a command that waits for the screen — ONCE per command id. */
+  function wakeOnce(key) {
+    if (wokenKeys.has(key)) return;
+    if (wokenKeys.size >= WAKE_MEMORY) wokenKeys.clear();
+    wokenKeys.add(key);
+    try { Promise.resolve(wakeScreen(key)).catch(() => {}); } catch { /* a wake never throws */ }
+  }
+
+  /**
+   * The permanent service's heartbeat (v1.3.0): a status write on the NATIVE clock, so that the
+   * watchers keep seeing this device while its screen is dark — a WebView's own timers may be
+   * throttled by the system off the screen (a 2 s tick can become a minute).
+   */
+  function beat() {
+    if (phase === 'ready' && foreground && fam) publishStatus({ force: true });
+  }
+
   /** Re-read the family key and the dedup windows (after a Drive pull, or a settings
    *  change on this device). Restarts on a key change. → changed? Calls are serialized. */
   function refreshKey() {
@@ -1475,7 +1551,9 @@ export function createRemote(deps = {}) {
     if (pub) pub.tick(now);
     // another look at the inbox without waiting for it to change: noise still to delete,
     // a request waiting for the clock to reach its stamp, a receipt the network refused
-    if (inbox && (junkKeys.size || wantWaiting() || (owed.size && now - owedTriedAt >= OUTBOX_RETRY_MS))) coalesce(inboxRun, processInbox);
+    const deferredDue = deferredKeys.size > 0 && now - deferredTriedAt >= DEFER_RECHECK_MS;
+    if (deferredDue) deferredTriedAt = now;
+    if (inbox && (junkKeys.size || wantWaiting() || deferredDue || (owed.size && now - owedTriedAt >= OUTBOX_RETRY_MS))) coalesce(inboxRun, processInbox);
     if (!helloDone && now - helloTriedAt >= HELLO_RETRY_MS) hello();
     publishStatus();
     if (watching && now - lastLeaseAt >= LEASE_REFRESH_MS) writeLeases();
@@ -1693,7 +1771,7 @@ export function createRemote(deps = {}) {
     // request whose handler was stopped UNDER was opened and never recorded: it must read as unopened if
     // this device is a child's again, or the phone that asked would read "sent" for ever. (Commands need
     // nothing here: what was run is on disk, and what is owed is read back from there.)
-    if (next === 'parent') { lease = null; leaseNonce = ''; wantNonce = {}; }
+    if (next === 'parent') { lease = null; leaseNonce = ''; wantNonce = {}; wantDeferred = {}; }
     if (phase === 'ready' && foreground) {
       // A parent's phone KEEPS its inbox: a call can ring it (processInbox obeys nothing else there). A pass
       // in flight sees the role change and stops (processInbox: alive()) — and what it left in the inbox is
@@ -1786,7 +1864,7 @@ export function createRemote(deps = {}) {
 
   function state() {
     return {
-      phase, link, foreground, watching,
+      phase, link, foreground, watching, screen: screenOn,
       deviceId: st ? st.deviceId : null,
       role: st ? st.role : 'controlled',
       name: st ? displayName() : '',
@@ -1958,7 +2036,7 @@ export function createRemote(deps = {}) {
   }
 
   return {
-    init, setForeground, refreshKey, tick, touch,
+    init, setForeground, setScreen, beat, refreshKey, tick, touch,
     watch, unwatch, listDevices, readDevicesOnce, send, setWant, wantInfo, noteWant, forget, wipeFamily,
     setRole, setName, diagnose, state,
     sigPut, sigGet, sigRemove, clipSeal, clipOpen, awaitAck, pollAck, noteAudit,

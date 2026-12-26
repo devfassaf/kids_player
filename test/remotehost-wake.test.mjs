@@ -100,10 +100,13 @@ const waited = () => sleeps.reduce((a, b) => a + b, 0);
 
 let freshHost = null;
 let skewedHost = null;
+// The process is leaving: remoteQuit() releases every connection. remoteForeground(false) is not
+// enough any more — a device whose permanent service is wanted (v1.3.0) keeps its connection with
+// the screen dark, so its streams and timers would keep node alive after the last test.
 after(async () => {
   for (const h of [host, freshHost, skewedHost]) {
     if (!h) continue;
-    try { await h.remoteForeground(false); } catch { /* never throws by contract */ }
+    try { await h.remoteQuit(); } catch { /* never throws by contract */ }
   }
 });
 
@@ -316,6 +319,57 @@ test('a wake is SIGNED with the engine\'s server time once this phone has measur
   assert.ok(Math.abs(body.ts - Date.now()) > 200000, 'signed with the phone clock');
   await host.writeRemoteDbUrl(BASE);
 });
+
+// The permanent service's native side (v1.3.0, docs/REMOTE_CONTROL.md §8.2), for the two tests below ONLY: every
+// start and stop is counted, and a start can be refused on demand. Each test installs it and removes it again, so
+// no other test in this file sees a native service it did not ask for.
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+async function untilCount(get, want, what, ms = 6000) {
+  const end = Date.now() + ms;
+  while (get() !== want) {
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+    await sleepMs(5);
+  }
+}
+function withNativeService(fn) {
+  // The other instances of this file share the platform's native bridge (platform.js is ONE module). Their screens
+  // go dark FIRST, so that only the host under test asks the service: the skewed instance's screen was left on by an
+  // earlier test, and its own engine's state changes were counted here as starts.
+  const others = [freshHost, skewedHost].filter(Boolean);
+  return Promise.all(others.map((h) => h.remoteForeground(false))).then(() => {
+    const service = { starts: 0, stops: 0, refuse: false };
+    const plugins = globalThis.window.Capacitor.Plugins;
+    plugins.KidsNative = {
+      startRemoteService: async () => { service.starts++; return { started: !service.refuse }; },
+      stopRemoteService: async () => { service.stops++; }
+    };
+    return Promise.resolve(fn(service)).finally(() => { delete plugins.KidsNative; });
+  });
+}
+
+test('a rebuild for ANOTHER address while the permanent service runs does not stop it (F1)', { timeout: 30000 }, () => withNativeService(async (service) => {
+  await host.remoteForeground(true);                       // the screen comes on: the service is asked for, and started
+  await untilCount(() => service.starts, 1, 'the service started from the screen');
+  await host.remoteForeground(false);                      // the screen goes dark: a running service is kept
+  assert.equal(service.stops, 0, 'the dark screen did not stop it');
+  const moved = await host.writeRemoteDbUrl(BASE_FRESH);   // the family's address changes: the engine is REBUILT
+  assert.equal(moved.ok, true, 'the new address was accepted');
+  await sleepMs(100);
+  assert.equal(service.stops, 0, 'the rebuild did not stop the running service: a half-built engine is no verdict (F1)');
+  assert.equal(service.starts, 1, 'and the service was not asked for again from the dark screen');
+  assert.equal(host.remoteNow().state().foreground, true, 'the rebuilt engine keeps its connection, the service running');
+  await host.writeRemoteDbUrl(BASE);                       // back to the family's own database
+}));
+
+test('a start the native side REFUSES keeps no connection behind the dark screen: only a RUNNING service holds one (F4)', { timeout: 30000 }, () => withNativeService(async (service) => {
+  service.refuse = true;
+  await host.remoteForeground(true);                       // asked, and refused: no service runs
+  await untilCount(() => service.starts, 1, 'the start was asked');
+  await sleepMs(50);
+  assert.equal(host.remoteNow().state().foreground, true, 'with the screen on the connection is kept, service or not');
+  await host.remoteForeground(false);                      // dark: nothing runs, so nothing holds the connection
+  assert.equal(host.remoteNow().state().foreground, false, 'a refused service holds no connection behind the dark screen');
+}));
 
 test('app.js gives the wake hook a log: a wake\'s outcome, and a command held for it, is shown to the parent', async () => {
   const { readFileSync } = await import('node:fs');

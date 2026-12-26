@@ -154,7 +154,7 @@ first service, and until v1.3.0 its only one: a mediaPlayback foreground service
 when the app is backgrounded. It runs only while a parent has turned the per-profile
 `bgPlay` setting on, knows nothing about folders or gifts — every playback decision stays
 in JS — and its notification deliberately carries NO content intent, because tapping it
-open would be a way out of a containment lock).
+open would be a way out of a containment lock). `RemoteControlService.java` (v1.3.0 — the permanent service, REMOTE_CONTROL.md §8.2): a `specialUse` foreground service that keeps a controlled tablet's remote-control connection open with the screen off. `remotehost.syncService` starts it only from the foreground and stops it (`remoteQuit` and `MainActivity.onDestroy` stop it too); its notification is silent, low-importance and has no content or full-screen intent; a 25-second native beat calls `KidsNativePlugin.emitRemoteBeat` → `remoteBeat` → `engine.beat()`. It is `START_NOT_STICKY` and has no boot receiver. The same file's `postWake` posts the screen rule's wake (channel `kp_wake`, called by `KidsNativePlugin.remoteWake`); the FCM relay's wake is `KidsMessagingService`. `KidsNativePlugin` gained `startRemoteService` / `stopRemoteService` / `remoteWake` for it.
 `release/android-release.gradle` = versioning + signing + play-services dep + `.dev` debug suffix.
 
 ## IndexedDB schema (`kidsplayer` v3)

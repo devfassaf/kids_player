@@ -66,8 +66,10 @@ Control is **per device, not per profile**: two tablets may show the same child,
 - **The database is a mailbox, not an authority.** It has no accounts. Its rules admit
   any well-formed write under any 64-hex address (§5). What a message *means* is decided
   only by the device that opens it with the key.
-- **Foreground only (Phase 1).** A tablet listens while the app is on screen; the
-  connection is closed when the app goes to the background and reopened when it returns.
+- **Foreground only, unless the permanent service runs (Phase 1; v1.3.0, §8.2).** A tablet listens
+  while the app is on screen; the connection is closed when the app goes to the background and reopened
+  when it returns. A controlled tablet also runs a native foreground service, `RemoteControlService`,
+  that keeps its connection open with the screen off, so a command arrives without anyone opening the app.
 
 ### 3.1 Why not "Sign in with Google → Firebase Auth"
 
@@ -280,7 +282,7 @@ under `www/js` **outside `peek.js`** (the one module the guard admits; the video
 connection is built there too, by `createCallMedia`), and the manifest pin: CAMERA, RECORD_AUDIO
 and MODIFY_AUDIO_SETTINGS are declared for `peek.js`, CAMERA also gates the parent's camera-app
 button (§7.1), ACCESS_FINE_LOCATION and ACCESS_COARSE_LOCATION serve the native location read,
-and USE_FULL_SCREEN_INTENT serves the wake; the **twelve** permissions are named one by one. So
+and USE_FULL_SCREEN_INTENT serves the wake; the **thirteen** permissions are named one by one. So
 the app's own code opens a lens or a microphone from one file only, and only behind an on-device
 switch.
 
@@ -404,7 +406,8 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   still on the wire has landed, so nothing it wrote a moment earlier is left behind.
   What the engine saves on the device names no path, no answer text and no other device:
   ids, stamps, codes and a 16-hex tag of the address — never key material.
-- **A tablet nobody is watching writes nothing.** While the remote tab is open on a
+- **A tablet nobody is watching writes nothing — except its 25-second beat under the permanent service (§8.2).**
+  While the remote tab is open on a
   phone, the phone refreshes a 75-second **lease** on every controlled device every 30
   seconds. A leased tablet publishes its status when it changes (at most every 2 s) and
   at least every 20 s; "connected now" = a foreground status younger than 50 s. When the
@@ -720,7 +723,7 @@ Built in v1.3.0; not yet run on a device (TESTING.md, "Overt peek (v1.3.0)").
 | Want | Value | On the tablet |
 |---|---|---|
 | `lock` | `on`, `afterMs` (0–12 h), `durationMs` (0 = until released), `tablet` | "N more minutes, then rest": a countdown chip, then the app's own rest screen. `tablet: true` also asks Android to pin the screen (best effort) |
-| `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs`, `grain` (site only: `page` = the page the child is on when the lock arrives, named by the tablet; absent = the whole site) | the app's own padlock: held in the app, in one folder, on one approved website, or on the page the child is on (v1.2.1, §8.1; `grain` v1.2.2) |
+| `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs`, `grain` (site only: `page` = the page the child is on when the lock arrives, named by the tablet; absent = the whole site) | the app's own padlock: held in the app, in one folder, on one approved website, or on the page the child is on (v1.2.1, §8.1; `grain` v1.3.0) |
 | `volmax` | `max` 0–100, `lockKeys` | a ceiling on the media volume; optionally the volume buttons do nothing (the level is held where it is). A percent maps DOWN to the device's own steps and a positive one never to silence; what the phone is shown never reads above the ceiling. On a fixed-volume device (a TV box behind a television) a real ceiling **and a button lock** are refused ("not supported") rather than stored — the system handles those keys there; removing a limit always works |
 | `dim` | `pct` 0–100 (0 = off) | the app window's brightness, never below 5% — below that a tablet looks switched off, and a child who cannot see the screen cannot be shown why |
 
@@ -787,7 +790,7 @@ the app and folder locks, with `mode: 'site'`. Four decisions, taken with the us
   that skips the approval the list already records. The tablet resolves the id against its OWN
   rows for the active profile and is the authority: a row it does not hold, a row that is not
   `https`, or a site with no allowed rule is refused `no-site` before anything is written.
-- **The whole site unless the page is asked for (v1.2.2).** The phone sends a grain only for a PAGE
+- **The whole site unless the page is asked for (v1.3.0).** The phone sends a grain only for a PAGE
   lock (`grain: 'page'`). Without one the grain is `host`, the whole site, exactly as in 1.2.1. The
   page is named by the TABLET, the only device that can see it: see *Page lock* below.
 - **It replaces an app or folder lock on the same profile.** One containment slot per profile, as
@@ -799,7 +802,7 @@ the app and folder locks, with `mode: 'site'`. Four decisions, taken with the us
 `SITE_LOCK_FROM` (1.2.1), or when the version is unknown, the button and the picker are disabled
 and a note says why. It never sends a lock that an older tablet would ignore.
 
-**Page lock (v1.2.2).** The phone's site section has a second button, "נעילה לדף שהילד נמצא בו". It
+**Page lock (v1.3.0).** The phone's site section has a second button, "נעילה לדף שהילד נמצא בו". It
 sends the same want with `grain: 'page'`. The tablet names the page, because the phone cannot see it:
 the native viewer reports the URL it tracks (`KidsWeb.currentUrl`, the URL its history hooks keep), or
 an empty answer when no viewer is open. The page must lie on the chosen approved site (that site's own
@@ -808,7 +811,7 @@ the page's URL under `containSiteKey` and grain `prefix` under `containGrainKey`
 inside that page's prefix, and no address goes back to the phone. Otherwise the want is refused
 `no-page` before anything is written, and the lock that was there stays. The page is read BEFORE the
 viewer is closed, because closing it clears the tracked URL. A page lock needs a tablet on
-`PAGE_LOCK_FROM` (1.2.2) or later: an older tablet would read the request as a lock on the whole site,
+`PAGE_LOCK_FROM` (1.3.0) or later: an older tablet would read the request as a lock on the whole site,
 so the phone disables the button below that version and says why.
 
 **Correction, found while building it.** The local page lock of v1.0.76 (the padlock in the viewer)
@@ -859,6 +862,70 @@ is proven red on a planted regression:
 
 The sixth finding is the profile bound above, recorded and not changed. The tablet-side fixes are not
 browser-verified; TESTING.md item 12 covers the first one on a device.
+
+### 8.2 The screen rule and the permanent service (v1.3.0)
+
+Before v1.3.0 a tablet was deaf with its screen off: its connection closed when the app left the
+screen, so a command from a phone waited until someone picked the tablet up. A child's tablet is
+mostly off-screen, and the requirement is seconds, not minutes. Two decisions answer it. Both are in
+the code, and both are pinned by tests.
+
+- **The permanent service.** A controlled device whose engine is `ready` (`remotehost.serviceWanted`)
+  starts `RemoteControlService`, a native foreground service of type `specialUse` with a
+  low-importance, silent notification ("שליטה מרחוק פעילה"). While it runs, the connection stays open
+  with the screen off (`keepsConnection()`: the screen is on, or the device is wanted and the native side confirmed its service started, `serviceOn === true`). The service is started only from the
+  foreground, because Android 12+ refuses background starts: `servicePlan` asks for a start only while
+  the screen is on, asks again when the screen comes back (an idempotent re-start), and stops the
+  service whenever the device is no longer wanted. The service is `START_NOT_STICKY` and has no boot
+  receiver, so a reboot needs one opening of the app. `MainActivity.onDestroy` stops it, because the
+  WebView engine dies with the activity. Its own 25-second native beat (`BEAT_MS`, delivered as
+  `remoteBeat`) calls `engine.beat()`, which writes the device status even when nothing changed. Exit
+  (`remoteQuit`) stops the service before the connection closes. `syncService` is the only place that
+  starts or stops it.
+- **The screen rule (R11).** A command or a want that needs the app is not judged, remembered or
+  answered while the screen is off. The four silent verbs `volume`, `screen`, `volmax` and `dim`
+  (`SILENT_VERBS`) run at once and wake nothing; everything else waits. A waiting command stays in the
+  mailbox, and the app is woken once for it (`wakeScreen` → `remoteWake` → a high-priority notification
+  whose content and full-screen intent open the app; `WAKE_MEMORY` remembers 64 keys). The pass that
+  follows `setScreen(true)` runs it at once, and a deferred re-check every 5 seconds (`DEFER_RECHECK_MS`)
+  covers what that pass cannot see. A waiting command still expires on its own life: a pass that finds it
+  expired answers it like any other. `screenPlan` waits only for an explicit `screenOn === false`, so an
+  unknown screen state never blocks anything.
+
+**Known bounds.** A ping waits for the screen like any non-silent command, so an off-screen ping is
+answered when the tablet is next on screen; until then the phone shows it as sent and not yet answered.
+The wake notification can stay in the shade. On Android 14+ its full-screen intent needs a special
+access that the person holding the tablet grants. The service's notification is the visible price of
+"always listening", and it is the one thing the family sees.
+
+- **A refusal the native side does not report (review F4).** `KidsNativePlugin.startRemoteService`
+  answers `started` when the start call returns. `RemoteControlService.onStartCommand` can still refuse
+  at its foreground promotion (a missing grant, an OEM policy): it then ends itself, and nothing reports
+  back. The device keeps `serviceOn === true`, so it holds its connection with the screen off until the
+  screen comes on, and that asks for the service again (`force`). Until then no service runs, and the
+  connection ends with the process. A refusal the JS side sees (`started: false`) is handled: `serviceOn`
+  becomes `null`, and no connection is kept behind a dark screen.
+- **The wake repeats under load (review F5).** The wake is posted with `setOnlyAlertOnce(true)`, so a
+  re-post while it is up does not sound again. `WAKE_MEMORY` (64) forgets the woken keys when it fills,
+  so a flood of more than 64 waiting commands posts the wake again.
+- **One wake text for every reason (review F7, open).** "ההורה מחכה לחיבור" is shown for a waiting lock
+  as well as for a waiting message, where it may read oddly. The wording is a product decision that has
+  not been taken.
+- **The beat is a write nobody watches (review F2: kept; the owner confirms it before the public
+  release).** The 25-second beat writes the status about 3,456 times a day per tablet with the screen off
+  and no watcher. It is the one exception to "a device nobody watches writes nothing" (§6), kept because
+  the requirement is seconds: a fresh status is what makes the parent's card believable. The writes count
+  against the family's shared free database plan (§13).
+
+**Verified in node:** `test/remote-screen.test.mjs` (the pure rules), `test/remote.test.mjs` (the rule
+across two engines, including "the screen coming back runs it with no tick"),
+`test/remote-wiring.test.mjs` (the one switch, the platform wrappers and the app's wiring),
+`test/remote-native.test.mjs` (the manifest, the service's declarations and the byte-identical copies), and
+`test/remotehost-wake.test.mjs` (a rebuild for another address keeps a running service, and a refused start
+holds no connection behind a dark screen: two engines and a stubbed native service).
+**Not verified on a device:** Doze, swipe-away, the notification's look, reboot, the wake's delivery and
+full-screen launch, and the first full-screen prompt. TESTING.md, "Permanent service and the screen rule
+(v1.3.0)", lists them.
 
 ## 9. Transport
 
@@ -948,9 +1015,10 @@ Native (`KidsNativePlugin`, both copies): device status, media volume, the volum
 and by a volume-changed receiver), window brightness, text-to-speech. The manifest gains
 two package-visibility `<queries>` entries — the speech engine, and the camera app that
 "צילום סרטון" hands the parent (without it the button quietly opens the file picker on
-Android 11+). The manifest declares **twelve** permissions since v1.3.0: the six of v1.2.x,
+Android 11+). The manifest declares **thirteen** permissions since v1.3.0: the six of v1.2.x,
 CAMERA, RECORD_AUDIO and MODIFY_AUDIO_SETTINGS for the overt peek (§7.2), and for Phase 2
-(§14.3) ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION and USE_FULL_SCREEN_INTENT, pinned by name
+(§14.3) ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION and USE_FULL_SCREEN_INTENT, and for the permanent service (§8.2)
+FOREGROUND_SERVICE_SPECIAL_USE, pinned by name
 in `test/remote-native.test.mjs`. `firebase-messaging` merges WAKE_LOCK,
 `com.google.android.c2dm.permission.RECEIVE` and ACCESS_NETWORK_STATE into the APK on top of
 them. The `<queries>` list is pinned to exactly those two actions.
@@ -1066,8 +1134,10 @@ does not count as a connection, an open stream does.)
   the older build stays on the old database until it updates, and nothing stored in the
   old one is carried over.
 
-- A tablet holds one connection only while the app is on screen; a phone holds one only
-  while the remote tab is open. An unwatched tablet writes nothing. A device that cannot
+- A tablet holds one connection while the app is on screen, and while the permanent service runs
+  (§8.2) with the screen off. A phone holds one only while the remote tab is open. An unwatched tablet
+  writes nothing, except the permanent service's 25-second beat: about 3,456 small sealed status records
+  a day per tablet (86,400 s / 25 s), the one standing write cost of this feature. A device that cannot
   get a stream polls (no connection held), so running out of connections costs latency
   (≈5 s), not function.
 - Stored data is a few kilobytes per family; receipts are pruned after 10 minutes.
@@ -1150,7 +1220,7 @@ Design constraints (all implemented in v1.3.0, §7.2):
   pin became nine (MODIFY_AUDIO_SETTINGS is the third, which the WebView's audio grant requests
   with RECORD_AUDIO), changed on purpose, with the guards reshaped for the one module. Since v1.3.0
   CAMERA also gates the camera-app button of §7.1 (§16). Phase 2 (§14.3) then made the nine
-  **twelve** (the two location grants and USE_FULL_SCREEN_INTENT).
+  **thirteen** (the two location grants, USE_FULL_SCREEN_INTENT and, for the permanent service (§8.2), FOREGROUND_SERVICE_SPECIAL_USE).
 - **Viewing:** clips play on the parents' phones only. A live view works on the home Wi-Fi; otherwise only
   the Drive clip is available.
 - **Order of the two stage-1 features (Claude's proposal, not the user's words):** the page lock (§8.1) first, because it needs no permission and no
@@ -1283,7 +1353,7 @@ choice was made. What was built:
 - Modules: `locationlogic.js` (pure, imports nothing), `locationsession.js` (the flows, imports
   only locationlogic; every I/O injected), wired in `app.js` (`locationDeps`, `remoteLocate`).
 
-**What it moved that was pinned**: the manifest's permission list (nine → twelve, by name); a
+**What it moved that was pinned**: the manifest's permission list (nine → thirteen, by name); a
 second service in the manifest (`KidsMessagingService`, not exported) beside PlaybackService; a
 device-admin receiver (exported, guarded by `BIND_DEVICE_ADMIN`). "Foreground only" still holds
 for the mailbox: a woken app is an app the notification brought to the screen.
@@ -1432,7 +1502,7 @@ fit: the checklist stays open in [TESTING.md](TESTING.md), a device's findings a
 recorded there as they come, and a fix ships as 1.2.1. What bounds the risk meanwhile is
 that the feature does nothing until a parent switches it on.
 
-### 15.1 v1.3.0 against the gate (not released)
+### 15.1 v1.3.0 against the gate (what the release tag v1.3.0 carries)
 
 What holds in the v1.3.0 working tree (the overt peek, Phase 2, the calls, the Drive-folder
 links lines and the PiP X close):
@@ -1440,7 +1510,7 @@ links lines and the PiP X close):
 - **Verified**: the pure rules and the flows in node (`wakelogic`, `wakeclient`,
   `wakesettings`, `locationlogic`, `locationsession`, `peeklogic`, `peek`, the relay's logic in
   `test/wake-relay.test.mjs`); the engines against the database emulator; the native half as
-  text (`test/remote-native.test.mjs`: the twelve permissions by name, the receiver and the
+  text (`test/remote-native.test.mjs`: the thirteen permissions by name, the receiver and the
   service in the manifest, the full-screen intent's permission beside its one call, both copies
   byte-identical); the wiring guards (`remote-wiring`, the location and wake wiring tests).
 - **Not verified**: anything on a device. No build of this tree has been installed or run;
@@ -1458,7 +1528,12 @@ links lines and the PiP X close):
 
 ## 16. Handoff for the next session
 
-Start from the device checklist for v1.3.0 (TESTING.md: "Overt peek (v1.3.0)", then "v1.3.0
+The release tag v1.3.0 (not pushed until the user approves the release) carries the permanent service and the screen rule (§8.2). Nothing of it has
+run on a device, and it is the first device run to do: start with TESTING.md, "Permanent service and the
+screen rule (v1.3.0)". Every other device item below assumes a tablet that listens with its screen off,
+or that waits for a wake.
+
+Then start from the device checklist for v1.3.0 (TESTING.md: "Overt peek (v1.3.0)", then "v1.3.0
 device checklist"). Read §2 and §4 first; they are the contract. The device items for Phase 2,
 in the order they depend on each other:
 

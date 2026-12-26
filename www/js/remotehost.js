@@ -17,9 +17,10 @@
 import { createRemote } from './remote.js';
 import { createRtdb, normalizeDbUrl, typedDbUrl } from './rtdb.js';
 import { newFamilyKey, isFamilyKey, cryptoAvailable, ownerBinding } from './remotecrypto.js';
-import { readDedupConfig, writeDedupConfig, enablePlan, ownerVerdict, familyKeyPushPlan } from './remotelogic.js';
+import { readDedupConfig, writeDedupConfig, enablePlan, ownerVerdict, familyKeyPushPlan, servicePlan } from './remotelogic.js';
 import { getSetting, getSettingStrict, putSetting, onSettingsWritten, ACCOUNT } from './settings.js';
-import { prefGet, prefSet, deviceStatus, isTv, fcmToken } from './platform.js';
+import { prefGet, prefSet, deviceStatus, isTv, fcmToken,
+  startRemoteService, stopRemoteService, remoteWakeApp, onRemoteBeat } from './platform.js';
 import { remoteDbUrl } from './keys.js';
 import { wakePlan, sendWake, wakeText, waitForOnline, WAKE_TIMEOUT_MS, WAKE_NOT_ONLINE_TEXT } from './wakeclient.js';
 import { readWakeSettings, WAKE_URL_KEY, WAKE_SECRET_KEY } from './wakesettings.js';
@@ -39,7 +40,14 @@ let hooks = {};
 let engine = null;
 let engineUrl = null;   // the address the live engine was built for
 let chain = Promise.resolve();
-let foreground = false;
+// v1.3.0 — the SCREEN and the CONNECTION are apart. `screenOn`: the app is on the screen. The
+// connection stays with the screen dark while the permanent service is wanted (serviceWanted).
+let screenOn = false;
+let exiting = false;   // remoteQuit() ran: the process is leaving, nothing is kept across it
+let serviceOn = false; // what this process last did with the permanent service (a start may be refused)
+let building = false;  // an engine is being (re)built: its phase is not a verdict yet (F1, see syncService)
+let serviceAsk = 0;    // the latest ask to the native service: a reply to an older ask is not believed
+let beatListening = false;
 let watching = false;
 
 /**
@@ -58,7 +66,14 @@ let watching = false;
  *                                            log(line, ok) is what the parent is told (app.js shows
  *                                            it on screen); sleep(ms) is the wait for a woken tablet
  */
-export function configureRemote(h) { hooks = h && typeof h === 'object' ? h : {}; }
+export function configureRemote(h) {
+  hooks = h && typeof h === 'object' ? h : {};
+  // The permanent service's heartbeat (v1.3.0), once per process. With no engine it does nothing.
+  if (!beatListening) {
+    beatListening = true;
+    onRemoteBeat(() => { try { if (engine) engine.beat(); } catch { /* a beat never throws */ } });
+  }
+}
 
 async function callHook(name, fallback, ...args) {
   try { return typeof hooks[name] === 'function' ? await hooks[name](...args) : fallback; } catch { return fallback; }
@@ -268,13 +283,27 @@ function build() {
       appStatus: (ctx) => callHook('appStatus', {}, ctx),
       inUse: () => syncHook('inUse', true),
       runCommand: (cmd) => callHook('runCommand', { ok: false, code: 'unsupported' }, cmd),
+      wakeScreen: () => remoteWakeApp(),
       applyWant: (name, plan, ctx) => callHook('applyWant', { ok: false, code: 'unsupported' }, name, plan, ctx),
-      onChange: (kind) => { try { if (typeof hooks.onChange === 'function') hooks.onChange(kind); } catch { /* a repaint must not break the engine */ } }
+      onChange: (kind) => {
+        try { syncService(); } catch { /* the service follows the engine, never the other way round */ }
+        try { if (typeof hooks.onChange === 'function') hooks.onChange(kind); } catch { /* a repaint must not break the engine */ }
+      }
     });
-    withWake(engine);
-    await engine.init();
-    if (foreground) await engine.setForeground(true);
-    if (watching) await engine.watch();
+    // THE REBUILD IS NOT A VERDICT (F1): until init has decided this engine's phase, nothing here may stop or
+    // start the service (syncService waits for `building`). The finally takes ONE decision, also when init
+    // throws: a failed engine is not ready, so no service may keep running for it.
+    building = true;
+    try {
+      engine.setScreen(screenOn);
+      withWake(engine);
+      await engine.init();
+      if (keepsConnection()) await engine.setForeground(true);
+      if (watching) await engine.watch();
+    } finally {
+      building = false;
+      syncService();
+    }
     return engine;
   }).catch(() => engine);
   return chain;
@@ -408,15 +437,74 @@ export function remote() { return build(); }
 export function remoteNow() { return engine; }
 
 /**
- * The app came to the foreground / left it. Phase 1 is FOREGROUND ONLY: a backgrounded
- * device holds no connection (the free tier's connection budget is shared by every family
- * using the public build), says goodbye once, and reconnects when it returns.
+ * The app came to the screen / left it. The SCREEN changes at once. The CONNECTION stays while
+ * the permanent service is wanted (v1.3.0, docs/REMOTE_CONTROL.md §8.2): a paired controlled
+ * device keeps it with the screen dark, so the parent's silent verbs arrive. Without the service
+ * a backgrounded device holds no connection (the free tier's budget of 100 is shared by every
+ * family on the build), says goodbye once, and reconnects when it returns.
  * The going-away edge is synchronous on an existing engine — a pause handler cannot wait.
  */
 export function remoteForeground(on) {
-  foreground = on === true;
-  if (engine) return engine.setForeground(foreground).catch(() => {});
-  return foreground ? build().then(() => {}) : Promise.resolve();
+  screenOn = on === true;
+  syncService(screenOn); // the screen came on: the service is asked for again (idempotent)
+  const live = keepsConnection();
+  if (engine) {
+    engine.setScreen(screenOn);
+    return engine.setForeground(live).catch(() => {});
+  }
+  return live ? build().then(() => {}) : Promise.resolve();
+}
+
+/**
+ * The permanent service is wanted exactly while this device is a CONTROLLED device that is paired
+ * (the one switch, docs/REMOTE_CONTROL.md §8.2). A parent's phone never runs it, and nothing runs
+ * once the process has begun to leave.
+ */
+function serviceWanted() {
+  if (exiting || !engine) return false;
+  const s = engine.state();
+  return s.phase === 'ready' && s.role === 'controlled';
+}
+
+/**
+ * Does this device keep its connection? With the screen on, yes. With it off, only while the permanent
+ * service is RUNNING: a start that was refused (serviceOn null) or never asked must not hold a connection
+ * in the background with no foreground service behind it (F4). Without the service a backgrounded device
+ * holds none, and reconnects when the screen comes on.
+ */
+function keepsConnection() {
+  return screenOn || (serviceWanted() && serviceOn === true);
+}
+
+/**
+ * Start or stop the native service so that it matches serviceWanted(). Android refuses a start
+ * from the background (API 31+), so a start waits for the screen; a stop is always allowed. A
+ * start that was refused is asked again at the next screen-on or state change.
+ */
+function syncService(force = false) {
+  // A rebuild is not a verdict (F1): while a new engine is being built its phase is not known yet, and a stop
+  // decided from it would kill a running service. Only the exit may act meanwhile; build() decides once it is done.
+  if (building && !exiting) return;
+  const plan = servicePlan({ wanted: serviceWanted(), screenOn, serviceOn, force });
+  if (plan === 'stop') { serviceAsk++; serviceOn = false; stopRemoteService().catch(() => {}); return; }
+  if (plan !== 'start') return;
+  const ask = ++serviceAsk;
+  serviceOn = true;
+  startRemoteService().then((ok) => { if (ask === serviceAsk) serviceOn = ok === true ? true : null; },
+    () => { if (ask === serviceAsk) serviceOn = null; });
+}
+
+/**
+ * "The app is leaving" — the parent's remote exit, once its own goodbye is due. Nothing is kept
+ * across it: the engine leaves the screen and the connection (one goodbye, in this device's own
+ * mailbox) and the service is stopped. Never throws.
+ */
+export async function remoteQuit() {
+  exiting = true;
+  screenOn = false;
+  syncService();
+  if (!engine) return;
+  try { engine.setScreen(false); await engine.setForeground(false); } catch { /* best effort: never throws by contract */ }
 }
 
 /** The parent's remote tab is open (holds the family view + the "I am watching" leases). */
