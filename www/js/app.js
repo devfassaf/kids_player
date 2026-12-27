@@ -10535,12 +10535,15 @@ async function remoteGateState() {
 /**
  * The engine's `runCommand` hook → { ok, code }. Freshness, replay, dedup and the sender's
  * key were all judged before this runs (remote.js); what is decided HERE is only whether
- * the thing can be done on the screen this tablet is showing right now.
+ * the thing can be done on the screen this tablet is showing right now. `judged.fromParent` says
+ * the sender is a parent's device (remote.js read its card): a call from one rings under a lock
+ * too (the rule of 27.12.2026).
  */
-async function runRemoteCommand(cmd) {
+async function runRemoteCommand(cmd, judged) {
   const type = cmd && cmd.t;
   const x = cmd && cmd.x && typeof cmd.x === 'object' ? cmd.x : {};
-  const refuse = commandGate(type, await remoteGateState());
+  const callerParent = !!judged && judged.fromParent === true;
+  const refuse = commandGate(type, { ...(await remoteGateState()), callerParent });
   if (refuse) return { ok: false, code: refuse };
   switch (type) {
     case 'pause': return remoteTransport(false);

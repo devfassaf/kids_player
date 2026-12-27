@@ -786,6 +786,29 @@ export function createRemote(deps = {}) {
     if (!r.ok && lastStatusSig === sig) lastStatusSig = null; // let a later pass retry
   }
 
+  /** Whether a command's SENDER is a parent's device: its own card, read now (the rule of 27.12.2026 —
+   *  under a lock only a parent's call rings, and remotelogic.commandGate decides it from this answer).
+   *  The card is read with the registry's replay rule: an older card never speaks for a newer one. What
+   *  cannot be read (no id, no key, no card, a refused or slow read) is NOT a parent. */
+  async function senderIsParent(from) {
+    try {
+      const path = fam && fam.paths ? fam.paths.dev(from) : null;
+      if (!path) return false;
+      const r = await net.get(path, { maxBytes: POLL_MAX_BYTES });
+      noteNet(r);
+      if (!r.ok || !isObj(r.data)) return false;
+      const plain = await openAt(aadFor('dev', from), r.data);
+      const card = plain === undefined ? null : readDeviceRecord(plain);
+      if (!card) return false;
+      const top = hasOwn(newest.dev, from) ? newest.dev[from] : 0;
+      if (card.at < top && !(top > serverNow() + MAX_FUTURE_MS)) return false; // a replay is not news
+      newest.dev[from] = card.at;
+      return card.role === 'parent';
+    } catch {
+      return false;
+    }
+  }
+
   async function execute(cmd) {
     if (cmd.t === 'ping') return { ok: true, code: 'ok' };
     if (cmd.t === 'rename') {
@@ -795,7 +818,9 @@ export function createRemote(deps = {}) {
       notify('state');
       return { ok: true, code: 'ok' };
     }
-    const r = await bounded(() => runCommand(cmd), HANDLER_TIMEOUT_MS);
+    // a call is judged by its SENDER: the handler is told, before it runs, whether that sender is a parent's device
+    const fromParent = cmd.t === 'call' ? await senderIsParent(cmd.from) : false;
+    const r = await bounded(() => runCommand(cmd, { fromParent }), HANDLER_TIMEOUT_MS);
     // not "it failed" — "it did not answer in time": the action may still happen, and the
     // parent is told exactly that
     if (r === LATE) return { ok: false, code: 'slow' };

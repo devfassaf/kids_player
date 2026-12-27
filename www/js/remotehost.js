@@ -56,7 +56,8 @@ let watching = false;
 /**
  * app.js hands over what only it can do:
  *   appStatus(ctx) → the fields of this device's status
- *   runCommand(cmd) → { ok, code }        applyWant(name, plan, ctx) → { ok, code }
+ *   runCommand(cmd, judged) → { ok, code }   applyWant(name, plan, ctx) → { ok, code }
+ *     judged = { fromParent }: whether the SENDER of a call is a parent's device (remote.js reads it before the handler runs)
  *   onChange(kind)                         — the engine's view changed (repaint)
  *   inUse() → boolean                      — the child is using the tablet NOW (R6: the poll cadence; synchronous)
  *   pullBackup() → { on, ok }              — a FORCED Drive pull; `on` = backup enabled here
@@ -290,7 +291,7 @@ function build() {
       deviceInfo,
       appStatus: (ctx) => callHook('appStatus', {}, ctx),
       inUse: () => syncHook('inUse', true),
-      runCommand: (cmd) => callHook('runCommand', { ok: false, code: 'unsupported' }, cmd),
+      runCommand: (cmd, judged) => callHook('runCommand', { ok: false, code: 'unsupported' }, cmd, judged),
       wakeScreen: () => remoteWakeApp(),
       applyWant: (name, plan, ctx) => callHook('applyWant', { ok: false, code: 'unsupported' }, name, plan, ctx),
       onChange: (kind) => {

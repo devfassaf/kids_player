@@ -1725,7 +1725,7 @@ function buildSkeleton() {
   els.selfBody = h('div', null, [
     h('div', { class: 'rc-field' }, [h('span', { class: 'rc-field-label', text: 'השם שהמכשירים האחרים רואים' }), h('div', { class: 'rc-inline' }, [els.selfName, nameSave])]),
     h('label', { class: 'switch-row rc-switch' }, [els.selfParent, h('span', { text: 'זה מכשיר של הורה — לא לשלוט בו מרחוק' })]),
-    h('p', { class: 'hint rc-sub', text: 'מכשיר של הורה לא מקבל פקודות ולא מדווח מה מתנגן בו, אבל אפשר לשלוט ממנו בשאר המכשירים.' }),
+    h('p', { class: 'hint rc-sub', text: 'מכשיר של הורה לא מקבל פקודות ולא מדווח מה מתנגן בו, אבל אפשר לשלוט ממנו בשאר המכשירים. שיחות ממנו מצלצלות גם בשעת מנוחה.' }),
     peekArmRow(),
     ...selfDeviceRows()
   ]);

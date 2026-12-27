@@ -142,7 +142,7 @@ function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup 
   const timers = manualTimers();
   const d = {
     key, dedup, skew, model, timers, busy: true,
-    ran: [], wants: [], changes: [], wakes: [], opens: 0, statusAsked: 0,
+    ran: [], judged: [], wants: [], changes: [], wakes: [], opens: 0, statusAsked: 0,
     status: { view: 'home', profile: { id: 'p1', name: 'נועם' } },
     statusGate: null,
     respond: () => ({ ok: true }),
@@ -165,7 +165,7 @@ function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup 
     readDedup: async () => { if (d.dedupFail) throw new Error('settings store'); return d.dedup; },
     deviceInfo: async () => ({ model: d.model, app: '1.2.0', tv: false }),
     appStatus: async () => { d.statusAsked++; if (d.statusGate) await d.statusGate; return d.status; },
-    runCommand: async (cmd) => { d.ran.push(cmd); return d.respond(cmd); },
+    runCommand: async (cmd, judged) => { d.ran.push(cmd); d.judged.push({ cmd, judged }); return d.respond(cmd); },
     applyWant: async (name, plan, ctx) => { d.wants.push({ name, plan, ctx }); return d.wantRespond(name, plan); },
     // the app is woken (a full-screen notification on a real device) for a command or a want that waits for the screen
     wakeScreen: (key) => { d.wakes.push(key); },
@@ -4220,6 +4220,52 @@ test('a call reaches a parent\'s phone — and anything else sent to a parent\'s
     const ack = await tab.engine.pollAck(other.cmdId);
     assert.deepEqual({ ok: ack && ack.ok, code: ack && ack.code }, { ok: false, code: 'native' }, 'the refusal is answered');
     assert.deepEqual(phone.ran.map((c) => c.t), ['call'], 'the volume never ran');
+  } finally { await w.down(); }
+});
+
+test('a call is judged by its SENDER\'s card (the rule of 27.12.2026): only a parent\'s device is fromParent — a controlled device, a sender whose card is gone, and an older parent card put back are not', async () => {
+  const w = world();
+  const fam = await family();
+  const tab = w.device({ key: fam.key, model: 'Tablet' });
+  const phone = w.device({ key: fam.key, model: 'Phone' });
+  const kid = w.device({ key: fam.key, model: 'Tablet 2' });
+  const cardOf = (d) => getAt(w.db.dump(), ['f', fam.fid, 'pub', 'dev', d.id()]);
+  const cardPath = (d) => `f/${fam.fid}/pub/dev/${d.id()}`;
+  let n = 0;
+  // one ring from `from`, and what the tablet's handler was told about its sender
+  const ringFrom = async (from) => {
+    const session = 's' + String(n++).padStart(19, '0');
+    const r = await from.engine.send(tab.id(), 'call', { action: 'ring', session, name: from.model });
+    assert.equal(r.ok, true);
+    const ran = () => tab.judged.find((j) => j.cmd.t === 'call' && j.cmd.x.session === session);
+    await until(ran, 'the tablet ran the ring');
+    return ran().judged;
+  };
+  try {
+    await up(tab);
+    await up(phone, { role: 'parent' });
+    await up(kid);
+    await sleep(15);
+    const parentCard = cardOf(phone);
+    assert.ok(parentCard, 'the phone wrote its card');
+
+    assert.deepEqual(await ringFrom(phone), { fromParent: true }, 'a parent\'s device');
+    assert.deepEqual(await ringFrom(kid), { fromParent: false }, 'a controlled device');
+
+    // a parent whose card cannot be read is no parent: the card is gone, then its own card is back
+    w.db.set(cardPath(phone), null);
+    assert.deepEqual(await ringFrom(phone), { fromParent: false }, 'a parent with no card');
+    w.db.set(cardPath(phone), parentCard);
+    assert.deepEqual(await ringFrom(phone), { fromParent: true }, 'the parent card is back: a parent again');
+
+    // a parent that becomes controlled writes a newer card; the OLD parent card put back is a replay, and
+    // a replay never makes a device a parent again
+    w.advance(60 * 1000);
+    await phone.engine.setRole('controlled');
+    await until(() => JSON.stringify(cardOf(phone)) !== JSON.stringify(parentCard), 'the phone wrote its controlled card');
+    assert.deepEqual(await ringFrom(phone), { fromParent: false }, 'the demoted phone is not a parent');
+    w.db.set(cardPath(phone), parentCard);
+    assert.deepEqual(await ringFrom(phone), { fromParent: false }, 'an older parent card put back is a replay');
   } finally { await w.down(); }
 });
 

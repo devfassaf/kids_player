@@ -726,7 +726,9 @@ export function refusalText(code) {
  *    Sound, volume, a message and a lock still obey: none of them moves the screen.
  *  - `locked`: a rest break is on screen. A break that a remote "resume" could end would
  *    not be a break, so everything that STARTS a video or leaves the lock screen is
- *    refused; pausing, stopping and leaving the app are not.
+ *    refused; pausing, stopping and leaving the app are not. A CALL is refused under a lock too,
+ *    unless its sender is a parent's device (`callerParent`, the rule of 27.12.2026): a rest keeps
+ *    every other device's call away, and a parent may still reach the tablet.
  *  - `busy`: the tablet is in the middle of something that owns the screen for a moment —
  *    the loading screen of a profile being opened, or a dialog waiting for an answer. New
  *    content put under it would be a video playing behind a question (or, for the loading
@@ -737,18 +739,20 @@ export function refusalText(code) {
  * The order is the answer a parent can act on first: an open parent screen explains more
  * than "busy", "busy" more than "locked", and "locked" more than "no profile".
  */
-// `call` (v1.3.0): a ring is refused under the parent's screen, and under a lock or a busy card
-// like any other change of what the child is doing — a call must not walk past a lock.
+// `call` (v1.3.0): a ring is refused under the parent's screen, and under a busy card like any other
+// change of what the child is doing. Under a LOCK it is refused too — unless its sender is a parent's
+// device (`callerParent`, the rule of 27.12.2026): a rest keeps every other device's call away, and a
+// parent may still reach the tablet.
 const MOVES_SCREEN = Object.freeze(['play', 'next', 'stop', 'home', 'profile', 'exit', 'call']);
 const STARTS_VIDEO = Object.freeze(['play', 'resume', 'next']);
 const CHANGES_CONTENT = Object.freeze([...STARTS_VIDEO, 'home', 'profile', 'call']);
 const NEEDS_PROFILE = Object.freeze(['play', 'pause', 'resume', 'next', 'stop', 'home', 'refresh']);
 
-export function commandGate(type, { parentScreen = false, locked = false, hasProfile = true, busy = false } = {}) {
+export function commandGate(type, { parentScreen = false, locked = false, hasProfile = true, busy = false, callerParent = false } = {}) {
   if (!isCommandType(type)) return 'unsupported';
   if (parentScreen === true && (MOVES_SCREEN.includes(type) || STARTS_VIDEO.includes(type))) return 'parent-screen';
   if (busy === true && CHANGES_CONTENT.includes(type)) return 'busy';
-  if (locked === true && CHANGES_CONTENT.includes(type)) return 'locked';
+  if (locked === true && CHANGES_CONTENT.includes(type) && !(type === 'call' && callerParent === true)) return 'locked';
   if (hasProfile !== true && NEEDS_PROFILE.includes(type)) return 'no-profile';
   return null;
 }

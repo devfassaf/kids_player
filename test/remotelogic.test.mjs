@@ -1019,7 +1019,22 @@ test('commandGate: what may act on the screen the tablet is showing', () => {
 
   // a rest break is on screen: nothing may START a video or walk off the lock screen…
   const locked = { locked: true };
-  for (const t of ['play', 'resume', 'next', 'home', 'profile', 'call']) assert.equal(L.commandGate(t, locked), 'locked', t);
+  for (const t of ['play', 'resume', 'next', 'home', 'profile']) assert.equal(L.commandGate(t, locked), 'locked', t);
+  // …and a CALL is no exception unless a PARENT's device sent it (the rule of 27.12.2026): a rest keeps
+  // every other device away, and only a literal `callerParent: true` opens the lock to a call
+  assert.equal(L.commandGate('call', locked), 'locked', 'a call from anyone but a parent');
+  assert.equal(L.commandGate('call', { locked: true, callerParent: false }), 'locked');
+  assert.equal(L.commandGate('call', { locked: true, callerParent: 'yes' }), 'locked', 'only a literal true opens it');
+  assert.equal(L.commandGate('call', { locked: true, callerParent: true }), null, 'a parent rings under any lock');
+  // …and a parent's call still answers to what else the screen is doing
+  assert.equal(L.commandGate('call', { locked: true, callerParent: true, busy: true }), 'busy');
+  assert.equal(L.commandGate('call', { locked: true, callerParent: true, parentScreen: true }), 'parent-screen');
+  // …and a parent's call opens nothing else under a lock
+  for (const t of ['play', 'resume', 'next', 'home', 'profile']) {
+    assert.equal(L.commandGate(t, { locked: true, callerParent: true }), 'locked', t);
+  }
+  // outside a lock the sender changes nothing
+  assert.equal(L.commandGate('call', { callerParent: false }), null);
   // …but silence, a message, finding the tablet and leaving the app are not an escape — nor is
   // a screen-off (it only darkens) or a location read (it changes nothing the child sees)
   for (const t of ['pause', 'stop', 'exit', 'say', 'media', 'ring', 'volume', 'refresh', 'ping', 'screen', 'locate']) {
@@ -1042,7 +1057,7 @@ test('commandGate: what may act on the screen the tablet is showing', () => {
   // `peek` is placed deliberately, and NOT behind the parent screen: a parent at the tablet is
   // exactly the one who may judge a peek, and the banner shows over that screen too. The tablet's
   // own judgement (peeklogic.judgePeek) decides it. `call` (v1.3.0) IS behind the parent screen
-  // and behind a lock or a busy card (calllogic.judgeRing decides the rest on the tablet), while
+  // and behind a lock (unless a parent's device sends it) or a busy card (calllogic.judgeRing decides the rest on the tablet), while
   // `screen` and `locate` answer to nothing on the screen: the tablet's own rules judge them.
   const judged = { parent: ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'peek', 'call', 'screen', 'locate'] };
   assert.deepEqual([...judged.parent].sort(), Object.keys(L.COMMANDS).sort(), 'a new command must be judged against a parent holding the tablet');

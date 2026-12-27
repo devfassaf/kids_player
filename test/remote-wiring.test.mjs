@@ -608,8 +608,10 @@ test('the parent tab builds its DOM by hand, only READS the library, and says on
 
 test('a command is judged against the screen BEFORE it runs, and a late one is judged again (v1.2.0)', () => {
   const run = fnBody(app, 'async function runRemoteCommand(');
-  const gate = at(run, 'const refuse = commandGate(type, await remoteGateState());', 'runRemoteCommand',
+  const gate = at(run, 'const refuse = commandGate(type, { ...(await remoteGateState()), callerParent });', 'runRemoteCommand',
     'the command no longer passes through commandGate with the live screen state');
+  assert.match(run, /const callerParent = !!judged && judged\.fromParent === true;/,
+    'the gate is no longer told whether the sender is a parent\'s device');
   const refusal = at(run, 'if (refuse) return { ok: false, code: refuse };', 'runRemoteCommand', 'a refused command still runs');
   const sw = at(run, 'switch (type) {', 'runRemoteCommand', 'lost the dispatch');
   assert.ok(gate < refusal && refusal < sw, 'runRemoteCommand: the gate no longer stands in front of the dispatch');
@@ -635,6 +637,24 @@ test('a command is judged against the screen BEFORE it runs, and a late one is j
     'the gate no longer knows a dialog is open — or that the siren\'s card is up (a video started under it plays at full volume)');
   assert.match(state, /hasProfile: !!activeProfileId/, 'the gate no longer knows whether a child is chosen');
   assert.match(state, /locked = \(await evalActiveLock\(\)\)\.phase === 'locked'/, 'the gate no longer asks the lock itself');
+
+  // a call's SENDER is read from its own card (the rule of 27.12.2026), and the answer reaches the gate through
+  // the engine's hook and the host's: a wrapper that dropped the second argument would leave the gate blind to
+  // who is calling — a parent's call refused under a lock, anyone's passed
+  const remoteJs = code('remote.js');
+  const exec = fnBody(remoteJs, 'async function execute(', 'remote.js');
+  const readAt = at(exec, "const fromParent = cmd.t === 'call' ? await senderIsParent(cmd.from) : false;", 'remote.js',
+    'the sender of a call is no longer read before the handler runs');
+  assert.ok(readAt < at(exec, 'runCommand(cmd, { fromParent })', 'remote.js', 'the handler is no longer told who sent the command'),
+    'the sender is read AFTER the handler has started');
+  const sender = fnBody(remoteJs, 'async function senderIsParent(', 'remote.js');
+  assert.match(sender, /card\.role === 'parent'/, 'a sender is a parent only when its own card says so — that test is gone');
+  assert.match(sender, /if \(card\.at < top && !\(top > serverNow\(\) \+ MAX_FUTURE_MS\)\) return false;/,
+    'an older card put back speaks for its device again');
+  assert.match(sender, /newest\.dev\[from\] = card\.at;/, 'the newest stamp of a card is no longer remembered');
+  assert.match(sender, /catch \{\s*return false;\s*\}/, 'a card that cannot be read is no longer "not a parent"');
+  assert.match(code('remotehost.js'), /runCommand: \(cmd, judged\) => callHook\('runCommand', \{ ok: false, code: 'unsupported' \}, cmd, judged\),/,
+    'the host no longer passes the sender\'s standing on to the app');
 
   // "play": its reads yield, so the screen is judged AGAIN right before the video opens
   const play = fnBody(app, 'async function remotePlay(');
