@@ -631,7 +631,12 @@ function pair(opts = {}) {
       return { ok: true, cmdId };
     },
     awaitAck: async (cmdId) => (acks.has(cmdId) ? acks.get(cmdId) : null),
-    sigPut: async (s, k, v) => { t.log.sigs.set(s + '/' + k, v); return { ok: true }; },
+    sigPut: async (s, k, v) => {
+      // a test may hold the phone's OFFER in flight (gateOffer), to say a stop while it is being written
+      if (opts.gateOffer && k === P.PEEK_OFFER) { opts.gateOffer.reached = true; await opts.gateOffer.open; }
+      t.log.sigs.set(s + '/' + k, v);
+      return { ok: true };
+    },
     sigGet: async (s, k) => ({ ok: true, value: t.log.sigs.get(s + '/' + k) }),
     sigRemove: (s, k) => { t.log.sigs.delete(s + '/' + k); },
     attach: (s) => attached.push(s),
@@ -700,6 +705,22 @@ test('the phone stops the peek: the picture goes, the offers are removed, and th
   assert.equal(p.phone.phase(), 'ended');
   assert.equal(p.attached.at(-1), null, 'the picture is taken away');
   assert.equal(p.t.log.sigs.has(r.session + '/' + P.PEEK_OFFER), false, 'the offer is removed');
+});
+
+test('a stop that lands WHILE the offer is being written keeps the phone at "ended", and the offer that lands late is removed again', async () => {
+  let open = () => {};
+  const gateOffer = { reached: false, open: new Promise((resolve) => { open = resolve; }) };
+  const p = pair({ gateOffer });
+  await p.t.cap.arm();
+  const r = await p.phone.start('tablet-1');
+  for (let i = 0; i < 60 && !gateOffer.reached; i++) await p.t.clk.advance(100);
+  assert.equal(gateOffer.reached, true, 'the offer is being written when the parent stops');
+  assert.deepEqual(await p.phone.stop(), { ok: true, code: 'ok' });
+  open();  // the write lands only now — after stop() removed the offer
+  await p.t.clk.advance(1000);
+  assert.equal(p.phone.phase(), 'ended', 'the stop is the last word: no "connecting" is said after it');
+  assert.equal(p.states.at(-1)[0], 'ended');
+  assert.equal(p.t.log.sigs.has(r.session + '/' + P.PEEK_OFFER), false, 'the offer that landed late is removed again');
 });
 
 test('a phone that cannot connect says so after the live wait — the peek itself is still a peek', async () => {

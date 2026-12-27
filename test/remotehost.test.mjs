@@ -27,12 +27,18 @@ async function until(cond, what = 'condition', ms = 6000) {
         whose read can FAIL; the browser's localStorage fallback answers null instead) ---- */
 const prefs = new Map();
 let failReads = false;
+// a settings write that cannot be stored (the store is full, the bridge is gone): a rotation must stop
+// before it empties anything (v1.3.1, review item 12)
+let failWrites = false;
 const Preferences = {
   get: async ({ key }) => {
     if (failReads) throw new Error('bridge gone');
     return { value: prefs.has(key) ? prefs.get(key) : null };
   },
-  set: async ({ key, value }) => { prefs.set(key, String(value)); },
+  set: async ({ key, value }) => {
+    if (failWrites && key === 'settings') throw new Error('store full');
+    prefs.set(key, String(value));
+  },
   remove: async ({ key }) => { prefs.delete(key); }
 };
 globalThis.window = { Capacitor: { Plugins: { Preferences } } };
@@ -46,7 +52,7 @@ const pubLooks = (fid) => db.log.filter((e) => e.method === 'GET' && e.path.ends
 
 const host = await import('../www/js/remotehost.js');
 const { getSetting, putAllSettings, getAllSettingsStrict, ACCOUNT } = await import('../www/js/settings.js');
-const { isFamilyKey, deriveFamily, newFamilyKey, ownerBinding } = await import('../www/js/remotecrypto.js');
+const { isFamilyKey, deriveFamily, newFamilyKey, keyOwnerBinding } = await import('../www/js/remotecrypto.js');
 // the Drive permission id of the account this device is signed into (app.js hands it over as accountId)
 const ACCOUNT_ID = 'permission-id-of-the-family-account';
 
@@ -216,13 +222,18 @@ test('the parent\'s tab: opened and closed in one breath is CLOSED; opened, it r
 });
 
 test('a key that ARRIVES WITH A SETTINGS WRITE reaches the running engine — no call site involved', async () => {
-  // what a Drive pull does: another device rotated the key, and its document is applied here
+  // what a Drive pull does: another device of THIS account rotated the key, and its document is applied here.
+  // A rotation writes the key AND its binding (rotateRemoteKey): a key that arrives without its own binding is not proven to be this account's (v1.3.1)
   const peerKey = newFamilyKey();
   const doc = await getAllSettingsStrict();
   const oldFid = await fidOf(firstKey);
   const newFid = await fidOf(peerKey);
   const me = engine().state().deviceId;
   doc.account[host.KEY_SETTING] = { v: peerKey, at: doc.account[host.KEY_SETTING].at + 1000 };
+  doc.account[host.OWNER_SETTING] = {
+    v: await keyOwnerBinding(ACCOUNT_ID, peerKey),
+    at: ((doc.account[host.OWNER_SETTING] || {}).at || 0) + 1000
+  };
   await putAllSettings(doc);
   await until(() => { const m = mailbox(newFid); return !!(m && m.pub && m.pub.dev && m.pub.dev[me]); }, 'this device moves to the mailbox the new key names');
   // …and removes its own traces from the one it left
@@ -235,6 +246,20 @@ test('a key that ARRIVES WITH A SETTINGS WRITE reaches the running engine — no
   assert.equal(engine().state().phase, 'ready', 'a failed read tore a working session down');
   failReads = false;
   assert.equal(await host.remoteRefresh(), false, 'the same key, read again: nothing changed');
+});
+
+test('v1.3.1 (review item 12): a reset whose NEW key cannot be stored changes neither the key nor the old mailbox', async () => {
+  const before = await heldKey();
+  const oldFid = await fidOf(before);
+  backup = { on: true, ok: true };
+  // a node in the old family's mailbox, which a reset WOULD empty: it must survive a reset that stored no key
+  db.dump().f[oldFid].pub.dev.d0000000000000000000 = { n: '0'.repeat(16), c: 'still in the old mailbox' };
+  failWrites = true;
+  try {
+    await assert.rejects(host.rotateRemoteKey(), /store full/, 'a reset whose key could not be stored went on');
+  } finally { failWrites = false; }
+  assert.equal(await heldKey(), before, 'a reset whose key could not be stored changed the key');
+  assert.ok(db.dump().f[oldFid].pub.dev.d0000000000000000000, 'a reset whose key could not be stored emptied the old mailbox');
 });
 
 test('reset the pairing: a NEW key and the old mailbox emptied — never without a backup that was read', async () => {

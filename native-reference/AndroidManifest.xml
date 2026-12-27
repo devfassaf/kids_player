@@ -16,7 +16,7 @@
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <uses-feature android:name="android.hardware.location.network" android:required="false" />
 
-    <!-- v1.2.0 — NOT a permission (the permission count, twelve since v1.3.0, does not change for it): a
+    <!-- v1.2.0 — NOT a permission (the permission count, thirteen since v1.3.0, does not change for it): a
          package-VISIBILITY declaration. Since API 30 an app cannot even SEE another
          package's services unless it names what it means to look for, and TextToSpeech
          works by binding to the speech engine's service. Without this entry the bind finds
@@ -131,6 +131,11 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+        <!-- v1.3.1 (review item 13) — the PiP window's own buttons: explicit and never exported, so no
+             other app can send them a broadcast. The class is KidsNativePlugin.PipActionReceiver. -->
+        <receiver
+            android:name=".KidsNativePlugin$PipActionReceiver"
+            android:exported="false" />
     </application>
 
     <!-- Permissions: THIRTEEN DECLARED HERE since v1.3.0 (SIX before it, the sixth since v1.0.95; the overt peek's three, Phase 2's two location grants, the wake's USE_FULL_SCREEN_INTENT and the permanent service's FOREGROUND_SERVICE_SPECIAL_USE came with v1.3.0). Three (v1.0.63) belong to ONE opt-in

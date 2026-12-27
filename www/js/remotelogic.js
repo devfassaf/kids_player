@@ -36,7 +36,7 @@ export const ONLINE_WINDOW_MS = 50 * 1000;
 /** Polling fallback cadence (plain REST GETs do not count as Firebase connections). */
 export const POLL_MS = 5 * 1000;
 /** The polling fallback's gap on a CHILD'S TABLET while nothing uses it (R6). It is bounded by the
- *  shortest momentary command life (ping, 20 s): IDLE_POLL_MS + TICK_MS + SEND_TIMEOUT_MS stays under
+ *  shortest momentary command life (ping, 30 s since v1.3.1): IDLE_POLL_MS + TICK_MS + SEND_TIMEOUT_MS stays under
  *  it, pinned in test/remote-cadence.test.mjs. A parent's phone never uses it — its inbox rings. */
 export const IDLE_POLL_MS = 10 * 1000;
 /** Nothing touched, nothing playing, no card or call, no parent watching — for this long: idle. */
@@ -261,7 +261,7 @@ const DRIVE_FILE_RE = /^[A-Za-z0-9_-]{10,100}$/;
  * overt capture is armed on the tablet itself (docs/REMOTE_CONTROL.md §4).
  */
 export const COMMANDS = Object.freeze({
-  ping:    { ttl: 20000,  dedup: 0,  label: 'בדיקת חיבור', read: none },
+  ping:    { ttl: 30000,  dedup: 0,  label: 'בדיקת חיבור', read: none },
   pause:   { ttl: 30000,  dedup: 2,  label: 'השהיה', read: none },
   resume:  { ttl: 30000,  dedup: 2,  label: 'המשך ניגון', read: none },
   next:    { ttl: 30000,  dedup: 2,  label: 'הסרטון הבא', read: none },
@@ -771,23 +771,28 @@ export function enablePlan({ hasKey = false, backupOn = false, pulled = false } 
   return pulled === true ? 'mint' : 'retry';
 }
 
-/** The shape of an owner binding: SHA-256 in lowercase hex (remotecrypto.ownerBinding). */
+/** The shape of an owner binding: SHA-256 in lowercase hex (remotecrypto.keyOwnerBinding, ownerBinding). */
 export const OWNER_BINDING_RE = /^[0-9a-f]{64}$/;
 
 /**
  * PURE (isolation, R7/R8): which Google account a family key belongs to, judged on THIS device.
  *   'none'      no family key here — nothing to protect
  *   'unknown'   a key is here, and this device cannot say which account it is signed into
- *   'unclaimed' a key with no binding yet (every key minted before owners existed): its owner
- *               is unproven until the account's own document is seen holding the same key
- *   'mine'      bound to the account this device is signed into
- *   'foreign'   bound to ANOTHER account: inert here, and never uploaded to any account's document
+ *   'unclaimed' no binding yet (every key minted before owners existed), or a binding an OLDER build
+ *               wrote (`legacy`, the account's binding without the key): its owner is unproven until
+ *               the account's own document is seen holding the same key
+ *   'mine'      bound to this account AND to this key: `mine` is keyOwnerBinding(account, key)
+ *   'foreign'   bound to ANOTHER account, or to another key: inert here, never uploaded to any document
+ * v1.3.1 binds the key itself (review item 1): a merge that puts one device's key beside another
+ * account's binding cannot make the key look like this account's.
  */
-export function ownerVerdict({ key = '', bound = '', mine = '' } = {}) {
+export function ownerVerdict({ key = '', bound = '', mine = '', legacy = '' } = {}) {
   if (typeof key !== 'string' || key === '') return 'none';
   if (typeof mine !== 'string' || !OWNER_BINDING_RE.test(mine)) return 'unknown';
   if (typeof bound !== 'string' || bound === '') return 'unclaimed';
-  return bound === mine ? 'mine' : 'foreign';
+  if (bound === mine) return 'mine';
+  if (typeof legacy === 'string' && OWNER_BINDING_RE.test(legacy) && bound === legacy) return 'unclaimed';
+  return 'foreign';
 }
 
 /**
@@ -1900,6 +1905,8 @@ export function enableResultText(r) {
     return line('צריך קודם להפעיל גיבוי ל-Google Drive (בלשונית "הגדרות"). כך המכשירים של המשפחה מזהים זה את זה — בלי קודים ובלי סיסמאות.', 'warn');
   }
   if (r.reason === 'retry') return line('לא הצלחנו לקרוא את הגיבוי מ-Google Drive. בדקו את החיבור לאינטרנט ונסו שוב.', 'err');
+  // v1.3.1 (review item 12): the key is there but the family's backup does not hold it under this account yet
+  if (r.reason === 'unproven') return line('השליטה מרחוק לא הופעלה: המפתח עדיין לא אומת מול הגיבוי ב-Google Drive. נסו שוב כשהחיבור לאינטרנט יציב.', 'err');
   if (r.reason === 'nocrypto') return line(SEND_ERRORS.nocrypto, 'err');
   return line('ההפעלה נכשלה — נסו שוב', 'err');
 }

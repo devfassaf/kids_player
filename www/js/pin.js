@@ -1,8 +1,9 @@
 // pin.js — parent gate. Stores a SALTED, slow hash of the 4-digit PIN (never the digits).
-// Threat model is a 4-year-old, not an attacker — hashing is just to avoid casual shoulder-surfing.
-// The record travels in the family's Drive document (the synced settings), so an OFFLINE guess is
-// the attack that matters: a salted PBKDF2 makes each guess real work, and a salt per record keeps
-// two stored copies of one PIN from matching (v1.3.0).
+// Threat model: the child and a casual passer-by, not a determined attacker. The record travels in the
+// family's Drive document (the synced settings), so an OFFLINE guess is the attack that matters: a salted
+// PBKDF2 (PIN_ITERATIONS) makes each guess real work, and a salt per record keeps two stored copies of one
+// PIN from matching. A 4-digit PIN has only 10 000 values, so a search of all of them stays feasible for
+// someone who holds the record: the gate keeps a child out, not a determined attacker out (v1.3.1 review).
 import { prefGet, prefRemove } from './platform.js';
 import { getAllSettingsStrict, putSetting, ACCOUNT } from './settings.js';
 

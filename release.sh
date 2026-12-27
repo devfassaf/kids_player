@@ -43,7 +43,8 @@ if [ -n "$BUMP" ]; then
   npm version "$BUMP" --no-git-tag-version >/dev/null
   V="$(node -p "require('./package.json').version")"
   git add package.json package-lock.json 2>/dev/null || git add package.json
-  git commit -q -m "release v$V"
+  # Never this machine's default identity: the repo is public.
+  git -c user.name=Claude -c user.email=noreply@anthropic.com commit -q -m "release v$V" -m "Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>"
   say "Bump commit created — remember to push it (PR or direct push)"
 else
   V="$(node -p "require('./package.json').version")"

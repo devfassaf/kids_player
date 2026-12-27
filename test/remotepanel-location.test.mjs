@@ -273,8 +273,12 @@ test('🔔 notifications: the system prompt opens only on a press, behind the ga
   const rows = fnBody('function selfDeviceRows(');
   assert.match(rows, /'🔔 התראות'/);
   assert.match(rows, /'ההתראה מאפשרת להעיר את הטאבלט מהטלפון \(Android 13 ומעלה\)'/);
-  // exactly one request, inside the button's own click handler, after the gate
-  assert.equal(count(panel, /deps\.notify\.request\(/g), 1, 'the notifications prompt is opened from a second place');
+  // exactly two requests, both in presses: the row's own button (inside its click handler, after the gate), and the
+  // switch-on press (v1.3.1, plan item 9), which asks once the switch is on and never from a render path
+  assert.equal(count(panel, /deps\.notify\.request\(/g), 2, 'the notifications prompt is opened from a third place');
+  assert.match(fnBody('function askNotifyOnEnable('), /deps\.notify\.request\(\)/, 'the switch-on press no longer asks');
+  assert.equal(count(panel, /askNotifyOnEnable\(\)/g), 2, 'askNotifyOnEnable is called from somewhere other than the switch-on press (its definition, and that one call)');
+  assert.match(panel, /if \(r && r\.ok\) askNotifyOnEnable\(\);/, 'the switch-on press does not ask once the switch is on');
   const at = idx(rows, "els.selfNotifyBtn.addEventListener('click', () => run(els.selfNotifyBtn, async () => {", 'the request is not in the button\'s click handler');
   const req = idx(rows, 'await deps.notify.request()', 'lost the request — re-anchor this guard');
   const end = rows.indexOf('}));', at);
@@ -289,7 +293,8 @@ test('🔔 notifications: the system prompt opens only on a press, behind the ga
   const paint = fnBody('function paintSelfDevice(');
   assert.match(paint, /showIf\(els\.selfNotify, selfOpen\);/, 'the notifications row is not shown behind the gate');
   assert.match(paint, /if \(!notifyOk\) els\.selfNotifyBtn\.disabled = true;/, 'the button stays pressable with nothing to ask');
-  assert.match(paint, /setMsg\(els\.selfNotifyMsg, !notifyOk \? \{ text: NOTIFY_MISSING, kind: '' \} : notifyNote\);/, 'a missing notify is not said');
+  assert.match(paint, /setMsg\(els\.selfNotifyMsg, !notifyOk \? \{ text: NOTIFY_MISSING, kind: '' \} : notifyRowText\(notifyGranted, notifyNote\)\);/, 'a missing notify is not said, and the row reads the grant as it stands');
+  assert.match(paint, /showIf\(els\.selfNotifyBtn, notifyGranted !== true\);/, 'the request is no longer offered while the grant is missing');
   assert.match(panel, /const NOTIFY_MISSING = 'לא זמין בגרסה הזו';/);
 });
 

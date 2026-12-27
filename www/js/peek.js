@@ -632,6 +632,9 @@ export function createPeekViewer(deps = {}) {
       await gathered(env, pc, PEEK_GATHER_MAX_MS);
       if (l.stopped) return;
       const put = await env.sigPut(l.session, PEEK_OFFER, { type: 'offer', sdp: pc.localDescription.sdp });
+      // A stop that was said while the offer was on its way (v1.3.1, review item 12): stop() has already removed
+      // the offer, so the one that just landed is removed again, and no phase is said after the stop.
+      if (l.stopped) { env.sigRemove(l.session, PEEK_OFFER); return; }
       if (!put || put.ok !== true) { setPhase('nolink', 'write'); return; }
       setPhase('connecting');
       const deadline = env.now() + PEEK_LIVE_WAIT_MS;

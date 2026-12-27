@@ -226,7 +226,7 @@ function listOf(x) {
  * So a record is covered when ALL hold: it is a Drive FILE (type 'file' with a `driveId`);
  * its home (`folderId`) is a folder of a KEPT tree; and it carries a Drive-walk stamp,
  * `driveWalk[<that tree's root Drive id>]`, naming the Drive folder THIS DEVICE's walk of
- * that root last saw it in, which must be one of the tree's own Drive folders. The stamp is
+ * that root last saw it in, which must be the Drive folder the song is filed in (v1.3.1). The stamp is
  * never stored on the record: collectLinksExport sets it in memory from the device-local walk
  * record (driveWalkMetaKey), which every walk REPLACES — so a file that left the Drive tree
  * loses its stamp at the next walk. A record with no stamp keeps its own line (safe; the list
@@ -263,15 +263,16 @@ export function driveFolderExportPlan(folders = [], videos = [], denied = []) {
     || recs.some(parked);
   const kept = holdAll ? [] : [...byDrive.values()];
   const keptDrive = new Set(kept.map((f) => f.driveFolderId));
-  // Every folder of a KEPT tree -> its root's Drive id; every kept root -> its tree's Drive ids.
+  // Every folder of a KEPT tree -> its root's Drive id, and -> its OWN Drive id: the folder a walk must
+  // bring a song back to. A song filed in B that Drive now holds in A is NOT covered: the walk on the
+  // other device would file it under A (v1.3.1, review item 5).
   const rootOf = new Map();
-  const driveIdsOf = new Map();
+  const homeOf = new Map();
   for (const f of rows) {
     const root = f.driveRootId || f.driveFolderId || null;
     if (!root || !keptDrive.has(root)) continue;
     rootOf.set(f.folderId, root);
-    if (!driveIdsOf.has(root)) driveIdsOf.set(root, new Set());
-    if (f.driveFolderId) driveIdsOf.get(root).add(f.driveFolderId);
+    if (f.driveFolderId) homeOf.set(f.folderId, f.driveFolderId);
   }
   const coveredKeys = new Set();
   for (const r of recs || []) {
@@ -280,7 +281,8 @@ export function driveFolderExportPlan(folders = [], videos = [], denied = []) {
     if (!root) continue;
     const walk = r.driveWalk;
     const seen = walk && typeof walk === 'object' && Object.prototype.hasOwnProperty.call(walk, root) ? walk[root] : null;
-    if (typeof seen === 'string' && driveIdsOf.get(root).has(seen)) coveredKeys.add(r.key);
+    // covered only when THIS device's last walk found the song in the very folder it is filed in
+    if (typeof seen === 'string' && seen === homeOf.get(r.folderId)) coveredKeys.add(r.key);
   }
   const titleOf = (f) => String(f.title || '').trim();
   const bySort = (a, b) => {

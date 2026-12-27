@@ -127,6 +127,15 @@ export function notifyResultText(r) {
     : { text: 'ההרשאה לא ניתנה — אפשר לתת אותה בהגדרות האפליקציה', kind: 'err' };
 }
 
+/** The notifications row's own line (v1.3.1, plan item 9). The grant held NOW decides it when it is known: a grant
+ *  given since the last press is news, and a refusal from an earlier press is not. The last press's answer speaks
+ *  only while the grant is unknown (not read). Only a literal boolean is a grant. */
+export function notifyRowText(granted, note) {
+  if (granted === true) return { text: 'התראות פעילות ✓', kind: 'ok' };
+  if (granted === false) return { text: 'התראות כבויות: בלי הרשאה לא מוצגת התראת השירות ולא מגיעה התראת ההתעוררות. אפשר לתת אותה בהגדרות האפליקציה', kind: 'err' };
+  return note || null;
+}
+
 /** The device-admin status line, from d.admin.status() (null / unread = unknown). */
 export function adminStatusText(active) {
   return 'מנהל המכשיר: ' + (active === true ? 'פעיל' : active === false ? 'לא פעיל' : 'לא ידוע');
@@ -161,6 +170,7 @@ let selfOpen = false;
 let adminActive;             // undefined = not read yet; true / false; null = could not be read
 let adminNote = null;        // why the activation screen did not open — said until the visit ends or a press opens it
 let notifyNote = null;       // the answer to the last notifications request — said until the visit ends
+let notifyGranted;           // undefined = not read yet; true / false: the notification grant of THIS device, read now; null = could not be read
 let callsGranted;            // undefined = not read yet; true / false: the camera and the microphone of THIS device; null = could not be read
 let callsGrantNote = null;   // the answer to the last grant request — said until the visit ends
 const cards = new Map(); // deviceId → card
@@ -674,6 +684,25 @@ async function readSelfGrants() {
   callsGranted = typeof g === 'boolean' ? g : null;
 }
 
+/** The notification grant of THIS device, read again when the tab opens (null = could not be read). */
+async function readSelfNotify() {
+  if (!deps || !deps.notify || typeof deps.notify.granted !== 'function') return;
+  let g = null;
+  try { g = await deps.notify.granted(); } catch { g = null; }
+  notifyGranted = typeof g === 'boolean' ? g : null;
+}
+
+/** The switch-on press asks for the notification grant (v1.3.1, plan item 9): once the switch is on, in the same
+ *  press, and NOT awaited — a system prompt must not hold the watch back. Its answer lands on the notifications row. */
+function askNotifyOnEnable() {
+  if (!deps || !deps.notify || typeof deps.notify.request !== 'function') return;
+  Promise.resolve()
+    .then(() => deps.notify.request())
+    .then((r) => { notifyNote = notifyResultText(r); }, () => { notifyNote = notifyResultText(null); })
+    .then(() => readSelfNotify())
+    .then(schedulePaint, schedulePaint);
+}
+
 function readSelfArmed() {
   try { return !!deps.location && typeof deps.location.armed === 'function' && deps.location.armed() === true; } catch { return false; }
 }
@@ -776,6 +805,8 @@ function selfDeviceRows() {
     let r = null;
     try { r = await deps.notify.request(); } catch { r = null; }
     notifyNote = notifyResultText(r);
+    await readSelfNotify();
+    schedulePaint();
   }));
   els.selfNotify = h('div', { class: 'hidden' }, [
     h('h4', { class: 'rc-field-label', text: '🔔 התראות' }),
@@ -811,7 +842,9 @@ function paintSelfDevice() {
   showIf(els.selfNotify, selfOpen);
   const notifyOk = !!deps.notify && typeof deps.notify.request === 'function';
   if (!notifyOk) els.selfNotifyBtn.disabled = true; // with deps.notify, run() alone owns the button while a request is open
-  setMsg(els.selfNotifyMsg, !notifyOk ? { text: NOTIFY_MISSING, kind: '' } : notifyNote);
+  // the grant as it stands decides the line; the request is offered while it is missing (a held grant needs no press)
+  showIf(els.selfNotifyBtn, notifyGranted !== true);
+  setMsg(els.selfNotifyMsg, !notifyOk ? { text: NOTIFY_MISSING, kind: '' } : notifyRowText(notifyGranted, notifyNote));
   const adminOn = selfOpen && !!deps.admin && typeof deps.admin.status === 'function';
   showIf(els.selfAdmin, adminOn);
   if (!adminOn) return;
@@ -1666,6 +1699,9 @@ function buildSkeleton() {
     setMsg(els.notice, { text: 'מפעיל… קורא את הגיבוי מ-Google Drive', kind: '' });
     const r = await enableRemote();
     setMsg(els.notice, enableResultText(r));
+    // v1.3.1 (plan item 9): the notification grant is asked IN THIS PRESS, once the switch is on. The service's
+    // notice and the wake both need it on Android 13+.
+    if (r && r.ok) askNotifyOnEnable();
     if (r && r.ok && visible) await remoteWatch(true);
   }));
   els.setup = h('div', { class: 'rc-box hidden' }, [els.setupText, els.setupUrl, els.enable]);
@@ -1773,6 +1809,7 @@ async function showPanel() {
     loadLocHistory().catch(() => { /* the list line says that it could not be read */ });
     readSelfAdmin().then(schedulePaint, schedulePaint);
     readSelfGrants().then(schedulePaint, schedulePaint);
+    readSelfNotify().then(schedulePaint, schedulePaint);
     loadWakeForm().catch(() => {});
     refreshStun();
   }

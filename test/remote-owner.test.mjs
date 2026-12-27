@@ -31,8 +31,8 @@ const db = createFakeRtdb({ keepAliveMs: 0 });
 globalThis.fetch = asFetch(db, { baseUrl: BASE });
 
 const host = await import('../www/js/remotehost.js');
-const { getSetting, putSetting, ACCOUNT } = await import('../www/js/settings.js');
-const { newFamilyKey, ownerBinding } = await import('../www/js/remotecrypto.js');
+const { getSetting, putSetting, getAllSettingsStrict, ACCOUNT } = await import('../www/js/settings.js');
+const { newFamilyKey, ownerBinding, keyOwnerBinding } = await import('../www/js/remotecrypto.js');
 const { ownerVerdict, familyKeyPushPlan, OWNER_BINDING_RE } = await import('../www/js/remotelogic.js');
 
 const ME = 'permission-id-of-the-family-account';
@@ -40,9 +40,18 @@ const OTHER = 'permission-id-of-some-other-account';
 // the account this device is signed into right now; null = "cannot be named" (no token, no network)
 let signedInAs = ME;
 let pushes = 0;
+// the family key the signed-in account's own Drive document holds ('' = none): what a push reads before it may claim a key
+let documentKey = '';
 host.configureRemote({
   pullBackup: async () => ({ on: true, ok: true }),
-  pushBackup: async () => { pushes += 1; return true; },
+  // what drive.js does on a push, reduced to the part under test: the account's document is read, and the
+  // family key is judged against it — filterFamilySettings writes this device's claim only when the document holds it
+  pushBackup: async () => {
+    pushes += 1;
+    const remote = { account: documentKey ? { [host.KEY_SETTING]: { v: documentKey, at: 1 } } : {}, profiles: {} };
+    await host.filterFamilySettings(await getAllSettingsStrict(), remote);
+    return true;
+  },
   accountId: async () => {
     if (signedInAs === null) throw new Error('no-token');
     return signedInAs;
@@ -111,7 +120,7 @@ test('minting binds the new key to THIS account: the key is written first, its b
   assert.equal(r.ok, true, 'the switch is turned on: ' + JSON.stringify(r));
   const key = await keyNow();
   assert.match(key, /^[A-Za-z0-9_-]{43}$/, 'a family key was minted');
-  assert.equal(await ownerNow(), await ownerBinding(ME), 'the key is bound to the account that minted it');
+  assert.equal(await ownerNow(), await keyOwnerBinding(ME, await keyNow()), 'the key is bound to the account that minted it, by its own fingerprint (v1.3.1)');
   assert.equal(await host.familyKeyNeedsRemote(), false, 'a key of this account is never withheld from this account\'s document');
 });
 
@@ -123,7 +132,7 @@ test('a device that signs into ANOTHER account: its key is inert there, and it i
   assert.equal(await host.familyKeyNeedsRemote(), true, 'the push must read the other account\'s document first');
 
   // what drive.js uploads: the other account's document holds no key, and the local bag must not carry ours
-  const local = { account: { [host.KEY_SETTING]: entry(key), [host.OWNER_SETTING]: entry(await ownerBinding(ME)), pin: entry('h') }, profiles: {} };
+  const local = { account: { [host.KEY_SETTING]: entry(key), [host.OWNER_SETTING]: entry(await keyOwnerBinding(ME, key)), pin: entry('h') }, profiles: {} };
   const out = await host.filterFamilySettings(local, { account: {}, profiles: {} });
   assert.equal(out.account[host.KEY_SETTING], undefined, 'the family key is never uploaded to another account');
   assert.equal(out.account[host.OWNER_SETTING], undefined, 'nor its binding');
@@ -133,8 +142,8 @@ test('a device that signs into ANOTHER account: its key is inert there, and it i
 
 test('the other account\'s own key is NOT overwritten: the withheld bag is merged against its document', async () => {
   const theirs = newFamilyKey();
-  const local = { account: { [host.KEY_SETTING]: entry(await keyNow()), [host.OWNER_SETTING]: entry(await ownerBinding(ME)) }, profiles: {} };
-  const remote = { account: { [host.KEY_SETTING]: entry(theirs), [host.OWNER_SETTING]: entry(await ownerBinding(OTHER)) }, profiles: {} };
+  const local = { account: { [host.KEY_SETTING]: entry(await keyNow()), [host.OWNER_SETTING]: entry(await keyOwnerBinding(ME, await keyNow())) }, profiles: {} };
+  const remote = { account: { [host.KEY_SETTING]: entry(theirs), [host.OWNER_SETTING]: entry(await keyOwnerBinding(OTHER, theirs)) }, profiles: {} };
   const out = await host.filterFamilySettings(local, remote);
   assert.equal(out.account[host.KEY_SETTING], undefined, 'our key is withheld; the merge then keeps THEIR key from the document');
   assert.equal(out.account[host.OWNER_SETTING], undefined, 'our binding is withheld too');
@@ -157,7 +166,7 @@ test('switching off a key that belongs to another account writes nothing to any 
   const key = await keyNow();
   assert.deepEqual(await host.disableRemote(), { ok: false, reason: 'account' });
   assert.equal(await keyNow(), key, 'the other account\'s key is not ours to switch off');
-  assert.equal(await ownerNow(), await ownerBinding(ME), 'its binding is not rewritten either');
+  assert.equal(await ownerNow(), await keyOwnerBinding(ME, await keyNow()), 'its binding is not rewritten either');
 });
 
 test('back on the family account: the key comes back to life without a new key being minted', async () => {
@@ -171,6 +180,8 @@ test('back on the family account: the key comes back to life without a new key b
 test('a LEGACY key (no binding yet) is never minted over and never uploaded unproven — and is claimed by the account\'s own document', async () => {
   const key = await keyNow();
   await putSetting(ACCOUNT, host.OWNER_SETTING, '');  // the state every key minted before owners is in
+  // the account's own document holds that key (the device that minted it pushed it there): the push may claim it
+  documentKey = key;
   assert.equal(await host.familyKeyNeedsRemote(), true, 'an unproven key is read against the account\'s document first');
   const before = pushes;
   const r = await host.enableRemote();
@@ -201,8 +212,9 @@ test('switching off on a device whose key is not yet proven writes nothing until
 
 test('switching off the family\'s own key clears the key AND its binding', async () => {
   // restore an own, bound key first (the proof above may or may not have claimed it)
-  await putSetting(ACCOUNT, host.KEY_SETTING, newFamilyKey());
-  await putSetting(ACCOUNT, host.OWNER_SETTING, await ownerBinding(ME));
+  const fresh = newFamilyKey();
+  await putSetting(ACCOUNT, host.KEY_SETTING, fresh);
+  await putSetting(ACCOUNT, host.OWNER_SETTING, await keyOwnerBinding(ME, fresh));
   assert.equal((await host.disableRemote()).ok, true);
   assert.equal(await keyNow(), '');
   assert.equal(await ownerNow(), '');

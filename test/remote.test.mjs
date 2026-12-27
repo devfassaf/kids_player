@@ -18,7 +18,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRemote, TICK_MS, STABLE_OPEN_MS, MAX_DEVICES, ACK_POLL_STEP_MS, ACK_POLL_MAX_MS, ACK_READ_MAX_MS } from '../www/js/remote.js';
-import { createRtdb } from '../www/js/rtdb.js';
+import { createRtdb, STREAM_CONNECT_MS } from '../www/js/rtdb.js';
 import { createFakeRtdb, asFetch } from '../tools/fake-rtdb.mjs';
 import * as rc from '../www/js/remotecrypto.js';
 import * as L from '../www/js/remotelogic.js';
@@ -500,6 +500,64 @@ test('the overt peek\'s offer and answer cross the family mailbox SEALED, and op
   // an exchange that is over is removed from the mailbox
   tab.engine.sigRemove(session, 'phoneoffer');
   await until(() => getAt(w.db.dump(), ['f', fam.fid, 'sig', session, 'phoneoffer']) === null, 'the offer is removed from the mailbox');
+});
+
+test('v1.3.1 (review item 8): a signalling node this device WROTE is journaled until it is removed — a restart sweeps exactly those, never another device\'s', async () => {
+  const w = world();
+  const fam = await family();
+  const tab = w.device({ key: fam.key, model: 'Tablet' });
+  const phone = w.device({ key: fam.key, model: 'Phone' });
+  await up(tab);
+  await up(phone, { role: 'parent' });
+  const left = 's' + 'k'.repeat(19);   // the phone's exchange: its offer is written, and the phone is closed before the removal
+  const kept = 's' + 'm'.repeat(19);   // the tablet's exchange: its own node, still in use
+  assert.deepEqual(await phone.engine.sigPut(left, 'phoneoffer', { type: 'offer', sdp: 'v=0' }), { ok: true });
+  assert.deepEqual(await tab.engine.sigPut(kept, 'tabanswer', { type: 'answer', sdp: 'v=0' }), { ok: true });
+  const journal = (d) => JSON.parse(d.kv.get('remote:sigjournal') || '[]');
+  assert.deepEqual(journal(phone), [[left, 'phoneoffer']], 'the phone lists the node it wrote');
+  assert.deepEqual(journal(tab), [[kept, 'tabanswer']], 'and the tablet lists its own');
+  // a fresh process on the same device: its start-up sweep removes what the phone left, and nothing of the tablet's
+  const again = w.device({ key: fam.key, model: 'Phone', kv: phone.kv });
+  await up(again, { role: 'parent' });
+  assert.equal(await again.engine.sweepSignalling(), true, 'the sweep ran on a ready engine');
+  assert.equal(getAt(w.db.dump(), ['f', fam.fid, 'sig', left, 'phoneoffer']), null, 'the node the phone left is removed');
+  assert.notEqual(getAt(w.db.dump(), ['f', fam.fid, 'sig', kept, 'tabanswer']), null, 'the tablet\'s node is untouched');
+  assert.deepEqual(journal(phone), [], 'and the phone no longer lists it');
+  // a removal this device makes itself, confirmed by the mailbox, unlists its node too
+  tab.engine.sigRemove(kept, 'tabanswer');
+  await until(() => journal(tab).length === 0, 'the removal is unlisted once the mailbox confirms it');
+});
+
+test('v1.3.1 (review item 13): a stream that delivers nothing is caught up AT ONCE when it closes — the inbox is read before the renewal, so a command written in that silence runs then', async () => {
+  // The inbox stream held no event: a command was written in that silence, and no event carries it. The renewal
+  // is held on the wire (its headers never come), so the only thing that can end the silence is the device's own
+  // connect timeout — the close. Before the fix the close only scheduled the renewal, and the renewal's first event
+  // was the first look at the inbox; now the close reads it at once.
+  const w = world();
+  const fam = await family();
+  const net = wire(w);
+  const tab = w.device({ key: fam.key, model: 'Tablet', fetchImpl: net.fetchImpl });
+  const phone = w.device({ key: fam.key, model: 'Phone' });
+  try {
+    await up(tab);
+    await up(phone, { role: 'parent', watch: true });
+    await until(() => phone.engine.listDevices().some((x) => x.id === tab.id() && x.online), 'the phone sees the tablet online');
+    await until(() => tab.engine.state().leased, 'the tablet sees the lease');
+    await sleep(15);
+    const inbox = fam.P.inbox(tab.id());
+    // every renewal of the inbox stream is held on the wire: no headers, no event, no close — until the device gives up
+    const held = net.stall((u, m, init) => m === 'GET' && u.includes(inbox) && !!init && !!init.headers && init.headers.Accept === 'text/event-stream');
+    w.db.dropStreams();
+    await until(() => !tab.engine.state().live, 'the stream the tablet held has ended');
+    w.advance(5000); tab.engine.tick(); // the renewal is due: it goes out, and nothing answers
+    await until(() => held.hits >= 1, 'the renewal is on the wire, and silent');
+    await phone.engine.send(tab.id(), 'pause'); // written in the silence: no event will carry it
+    await sleep(20);
+    assert.equal(tab.ran.length, 0, 'nothing has read the command yet');
+    assert.equal(tab.timers.fire(STREAM_CONNECT_MS), true, 'the silent renewal times out, and closes');
+    await until(() => tab.ran.length === 1, 'the close read the inbox at once: the command ran before any renewal');
+    assert.equal(tab.ran[0].t, 'pause');
+  } finally { await w.down(); }
 });
 
 test('a command that arrives LATE does not act; a desired state that is still valid does', async () => {
@@ -1174,7 +1232,7 @@ test('R6: an idle tablet on the polling fallback samples its inbox every IDLE_PO
     assert.ok(idleTab >= 5 && idleTab <= 7, `an idle tablet polls every ${IDLE_POLL_MS / 1000} s: ${idleTab} polls in a minute`);
     assert.ok(idlePhone >= 11 && idlePhone <= 13, `a parent phone keeps ${POLL_MS / 1000} s: ${idlePhone} polls in a minute`);
 
-    // a command sent to the idle tablet is run within one idle wait — far inside the shortest life (20 s).
+    // a command sent to the idle tablet is run within one idle wait — far inside the shortest life (30 s).
     // (No watch here: a parent watching is "in use" by design, and would void the idle measurement.)
     await phone.engine.readDevicesOnce();
     const r = await phone.engine.send(tab.id(), 'pause');
@@ -2541,9 +2599,9 @@ test('a command that RAN is always answered: its receipt is owed until it is in 
     } finally { await w.down(); }
   }
 
-  // (e) AT MOST ONCE: the id is on disk BEFORE the app's handler is called. A process that
-  //     dies under the handler never answers — and the process that starts after it does
-  //     not run the command a second time.
+  // (e) AT MOST ONCE, AND ANSWERED: the id is on disk BEFORE the app's handler is called, and the receipt is marked
+  //     "slow" before the handler runs (v1.3.1, review item 13). A process that dies under the handler never runs the
+  //     command a second time, and the process that starts after it pays "slow" — it may have been done — never silence.
   {
     const { w, fam, tab, phone } = await pair();
     try {
@@ -2552,17 +2610,18 @@ test('a command that RAN is always answered: its receipt is owed until it is in 
       await until(() => tab.ran.length === 1, 'running');
       await sleep(20);
       assert.ok(Object.keys(tab.persisted().fam.seen).includes(r.cmdId), 'its id is on disk while it runs');
-      assert.equal(tab.persisted().fam.res[r.cmdId], undefined, 'with no answer: there is none yet');
+      assert.equal(tab.persisted().fam.res[r.cmdId], 'slow', 'and its receipt is marked "slow" before the handler runs: the answer a dead process leaves');
       await tab.engine.setForeground(false);
       w.advance(1000);
       const again = w.device({ key: fam.key, model: 'Tablet', kv: tab.kv }); // a NEW process over the same storage
       await up(again);
       assert.equal(again.id(), tab.id());
       await until(() => !inboxCmds(w, fam, again), 'the command is removed');
-      await sleep(30);
+      await until(() => acksBy(w, again) === 1, 'the new process pays the receipt');
       assert.equal(again.ran.length, 0, 'and NOT run a second time');
-      assert.equal(acksBy(w, again), 0, 'nobody can answer for it');
-      assert.equal(sentOf(phone, r.cmdId).state, 'sent', 'the phone will read "no answer" — which is the truth');
+      const told = () => { const s = sentOf(phone, r.cmdId); return !!s && L.sentText(s).text === L.ACK_CODES.slow; };
+      await until(told, 'the phone is told "slow"');
+      assert.match(L.ACK_CODES.slow, /ייתכן שהפעולה בוצעה/, 'said as what it is: it may have been done');
     } finally { await w.down(); }
   }
 

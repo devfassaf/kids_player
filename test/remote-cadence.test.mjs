@@ -44,9 +44,11 @@ test('the idle gap is slower than the in-use gap — and not so slow that a comm
   assert.ok(IDLE_POLL_MS <= 15 * 1000, 'the bound below is the real ceiling; this is the readable one');
 });
 
-test('an idle poll never lets a momentary command expire on arrival: its wait, the tick and a slow send fit inside the shortest life', () => {
+test('an idle poll never lets a momentary command expire on arrival: its wait, the tick and TWO sends fit inside the shortest life', () => {
   const shortest = Math.min(...Object.values(COMMANDS).map((c) => c.ttl));
-  assert.ok(shortest >= 20 * 1000, 'the catalog floor this bound was drawn against (ping, 20 s)');
-  assert.ok(IDLE_POLL_MS + TICK_MS + SEND_TIMEOUT_MS < shortest,
-    `idle wait ${IDLE_POLL_MS} + tick ${TICK_MS} + send ${SEND_TIMEOUT_MS} must stay under the shortest life ${shortest}`);
+  // ping is the shortest life. A send can take two timeouts: rtdb.write retries on the other route
+  // after a timeout (outside the ALT_ROUTE_PROBE_MS window), so the bound counts two sends (v1.3.1).
+  assert.ok(shortest >= 30 * 1000, 'the catalog floor this bound was drawn against (ping, 30 s since v1.3.1)');
+  assert.ok(IDLE_POLL_MS + TICK_MS + 2 * SEND_TIMEOUT_MS < shortest,
+    `idle wait ${IDLE_POLL_MS} + tick ${TICK_MS} + two sends of ${SEND_TIMEOUT_MS} must stay under the shortest life ${shortest}`);
 });

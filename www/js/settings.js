@@ -75,8 +75,35 @@ export function onSettingsWritten(fn) {
   return () => { writeListeners.delete(fn); };
 }
 
-/** Whole-document write. Used by the Drive apply path, which carries real stamps already. */
-export async function putAllSettings(next) {
+/**
+ * v1.3.1 — THE QUEUE. Every read-modify-write of the settings document runs here, one at a time,
+ * in the order the calls were made, and the READ happens INSIDE the queue: an update always sees
+ * the writes made before it. Before, `putSetting` and the Drive pull each read the store, changed
+ * it and wrote it back — and the bridge answers asynchronously, so two that overlapped both read
+ * the SAME document, and the second write erased the first. A PIN, a family key or a toggle could
+ * vanish that way while a pull ran (review item 2).
+ *
+ * `mutate(doc)` receives the document read STRICTLY — a store that cannot be read rejects, and then
+ * nothing is written — and returns the document to store (or nothing, to store `doc` it changed in
+ * place). A mutator must NOT call updateSettings, putSetting or putAllSettings: the queue would wait
+ * on itself. A failed update rejects its own caller and never blocks the updates queued behind it.
+ */
+let settingsQueue = Promise.resolve();
+function queued(task) {
+  const run = settingsQueue.then(task);
+  settingsQueue = run.catch(() => {});
+  return run;
+}
+export function updateSettings(mutate) {
+  return queued(async () => {
+    const doc = await loadSettingsDoc();
+    const next = await mutate(doc);
+    await storeSettingsDoc(next === undefined ? doc : next);
+  });
+}
+
+/** THE one place the document is written. Listeners are told after the store, each in its own try. */
+async function storeSettingsDoc(next) {
   await prefSet(K, JSON.stringify({
     account: (next && next.account) || {},
     profiles: (next && next.profiles) || {}
@@ -84,24 +111,30 @@ export async function putAllSettings(next) {
   for (const fn of [...writeListeners]) { try { fn(); } catch { /* a listener never fails a write */ } }
 }
 
+/** Whole-document write. Used by the Drive apply path, which carries real stamps already. Queued like every write. */
+export function putAllSettings(next) {
+  return queued(() => storeSettingsDoc(next));
+}
+
 /** @param scope ACCOUNT for an account-wide setting, otherwise a profileId. */
 export async function putSetting(scope, name, value) {
-  // ⚠️ THE STRICT READ (v1.2.0): this is a read-modify-WRITE of the whole document. Through
-  // the forgiving reader a store that could not be READ came back as "no settings", and the
-  // write that followed replaced every setting — the parent code, the family key — with the
-  // one entry being written. A failed read fails the write; nothing is stored.
-  const all = await loadSettingsDoc();
-  if (scope !== ACCOUNT && !all.profiles[scope]) all.profiles[scope] = {};
-  const bag = scope === ACCOUNT ? all.account : all.profiles[scope];
-  // ⚠️ LATER THAN THE ENTRY IT REPLACES, WHATEVER THIS DEVICE'S CLOCK SAYS (v1.2.0). The
-  // merge is last-writer-wins by `at`, so an entry a peer once stamped in the future — its
-  // clock was a day ahead — beat every honest write after it: the parent changed the value
-  // here, saw it change, and the next backup pull put the old one back. For the remote
-  // control's family key that meant a "reset pairing" that silently did not happen.
-  const prev = bag[name];
-  const prevAt = prev && typeof prev === 'object' && Number.isFinite(Number(prev.at)) ? Number(prev.at) : 0;
-  bag[name] = { v: value, at: Math.max(Date.now(), prevAt + 1) };
-  await putAllSettings(all);
+  // ⚠️ THE STRICT READ (v1.2.0): this is a read-modify-WRITE of the whole document, and it runs inside
+  // updateSettings. Through the forgiving reader a store that could not be READ came back as "no
+  // settings", and the write that followed replaced every setting — the parent code, the family key —
+  // with the one entry being written. A failed read fails the write; nothing is stored.
+  await updateSettings((all) => {
+    if (scope !== ACCOUNT && !all.profiles[scope]) all.profiles[scope] = {};
+    const bag = scope === ACCOUNT ? all.account : all.profiles[scope];
+    // ⚠️ LATER THAN THE ENTRY IT REPLACES, WHATEVER THIS DEVICE'S CLOCK SAYS (v1.2.0). The
+    // merge is last-writer-wins by `at`, so an entry a peer once stamped in the future — its
+    // clock was a day ahead — beat every honest write after it: the parent changed the value
+    // here, saw it change, and the next backup pull put the old one back. For the remote
+    // control's family key that meant a "reset pairing" that silently did not happen.
+    const prev = bag[name];
+    const prevAt = prev && typeof prev === 'object' && Number.isFinite(Number(prev.at)) ? Number(prev.at) : 0;
+    bag[name] = { v: value, at: Math.max(Date.now(), prevAt + 1) };
+    return all;
+  });
 }
 
 /**

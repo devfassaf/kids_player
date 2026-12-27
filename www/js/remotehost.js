@@ -16,7 +16,7 @@
 
 import { createRemote } from './remote.js';
 import { createRtdb, normalizeDbUrl, typedDbUrl } from './rtdb.js';
-import { newFamilyKey, isFamilyKey, cryptoAvailable, ownerBinding } from './remotecrypto.js';
+import { newFamilyKey, isFamilyKey, cryptoAvailable, ownerBinding, keyOwnerBinding } from './remotecrypto.js';
 import { readDedupConfig, writeDedupConfig, enablePlan, ownerVerdict, familyKeyPushPlan, servicePlan } from './remotelogic.js';
 import { getSetting, getSettingStrict, putSetting, onSettingsWritten, ACCOUNT } from './settings.js';
 import { prefGet, prefSet, deviceStatus, isTv, fcmToken,
@@ -39,6 +39,9 @@ export const OWNER_SETTING = 'remoteOwner';
 let hooks = {};
 let engine = null;
 let engineUrl = null;   // the address the live engine was built for
+// v1.3.1 (review item 8): the start-up sweep of the signalling journal runs once per PROCESS, from the first ready
+// engine. A rebuild during a live call must not sweep that call's nodes.
+let sigSwept = false;
 let chain = Promise.resolve();
 // v1.3.0 — the SCREEN and the CONNECTION are apart. `screenOn`: the app is on the screen. The
 // connection stays with the screen dark while the permanent service is wanted (serviceWanted).
@@ -114,12 +117,15 @@ async function readKey() {
 }
 
 /**
- * This device's account binding: ownerBinding() of the Drive permission id of the account it is
- * signed into. '' when that cannot be established (no sign-in, no network) — never a match.
+ * This device's account, judged for ONE family key (v1.3.1): { mine, legacy }. `mine` is
+ * keyOwnerBinding(account, key) — the binding a key is minted and claimed under. `legacy` is
+ * ownerBinding(account), the v1.3.0 binding, which ownerVerdict treats as unproven. Both are ''
+ * when the account cannot be named (no sign-in, no network) — never a match.
  */
-async function accountBinding() {
+async function accountBindings(key) {
   const id = await callHook('accountId', '');
-  return ownerBinding(typeof id === 'string' ? id : '');
+  const pid = typeof id === 'string' ? id : '';
+  return { mine: await keyOwnerBinding(pid, key), legacy: await ownerBinding(pid) };
 }
 
 /**
@@ -131,7 +137,8 @@ async function keyVerdict() {
   const key = typeof k === 'string' ? k : '';
   if (key === '') return { verdict: 'none', key: '' };
   const o = await getSettingStrict(ACCOUNT, OWNER_SETTING, '');
-  const verdict = ownerVerdict({ key, bound: typeof o === 'string' ? o : '', mine: await accountBinding() });
+  const { mine, legacy } = await accountBindings(key);
+  const verdict = ownerVerdict({ key, bound: typeof o === 'string' ? o : '', mine, legacy });
   return { verdict, key };
 }
 
@@ -155,8 +162,8 @@ export async function filterFamilySettings(local, remote) {
   const text = (b, name) => (b && b[name] && typeof b[name].v === 'string' ? b[name].v : '');
   const key = text(bag.account, KEY_SETTING);
   const bound = text(bag.account, OWNER_SETTING);
-  const mine = key === '' ? '' : await accountBinding();
-  const verdict = ownerVerdict({ key, bound, mine });
+  const { mine, legacy } = key === '' ? { mine: '', legacy: '' } : await accountBindings(key);
+  const verdict = ownerVerdict({ key, bound, mine, legacy });
   const plan = familyKeyPushPlan({ verdict, key, documentKey: text(remote && remote.account, KEY_SETTING) });
   if (plan.claim) {
     await putSetting(ACCOUNT, OWNER_SETTING, mine); // this device's own store: the engine reads the binding from here
@@ -266,8 +273,9 @@ function build() {
     // while the family uses another — because a read failed.
     let url;
     try { url = await resolveDbUrlStrict(); } catch {
-      if (engine) return engine;
-      url = await resolveDbUrl();
+      // v1.3.1 (review item 12): the family's address could not be READ, so it is UNKNOWN, never "none". A
+      // running engine stays; with none, nothing is built — least of all on the database the build ships.
+      return engine;
     }
     if (engine && engineUrl === url) return engine;
     const old = engine;
@@ -298,6 +306,7 @@ function build() {
       engine.setScreen(screenOn);
       withWake(engine);
       await engine.init();
+      if (!sigSwept) void engine.sweepSignalling().then((ran) => { if (ran === true) sigSwept = true; }, () => {});
       if (keepsConnection()) await engine.setForeground(true);
       if (watching) await engine.watch();
     } finally {
@@ -599,8 +608,8 @@ export async function enableRemote() {
   if (plan === 'mint') {
     const key = newFamilyKey();
     if (!isFamilyKey(key)) return { ok: false, reason: 'nocrypto' };
-    // a key is minted for THIS account only, and only when this account can be named
-    const mine = await accountBinding();
+    // a key is minted for THIS account only, and only when this account can be named: its binding is the fingerprint of THIS key
+    const { mine } = await accountBindings(key);
     if (!mine) return { ok: false, reason: 'retry' };
     // the key FIRST: under someone else's binding a key is inert, but a binding written over a foreign key would make it this account's
     await putSetting(ACCOUNT, KEY_SETTING, key);
@@ -608,6 +617,11 @@ export async function enableRemote() {
     pushed = (await callHook('pushBackup', false)) === true;
   }
   if (plan === 'adopt' && kv.verdict === 'unclaimed') await callHook('pushBackup', false);
+  // v1.3.1 (review item 12): a key that is still unproven after the push is NOT switched on. Answering ok:true
+  // over an inert key told the parent it was on, while the engine kept it unused.
+  let after;
+  try { after = await keyVerdict(); } catch { return { ok: false, reason: 'retry' }; }
+  if (after.verdict !== 'mine') return { ok: false, reason: 'unproven' };
   await remoteRefresh();
   return { ok: true, adopted: plan === 'adopt', pushed };
 }
@@ -624,17 +638,21 @@ export async function rotateRemoteKey() {
   const b = await callHook('pullBackup', { on: false, ok: false });
   if (!b || b.on !== true) return { ok: false, reason: 'need-backup' };
   if (b.ok !== true) return { ok: false, reason: 'retry' };
-  // the new key is bound to THIS account, so the account must be nameable before anything is wiped
-  const mine = await accountBinding();
-  if (!mine) return { ok: false, reason: 'retry' };
-  const e = await build();
-  if (e) {
-    try { await e.refreshKey(); await e.wipeFamily(); } catch { /* an unreachable mailbox is left as it is */ }
-  }
   const key = newFamilyKey();
   if (!isFamilyKey(key)) return { ok: false, reason: 'nocrypto' };
+  // the new key is bound to THIS account and to its own fingerprint: the account must be nameable before anything is wiped
+  const { mine } = await accountBindings(key);
+  if (!mine) return { ok: false, reason: 'retry' };
+  const e = await build();
+  // the key being REPLACED: its mailbox is the one to empty, named before the key setting changes
+  const previous = (await keyVerdict()).key;
+  // the NEW key goes in FIRST (v1.3.1, review item 12): a failure after this leaves the family on the new key
+  // with the old mailbox still there, unread — never on a wiped mailbox under the old key
   await putSetting(ACCOUNT, KEY_SETTING, key); // the key FIRST (see enableRemote)
   await putSetting(ACCOUNT, OWNER_SETTING, mine);
+  if (e && previous) {
+    try { await e.wipeFamily(previous); } catch { /* an unreachable mailbox is left as it is */ }
+  }
   const pushed = (await callHook('pushBackup', false)) === true;
   await remoteRefresh();
   return { ok: true, pushed };

@@ -478,6 +478,9 @@ export function createRemote(deps = {}) {
           if (c.reason === 'overflow') flood();
           if (fails >= STREAM_FAILS_BEFORE_POLL && !pollingSince) { pollingSince = mono(); mode = 'poll'; }
           notify('state');
+          // the stream is gone: read the node now, so a command written in the silence is not left
+          // for the renewal (v1.3.1, review item 13). A flood, or a poll that took over, reads on its own.
+          if (mode === 'sse') void catchUp();
         }
       });
       if (!over) handle = h;
@@ -516,6 +519,37 @@ export function createRemote(deps = {}) {
       if (!Number.isFinite(ms) || ms <= 0) return;
       baseGapMs = ms;
       if (!floodBacked) pollGap = ms;
+    }
+
+    /**
+     * A stream that just CLOSED may have carried a command written while nothing listened:
+     * a silent stream the device gave up on, or a renewal still on the wire. No event will
+     * ever bring that command, so the close itself reads the node — at once, not after the
+     * renewal's backoff (v1.3.1, review item 13). The read is applied only while nothing newer
+     * is in charge: a renewal that opened meanwhile delivers the whole node as its first event,
+     * a poll that took over reads on its own, and an older read that lands late is dropped.
+     */
+    let catchSeq = 0;
+    async function catchUp() {
+      if (stopped || flooded) return;
+      const my = connSeq;
+      const seq = ++catchSeq;
+      const r = await net.get(path, { maxBytes: POLL_MAX_BYTES });
+      if (stopped || my !== connSeq || seq !== catchSeq || handle || mode !== 'sse') return;
+      if (!r.ok && r.error === 'overflow') {
+        // answered, with more than a mailbox holds: the same flood the poll would meet
+        pollGap = Math.min(pollGap * 2, FLOOD_POLL_MAX_MS);
+        floodBacked = true;
+        flood();
+        notify('state');
+        return;
+      }
+      // data only: the link is still judged by the stream's own attempts — a stream that ends says
+      // nothing about the network yet, and the next connect is the news (the test pins it)
+      if (!r.ok) return;
+      tree = applyDbEvent(null, 'put', '/', r.data);
+      synced = true;
+      onTree();
     }
 
     function tick(now) {
@@ -1039,6 +1073,10 @@ export function createRemote(deps = {}) {
           await save();
           if (!alive()) return;
         } else {
+          // AT MOST ONCE, AND ANSWERED EVEN IF THE PROCESS DIES UNDER THE HANDLER (v1.3.1, review item 13). The id AND the
+          // receipt "slow" (it may have been done) are written BEFORE anything runs: a handler that returns replaces the
+          // marker with its own answer (below); a process that ends under it pays "slow" when it is back (the start-up pass).
+          if (st && st.fam === home) home.res = noteResult(home.res, home.seen, key, 'slow');
           await save(); // AT MOST ONCE: the id is on disk before anything runs
           if (!alive()) return;
           result = await execute(cmd);
@@ -1751,11 +1789,23 @@ export function createRemote(deps = {}) {
     return { ok: rs.length === 4 && rs.every((r) => r.ok) };
   }
 
-  /** Erase everything this family ever put in the mailbox (before a key rotation / switch-off). */
-  async function wipeFamily() {
+  /**
+   * Erase everything this family ever put in the mailbox (before a key rotation / switch-off).
+   * A rotation names the key it REPLACES: that mailbox is emptied by its own address, whatever
+   * key this engine holds by the time the write lands (the engine follows the key setting, so
+   * after the new key is stored its own `fam` already points at the new family — v1.3.1, item 12).
+   */
+  async function wipeFamily(previousKey = null) {
     await init();
     if (phase !== 'ready' || !fam) return { ok: false };
-    const r = await net.remove(fam.paths.root);
+    let root = fam.paths.root;
+    if (previousKey !== null) {
+      let d = null;
+      try { d = await cryptoApi.deriveFamily(previousKey); } catch { return { ok: false }; }
+      if (!d) return { ok: false };
+      root = remotePaths(d.fid).root;
+    }
+    const r = await net.remove(root);
     noteNet(r);
     return { ok: r.ok };
   }
@@ -1900,6 +1950,9 @@ export function createRemote(deps = {}) {
     if (!path) return { ok: false, error: 'bad' };
     const env = await cryptoApi.seal(fam.encKey, aadFor('sig', session, k), value);
     if (!env) return { ok: false, error: 'seal' };
+    // v1.3.1 (review item 8): listed on this device BEFORE it is written, so a write whose answer never came
+    // (or a process that dies after it) is still a node this device can name when it next starts
+    await sigJournalAdd(session, k);
     const r = await net.put(path, env);
     noteNet(r);
     return r.ok ? { ok: true } : { ok: false, error: r.error || 'http' };
@@ -1919,10 +1972,77 @@ export function createRemote(deps = {}) {
     return value === undefined ? { ok: false, error: 'noise' } : { ok: true, value };
   }
 
-  /** Delete a signalling node once its exchange is over (best effort, like every removal). */
+  /** Delete a signalling node once its exchange is over (best effort, like every removal). A removal the
+   *  mailbox CONFIRMS is unlisted from the journal; one it does not confirm stays listed for the next start. */
   function sigRemove(session, k) {
     const path = phase === 'ready' && fam ? fam.paths.sig(session, k) : null;
-    if (path) removeQuiet(path);
+    if (!path) return;
+    net.remove(path).then((r) => {
+      noteNet(r);
+      if (r && r.ok === true) void sigJournalDrop(session, k);
+    }, () => {});
+  }
+
+  /* ---- the signalling journal (v1.3.1, review item 8) ----
+   * Every node this device WRITES is listed on the device, as [session, k] pairs under SIG_JOURNAL_KEY, before the
+   * write, and unlisted once this device removes it. A call or a peek that ends while the other side is away leaves
+   * its node in the mailbox, and so does a process that dies before its own removal. The start-up sweep
+   * (sweepSignalling) removes exactly what this device listed, and never another device's node. Every change to the
+   * list runs after the change before it, as one read and one write, so no update can write back a stale read. */
+  const SIG_JOURNAL_KEY = 'remote:sigjournal';
+  const SIG_JOURNAL_MAX = 64;
+  let sigChain = Promise.resolve();
+
+  const sigPairsOf = (raw) => (Array.isArray(raw)
+    ? raw.filter((e) => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && typeof e[1] === 'string')
+    : []);
+
+  /** Run `change(list)` on the journal after every change before it. `change` returns the new list, or null for
+   *  "nothing to write". Past the cap the OLDEST entries go, and their nodes are removed with them (best effort). */
+  function journalChange(change) {
+    const run = sigChain.then(async () => {
+      try {
+        const list = sigPairsOf(await store.get(SIG_JOURNAL_KEY));
+        const next = change(list);
+        if (next === null) return list;
+        const overflow = next.length > SIG_JOURNAL_MAX ? next.splice(0, next.length - SIG_JOURNAL_MAX) : [];
+        await store.set(SIG_JOURNAL_KEY, next);
+        if (phase === 'ready' && fam) for (const [s, k] of overflow) removeQuiet(fam.paths.sig(s, k));
+        return next;
+      } catch { return null; }   // a store that cannot be read or written never stops a write or a removal
+    });
+    sigChain = run.catch(() => null);
+    return run;
+  }
+
+  /** List a node this device is about to write. */
+  function sigJournalAdd(session, k) {
+    return journalChange((list) => (list.some((e) => e[0] === session && e[1] === k) ? null : [...list, [session, k]]));
+  }
+
+  /** Unlist a node this device has removed. */
+  function sigJournalDrop(session, k) {
+    return journalChange((list) => {
+      const next = list.filter((e) => !(e[0] === session && e[1] === k));
+      return next.length === list.length ? null : next;
+    });
+  }
+
+  /** The start-up sweep: remove every node this device still lists, that its last life wrote and did not remove.
+   *  → true when it ran (the engine is ready under its key), false when it could not run yet. */
+  async function sweepSignalling() {
+    if (phase !== 'ready' || !fam) return false;
+    await sigChain;   // the journal is read after every change in flight
+    let entries;
+    try { entries = sigPairsOf(await store.get(SIG_JOURNAL_KEY)); } catch { return false; }
+    for (const [s, k] of entries) {
+      const path = fam.paths.sig(s, k);
+      if (!path) { await sigJournalDrop(s, k); continue; }   // a name outside the rules' shape was never a node of ours
+      const r = await net.remove(path);
+      noteNet(r);
+      if (r && r.ok === true) await sigJournalDrop(s, k);
+    }
+    return true;
   }
 
   /** A clip's bytes sealed under its file name → the sealed Uint8Array, or null. */
@@ -2039,7 +2159,7 @@ export function createRemote(deps = {}) {
     init, setForeground, setScreen, beat, refreshKey, tick, touch,
     watch, unwatch, listDevices, readDevicesOnce, send, setWant, wantInfo, noteWant, forget, wipeFamily,
     setRole, setName, diagnose, state,
-    sigPut, sigGet, sigRemove, clipSeal, clipOpen, awaitAck, pollAck, noteAudit,
+    sigPut, sigGet, sigRemove, sweepSignalling, clipSeal, clipOpen, awaitAck, pollAck, noteAudit,
     sent: () => sent.slice(),
     audit: () => auditList.slice(),
     serverNow,

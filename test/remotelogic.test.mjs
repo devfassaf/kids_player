@@ -1336,6 +1336,9 @@ test('enableResultText: each way "turn on" can end, and what to do about it', ()
   assert.ok(L.enableResultText({ ok: false, reason: 'need-backup' }).text.includes('Google Drive'));
   assert.equal(L.enableResultText({ ok: false, reason: 'retry' }).kind, 'err');
   assert.equal(L.enableResultText({ ok: false, reason: 'nocrypto' }).kind, 'err');
+  // v1.3.1 (review item 12): a key that is not verified against the backup is "not switched on", never "on"
+  assert.equal(L.enableResultText({ ok: false, reason: 'unproven' }).kind, 'err');
+  assert.ok(L.enableResultText({ ok: false, reason: 'unproven' }).text.includes('לא אומת'), 'the refusal names what is missing');
   for (const junk of [null, undefined, {}, { ok: 'yes' }, { ok: false, reason: 'x' }]) assert.equal(L.enableResultText(junk).kind, 'err');
 });
 

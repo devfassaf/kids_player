@@ -99,8 +99,7 @@ the honest list of what an outsider can still do is longer than "nothing" (§4.4
   already minted a key, this one **adopts** it instead of minting a second
   (`remotelogic.enablePlan` → `need-backup | adopt | mint | retry`; a pull that could not
   be read is `retry`, never "no key exists").
-- **"Reset pairing" rotates the key**: this device first deletes the family's mailbox,
-  then writes a new key. Every other device moves to the new address when it next reads
+- **"Reset pairing" rotates the key**: this device first stores the new key, then empties the old mailbox (v1.3.1, review item 12: a reset that cannot store its key leaves the old mailbox untouched). Every other device moves to the new address when it next reads
   the settings; a device that never does (lost, sold, signed out) is simply left behind
   with a key that addresses an empty mailbox.
 - **Switching off** writes the empty key. Every device drops its connection and removes
@@ -108,7 +107,7 @@ the honest list of what an outsider can still do is longer than "nothing" (§4.4
 - The engine reads the key through an injected hook and **persists only its own state**
   (`remote:state`, `remote:audit`) — never the key.
 - **The key belongs to ONE Google account** (v1.3.0, isolation R7/R8). The synced setting
-  `remoteOwner` holds `SHA-256('kp-owner|' + permissionId)`, where `permissionId` is the Drive
+  `remoteOwner` holds `keyOwnerBinding` = `SHA-256('kp-owner|' + permissionId + '|' + SHA-256('kp-key|' + key))` (v1.3.1: the binding names the key too, so a binding left for another key does not prove this one; the v1.3.0 form, the account alone, counts as unclaimed, not as proven), where `permissionId` is the Drive
   permission id of the signed-in account (`drive.accountPermissionId`: `about.get`, cached per
   access token, so a new sign-in is read again). A device uses the key only
   when `remotelogic.ownerVerdict` says `mine` (`remotehost.readKey`). A key that is `foreign`
@@ -187,7 +186,7 @@ A valid ciphertext is not yet a command. The gates below are pure
   background; one set **forward** is indistinguishable from a device that slept, so the
   offset is left alone. Either way this session's clock is "not measured" again until a
   new probe lands, and nothing is judged in between.
-- **A command has a short life** (`ttl`, 20 s–5 min by type; a sender may shorten it,
+- **A command has a short life** (`ttl`, 30 s–5 min by type; a sender may shorten it,
   never extend it). Older ⇒ `expired`. Stamped more than 90 s ahead ⇒ `clock`.
 - **At most once.** The id of every command a tablet judged is written to its own
   storage **before** the command runs.
@@ -268,7 +267,9 @@ no `.validate` there, see §5); every reader treats a level that is not a map as
 Every family device holds the key, so every family device *can* send. The gate inside
 the family is the one the app already has: **the remote tab is behind the parent code**
 (it is a tab of the parent screen). A device marked "this is a parent's device" opens no
-inbox at all, so nothing can be sent *to* it.
+inbox for commands, so no command can be sent *to* it: its inbox stays open for one thing
+only, a video call (§14.4) that can ring it, and `processInbox` obeys nothing else there.
+Since v1.3.1 this is stated as it is: a call can reach a parent's phone; a command cannot.
 
 ### 4.6 Capture: one module, overt and armed — and the other door to a camera is a parent's own hand
 
@@ -360,7 +361,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   to/<device>/want/<name>      a desired state: lock | contain | volmax | dim          (envelope)
   to/<device>/watch            "a parent screen is watching", a 75-second lease        (envelope)
   to/<device>/clk              the server's own timestamp (the clock probe)            (number)
-  sig/<session>/<k>            the overt peek's offer and answer (§7.2); calls will reuse it         (envelope, larger)
+  sig/<session>/<k>            the overt peek's offer and answer (§7.2), and the calls' signalling (§14.4)         (envelope, larger)
 ```
 
 - Ids: `^[a-z][0-9a-z]{7,39}$` — a device id is `d` + 19 random characters, minted once
@@ -426,7 +427,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
 
 | Command | Value | Life | Same-press window | On the tablet |
 |---|---|---|---|---|
-| `ping` | — | 20 s | 0 | answered by the engine itself |
+| `ping` | — | 30 s | 0 | answered by the engine itself |
 | `pause` / `resume` | — | 30 s | 2 s | the player. A parent's pause is a person's pause, **always** — also when the video is already silent under a message card — so a call that ends, the boot nudge or the card's dismissal will not undo it. "Carry on" under a card waits for the card to go (`remotelogic.transportPlan`) |
 | `next` | — | 30 s | 2 s | the grid's own order, wrapped gifts skipped, no wrap-around |
 | `stop` | — | 30 s | 3 s | what a video that ends does: back to where the child came from |
@@ -481,7 +482,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   the receipt is written — so a network that fails under the answer, or an app that
   goes to the background while the handler runs, still ends in a receipt (paid by the
   next pass, or the next session; at once when the network returns). A receipt that
-  could not be written for ten minutes is let go, and its command with it.
+  could not be written for ten minutes is let go, and its command with it. Before a command runs, its receipt is written as `slow` ("it may have been done"), so a process that dies under the handler still answers, with that word, when it is back (v1.3.1, review item 13).
 - **A handler's word is not trusted to be an answer.** "Done" (and "applied", for a
   standing request) is said only for exactly `ok === true`; a failure is reported under
   one of the catalog's own codes and never under `ok` (`remotelogic.failureCode`). A
@@ -626,6 +627,7 @@ request): the rest of up to 64 MB is not fetched for nobody.
 
 **Known bounds** — accepted, and written down so that nobody "fixes" one by accident:
 
+- **The signalling mailbox has no count cap** (v1.3.1, review item 6). The rules' `sig` branch does not limit how many sessions a holder of the family key can write. The local clean-up (a hang-up removed after two slow poll cycles, and the start-up sweep of `remote:sigjournal`) bounds only this device's own leftovers. A cap is a rules change, deployed by hand (REMOTE_SETUP.md); it is not in 1.3.1 and needs its own emulator test first.
 - **The newer recording wins.** A recording that reaches the card while another is on
   it replaces it; one that is refused before it gets there (not found, not playable)
   leaves the card as it was — a recording still loading on it included. A *handler*
@@ -704,7 +706,7 @@ Built in v1.3.0; not yet run on a device (TESTING.md, "Overt peek (v1.3.0)").
   launch, 1.5 s after the remote control starts, on whichever device opens it; one sweep removes at
   most 25. `peekRetentionPlan` names a file only if it carries the clip tag AND the clip name prefix,
   is older than the cutoff, and is not in the protected set; a sweep that cannot read the backup's id
-  removes nothing. No server runs a clock, so a clip can outlive 30 days when no device is opened in
+  removes nothing. The cutoff is read on the database's clock, and only once a device has measured it: a device whose clock nobody measured removes nothing (v1.3.1, review item 4). No server runs a clock, so a clip can outlive 30 days when no device is opened in
   that time (§14.2).
 - **Live view.** WebRTC between the two devices with `iceServers: []`: host candidates only, so the
   picture needs the same local network, and nothing relays it. The phone creates a receive-only
@@ -872,7 +874,7 @@ the code, and both are pinned by tests.
 
 - **The permanent service.** A controlled device whose engine is `ready` (`remotehost.serviceWanted`)
   starts `RemoteControlService`, a native foreground service of type `specialUse` with a
-  low-importance, silent notification ("שליטה מרחוק פעילה"). While it runs, the connection stays open
+  low-importance, silent notification ("שליטה מרחוק פעילה"). The press that switches remote control on asks for the notification permission in the same press (v1.3.1, review item 9; `POST_NOTIFICATIONS` is declared since v1.0.64, so no new permission): without it the service still runs, but neither its notification nor the wake's is shown, and the notifications row of the remote tab says "התראות כבויות" and offers the button again. While it runs, the connection stays open
   with the screen off (`keepsConnection()`: the screen is on, or the device is wanted and the native side confirmed its service started, `serviceOn === true`). The service is started only from the
   foreground, because Android 12+ refuses background starts: `servicePlan` asks for a start only while
   the screen is on, asks again when the screen comes back (an idempotent re-start), and stops the
@@ -944,7 +946,7 @@ bundler, no dependency.
   ceiling (2 MiB; 512 KiB for a polled mailbox) and no further.
 - The stream has a staleness watchdog (90 s; a stream that opened, never heard a
   keep-alive and went quiet doubles it — 180, 360, up to 600 s — instead of flapping)
-  and reconnects with backoff (1 → 30 s). **A stream earns a fast reconnect by
+  and reconnects with backoff (1 → 30 s). **A stream that closes is read at once** (v1.3.1, review item 13): the close of any stream — the watchdog's, a cut one, a renewal that never answered — reads the node once, so a command written in that silence does not wait for the renewal's backoff. That read says nothing about the link, which the stream's own attempts still judge. **A stream earns a fast reconnect by
   holding**: only one that stayed open 30 s resets the failure count, so a path that
   opens a stream and cuts it straight away is counted as failing and reaches the
   fallback built for it. After three failed connections a device **polls every 5 s**
@@ -955,8 +957,8 @@ bundler, no dependency.
   key for `IDLE_AFTER_MS` (2 minutes; `remoteTouch` is called from the one input handler, and a
   return to the foreground counts too); no video playing, no call, no card or dialog, no clip
   being recorded (`remoteInUse`); and no parent watching it (a live watch lease). The idle wait
-  is bounded: `IDLE_POLL_MS + TICK_MS + SEND_TIMEOUT_MS` must stay below the shortest command
-  life, the ping's 20 s, and `test/remote-cadence.test.mjs` pins it. So a momentary command
+  is bounded: `IDLE_POLL_MS + TICK_MS + 2 * SEND_TIMEOUT_MS` must stay below the shortest command
+  life, the ping's 30 s (v1.3.1: a send may take two timeouts, the write's second route), and `test/remote-cadence.test.mjs` pins it. So a momentary command
   reaches an idle tablet in time, and a command that arrives after its life is refused as
   expired, never run late. A flood's backoff is never lowered by the cadence, and a parent's
   phone keeps 5 s. Streams are unchanged: a stream pushes, so there is no interval to slow.
@@ -1336,7 +1338,8 @@ choice was made. What was built:
   shows Android's own location dialog. A refusal writes nothing and leaves the switch off
   (`no-permission`); the grant can also be given in Android's settings for the app.
 - The read is native only (`platform.locationRead` → `KidsNative.locationRead`): a last-known fix
-  younger than 2 minutes, else one update from GPS or the network, with a 20 s timeout; `disabled`
+  younger than 2 minutes, else one update from GPS or the network, with a 6 s native timeout
+  (`LOC_TIMEOUT_MS`, pinned equal to the JS bound `LOC_NATIVE_TIMEOUT_MS`; the JS wait is 6.5 s); `disabled`
   when location services are off. No browser geolocation API exists under `www/js`.
 - Overt: a banner (`#loc-banner`, `locationBannerText('read')`) is on screen before the read, and
   says the point was saved afterwards (`'done'`, a few seconds).
@@ -1412,8 +1415,9 @@ whose app is closed.
 - **Ringing.** A call is the `call` command (`ring`, or `cancel` with a session id). The callee judges it on its own device before anything shows (`calllogic.judgeRing`, `judgeCancel`), and a refusal is an answer, one of `CALLEE_REFUSALS`: `call-off` when calls are off there, `native` without a camera, `not-foreground` when the app is not on the screen, `call-busy` when a peek, a card, a dialog or another call is running, `no-permission` when the camera or the microphone is not granted. A call nobody answers within `CALL_RING_MS` (40 s) times out; the connection must come up within `CALL_CONNECT_MS` (25 s); a call lasts at most `CALL_MAX_MS` (one hour).
 - **States.** The caller runs `idle → ringing-out → connecting → live → ended`, the callee `idle → ringing-in → connecting → live → ended` (`calllogic.nextCallState`, pure). Turning the switch off ends a call (`off`); leaving the screen ends it (`background`); a fullscreen video or the site viewer covers the app and ends it (`covered`). Each end is a sentence on both screens (`endReasonText`) and a line in both activity logs.
 - **Outside the home network (an experiment, OFF by default).** The family's switch is the synced ACCOUNT setting `callStun`, read into memory by `app.js` and written from the remote tab's box "שיחות מחוץ לבית (ניסוי)" (`callstun.js`, pure). ON adds ONE public STUN server to each call's peer link, `stun:stun.cloudflare.com:3478` (Cloudflare's free endpoint on UDP 3478, with no account and no key, as its developer documentation shows). Each device learns its public address from it, and the two devices then try a direct connection. No TURN server exists anywhere in the code: `peek.js`'s `callServers` drops every server except STUN, pinned by `test/call-stun.test.mjs`. What is disclosed: each device's public address to the STUN server, with the time of its request, and each device's public address to the other device. The switch takes effect on the next call; a network that blocks the direct path fails the call. The live view is unaffected: its peer link has no server at all.
-- **Signalling.** Three sealed values under `f/<fid>/sig/<session>/`: `calloffer` (the caller's session description), `callanswer` (the callee's), `callhangup` (`{ reason }`). Each side removes what it wrote when the call ends, and the side that read a hang-up removes that too (`callsession.js`). The rules name `sig` (§5), and the emulator agrees with them.
+- **Signalling.** Three sealed values under `f/<fid>/sig/<session>/`: `calloffer` (the caller's session description), `callanswer` (the callee's), `callhangup` (`{ reason }`). Each side removes what it wrote when the call ends. A hang-up a side wrote is removed two of the slowest poll cycles later even if the other side never reads it (v1.3.1, review item 8: a peer that had gone away used to leave it for ever), and the side that read a hang-up removes that too (`callsession.js`). Every signalling node a device writes is journaled under `remote:sigjournal` until its removal is confirmed, and the next start removes what is left (`sweepSignalling`, once per process). The rules name `sig` (§5), and the emulator agrees with them.
 - **Media.** Only `peek.js` names the capture and peer APIs (§4.6). `createCallMedia` opens the lens and builds one peer link. The caller's lens opens at once after its own tap on a device in the picker; the callee's opens after its own tap on "לענות". The peer is `new RTCPeerConnection({ iceServers })`, where `iceServers` is `[]` by default: host candidates only, so a call works on the same local network and nowhere else, and no STUN or TURN server is contacted. With the family's experiment switch ON it is the one public STUN server of the bullet above, and nothing else. `createCallMedia` builds no recorder, so nothing is recorded or written to Drive. Picture and sound travel directly between the two devices, encrypted by WebRTC (DTLS-SRTP).
+- **Decisions (v1.3.1).** (1) Calls are on by default and ring under a rest lock, as decided on 27.12.2026 ("פעיל, גם תחת נעילה"): a rest lock is not one of `CALLEE_REFUSALS`, so a locked tablet rings, and its camera and microphone open when the child accepts. (2) `callDial` refuses while this device is capturing a peek ("אי אפשר להתקשר בזמן שההצצה פעילה"), so no call is raised over a live capture (review item 7). (3) Known bound: the rules do not yet cap how many `sig` sessions a holder of the family key can write. A cap is a rules change, deployed by hand (REMOTE_SETUP.md), and the rules reference lists no child count on its snapshot (checked 27.12.2026), so a cap needs a design of its own, tested in the emulator first; the local clean-up above keeps a device's own leftovers from piling up in the meantime.
 - **Permissions.** The camera and the microphone are asked when the calls switch is turned on, and by the remote tab's grant button (`callAskGrants` in app.js, which calls the call media's `askGrants`; a refusal leaves the switch off); both are read back through `platform.mediaPermissions`. No permission was added for calls: `CAMERA`, `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS` are declared already, for the peek.
 - **Reading the registry.** The home button's state comes from the device registry: read when the home screen is entered, and again every `CALL_HOME_EVERY_MS` (5 minutes) while the home screen is in the foreground (`app.initCalls`). The inbox is now opened by a parent's phone as well as by the tablet, so each foreground parent phone holds one more connection (§13); that is the cost of being rung.
 - **Not verified on a device:** a ring on a tablet whose app is on the screen, picture and sound in both directions, the echo, a call across two networks (expected: no link, and the app says so), what Android does to a call when the screen turns off, and the first-call prompt. The device items are in [TESTING.md](TESTING.md), "Calls, key ownership, PIN and idle cadence (v1.3.0)".
@@ -1525,6 +1529,17 @@ links lines and the PiP X close):
   browser. Their node tests and source guards stand in for that, and the device items are open.
 - **Independent review**: none has been made of the calls or of this change. The review before a
   release is the user's gate (§15).
+
+### 15.2 v1.3.1 against the gate (the release tag v1.3.1)
+
+What holds in the 1.3.1 tree (the review fixes of v1.3.0: §4.1, §7.2, §8.2, §9, §14.4, and the PiP receiver):
+
+- **Verified**: `npm test` 1640 of 1640, the five new tests of `test/pip-receiver.test.mjs` among them; the pure rules and the engines in node and against the database emulator (the key rotation order, the settings queue, the owner binding, the cadence, the stream close, the signalling sweep, the calls under the rest lock); the native half as text (`remote-native.test.mjs` and `pip-receiver.test.mjs`: the explicit receiver, `exported="false"` with no intent filter in both manifests, the permission set unchanged); the release build and `apk:verify`, run before the tag.
+- **Planted regressions**: proven red for the key rotation order (item 12), for the stream close (item 13(b): it failed before the fix), and for the PiP receiver (item 13(c): an implicit broadcast and an exported receiver each failed one guard). The other new guards were not planted.
+- **Not verified**: anything on a device (TESTING.md, "v1.3.1 review fixes — device items"). `firebase/database.rules.json` did not change and was not redeployed.
+- **Browser verification**: not run; the in-app preview is not enabled on this install.
+- **Independent review**: none of the 1.3.1 diff. Its findings are those of the review of 1.3.0 (§15.1), each answered by a fix and a test.
+- **Decision**: released on the maintainer's go-ahead of 27.12.2026, with the device checklist, the planted regressions for every guard, the browser run and an independent review of this diff still open, as 1.2.0 and 1.3.0 were released with their gaps recorded here.
 
 ## 16. Handoff for the next session
 

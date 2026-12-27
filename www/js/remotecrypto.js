@@ -76,14 +76,31 @@ export function isFamilyKey(s) {
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
 
 /**
- * The Google account a family key belongs to, as a value that may sit in the synced settings:
- * SHA-256 (lowercase hex) of the account's Drive permission id under a fixed label. The id is
- * never stored — only this digest. '' when the id is unknown or WebCrypto is absent; callers
- * treat '' as "cannot tell", never as a match.
+ * LEGACY (v1.3.0) — the Google account's binding WITHOUT the key: SHA-256 (lowercase hex) of the
+ * account's Drive permission id under a fixed label. Nothing writes it any more: keyOwnerBinding
+ * binds the key itself, because the key and its binding merge separately and this one said nothing
+ * about the key (review item 1). It is kept ONLY so ownerVerdict can recognise a binding an older
+ * build wrote, and treat it as unproven. '' when the id is unknown or WebCrypto is absent.
  */
 export async function ownerBinding(permissionId) {
   if (typeof permissionId !== 'string' || permissionId === '' || !cryptoAvailable()) return '';
   const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode('kp-owner|' + permissionId));
+  return hex(new Uint8Array(digest));
+}
+
+/**
+ * The owner binding of ONE family key (v1.3.1): SHA-256 (lowercase hex) of the account's Drive
+ * permission id and a digest of the key itself, under fixed labels:
+ *   H('kp-owner|' + permissionId + '|' + H('kp-key|' + key))
+ * The key is inside the binding, so a binding can only describe the key it was made for. The two
+ * synced settings merge separately, each by its own timestamp; with the account alone in the
+ * binding, a device could end up holding account X's key beside account Y's binding and call the key
+ * Y's. '' when either part is missing or WebCrypto is absent — callers treat '' as "cannot tell".
+ */
+export async function keyOwnerBinding(permissionId, key) {
+  if (typeof permissionId !== 'string' || permissionId === '' || typeof key !== 'string' || key === '' || !cryptoAvailable()) return '';
+  const keyDigest = hex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode('kp-key|' + key))));
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode('kp-owner|' + permissionId + '|' + keyDigest));
   return hex(new Uint8Array(digest));
 }
 

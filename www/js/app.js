@@ -13,7 +13,7 @@ import { playItem, stop, playbackState, pauseCurrent, resumeCurrent, seekRelativ
 import { clearCache } from './media.js';
 import { onAppResume, onAppPause, onBackButton, exitApp, prefGet, prefSet, prefRemove,
   siteViewerAvailable, openSiteViewer, closeSiteViewer, siteViewerCurrentUrl, clearSiteData, onSiteEvent,
-  setOrientation, httpGetBlob, audioMode, startBackgroundPlayback, stopBackgroundPlayback, onPlaybackCommand, ensureNotificationPermission,
+  setOrientation, httpGetBlob, audioMode, startBackgroundPlayback, stopBackgroundPlayback, onPlaybackCommand, ensureNotificationPermission, notificationsGranted,
   pipSupported, setPipState, onPipChanged, onPipHidden, setKioskGuard, allowLeave,
   deviceStatus, mediaPermissions, setDeviceVolume, setVolumePolicy, setScreenBrightness, speakText, stopSpeaking } from './platform.js';
 import { canonicalSitePrefix, ruleCandidatesFor, ruleIdFor, shortcutIdFor,
@@ -11188,6 +11188,8 @@ async function remoteCallCommand(x) {
 async function callDial(deviceId) {
   const s = callSessionNow();
   if (!s || !callsOn) return;
+  // v1.3.1 (review item 7): a peek is capturing this device — the call is refused before anything is raised or sent
+  if (peekCapture.state() === 'capturing') { toast('אי אפשר להתקשר בזמן שההצצה פעילה', 'err'); return; }
   const rec = callDeviceList().find((d) => d && d.id === deviceId);
   // the caller's call screen is a CARD too (C4): what the child has open is closed, a fullscreen video is
   // left and the video waits under it. Only when this dial raises it: a call already on keeps its own hold
@@ -11362,9 +11364,14 @@ function initCalls() {
 }
 
 /** The 30-day retention of the clips (peeklogic.PEEK_KEEP_MS): whichever device opens the app
- *  next sweeps them. Best effort and silent — with no Drive connection there is nothing to sweep. */
+ *  next sweeps them. Best effort and silent — with no Drive connection there is nothing to sweep.
+ *  The cutoff is counted on the SERVER's clock, and only once THIS session measured it (v1.3.1,
+ *  review item 4): a device clock set ahead would take away clips that are not yet 30 days old. */
 function sweepPeekClips() {
-  driveMedia.sweepClips(Date.now()).catch(() => {});
+  const r = remoteNow();
+  const now = r && r.state().clock === true ? r.serverNow() : null;
+  if (now === null) return; // nothing is swept on a clock nobody measured; the next launch asks again
+  driveMedia.sweepClips(now).catch(() => {});
 }
 
 /* ---- the one-shot location read (v1.3.0) — docs/REMOTE_CONTROL.md §14.3 ----
@@ -11500,7 +11507,9 @@ function phase2PanelDeps() {
     },
     // the wake's notification grant (Android 13+): asked ONLY on a parent's press, never at launch
     notify: {
-      request: async () => { const r = await notifyPermission(); return { granted: !!r && r.granted === true }; }
+      request: async () => { const r = await notifyPermission(); return { granted: !!r && r.granted === true }; },
+      // v1.3.1 (plan item 9): a READ, never asked — the row says whether the grant is held now (null = not read)
+      granted: () => notificationsGranted()
     },
     wake: {
       settings: async () => readWakeSettings({

@@ -30,7 +30,7 @@ import {
   getDeletedCustomFolders, putDeletedCustomFolders,
   loadDenyRecords, denyActive, tx, profScope, putVideoStates, getVideoState, purgeProfile
 } from './db.js';
-import { getAllSettingsStrict, putAllSettings, mergeSettings } from './settings.js';
+import { getAllSettingsStrict, updateSettings, mergeSettings } from './settings.js';
 import { getDeletedProfiles, putDeletedProfiles, mergeDeletedProfiles } from './store.js';
 
 const DRIVE = 'https://www.googleapis.com/drive/v3';
@@ -1018,10 +1018,11 @@ async function applyRemoteDoc(doc) {
   // predates it. The merged entries keep their ORIGINAL `at` — restamping an applied
   // record would make it instantly newer than the peer's and the two would ping-pong
   // forever (the same reason mergeChannelForApply exists). The local side is the STRICT
-  // read (v1.2.0): merged into settings that could not be READ, the peer's older answers
-  // would simply replace this device's newer ones — the apply rejects instead, and the
-  // next pull does it properly.
-  if (doc.settings) await putAllSettings(mergeSettings(await getAllSettingsStrict(), doc.settings));
+  // read STRICTLY, inside the settings queue (v1.3.1): merged into settings that could not be READ,
+  // the peer's older answers would simply replace this device's newer ones — the update rejects
+  // instead, and the next pull does it properly. The read and the write are ONE queued update, so a
+  // write that lands while this pull runs is merged in, never erased (review item 2).
+  if (doc.settings) await updateSettings((local) => mergeSettings(local, doc.settings));
 
   // v1.0.25 — a peer's deleted-profile tombstones become OURS. Without this only the
   // device that pressed delete remembers, so every other device keeps pushing the profile

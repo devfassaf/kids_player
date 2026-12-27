@@ -117,9 +117,9 @@
       <b>שיחות וידאו בין מכשירי המשפחה</b> (מגרסה 1.3.0, פעילות כברירת מחדל, וניתנות לכיבוי בלשונית
       השליטה מרחוק, במכשיר עצמו). השיחה מתאפשרת <b>ברשת הביתית</b>, בין מכשירי המשפחה בלבד: אין
       שרת ממסר. מחוץ לרשת הביתית השיחה אפשרית רק אם ההורים הדליקו במשפחה את הניסוי <b>שיחות מחוץ לבית</b> (כבוי כברירת מחדל). בניסוי, כל מכשיר מבקש מהשרת הציבורי STUN של Cloudflare את כתובתו החיצונית, והמכשיר השני רואה אותה. השרת מקבל את הכתובת הציבורית ואת זמן הבקשה, ומה שהוא שומר נקבע במדיניות הפרטיות שלו. התמונה והקול עוברים ישירות בין המכשירים ואינם עוברים דרך שרת, ואם הרשת חוסמת חיבור ישיר השיחה לא תתחבר. המצלמה והמיקרופון נפתחים <b>רק אחרי שאדם במכשיר לחץ</b>
-      על המכשיר שאליו רוצים להתקשר ברשימה "למי להתקשר?" (המתקשר), או על "לענות" (הנענה), ונסגרים כשהשיחה מסתיימת. השיחה <b>אינה מוקלטת</b>.
+      על המכשיר שאליו רוצים להתקשר ברשימה "למי להתקשר?" (המתקשר), או על "לענות" (הנענה), ונסגרים כשהשיחה מסתיימת. השיחה <b>אינה מוקלטת</b>. שיחה יכולה לצלצל גם כשהמכשיר נמצא תחת נעילת מנוחה (השיחות פעילות כברירת מחדל); אם הילד מקבל אותה, המצלמה והמיקרופון נפתחים באותו רגע.
       ההזמנה והתשובה לשיחה נשלחות דרך מסד הנתונים <b>מוצפנות במפתח המשפחה</b>, ונמחקות כשהשיחה
-      מסתיימת. התמונה והקול עוברים ישירות בין המכשירים, ו-WebRTC מצפין אותם.
+      מסתיימת (בדרך כלל תוך שניות ספורות); אם המכשיר לא הצליח למחוק אותן, הוא מוחק אותן בפתיחה הבאה של האפליקציה. התמונה והקול עוברים ישירות בין המכשירים, ו-WebRTC מצפין אותם.
     </li>
     <li>
       <b>המפתח נקשר לחשבון ה-Google שבו נוצר.</b> מכשיר שמחובר לחשבון Google אחר אינו משתמש במפתח
@@ -160,6 +160,9 @@
   </p>
   <ul>
     <li>
+      <b>What the operator of the database can see.</b> Only a random address of your family's mailbox, random device ids inside it (the <code>dev</code> field), the kind of record (for example: that a command was sent, or that a standing lock is set, without its details), when it was written and how large it is; during a live view also a random connection id and the time of the offer and the answer. Google, like any internet service, sees the device's IP address.
+    </li>
+    <li>
       <b>Location.</b> A parent switches it on on the child's device itself, behind the parent
       code; the switch is kept on that device only. The device then reads its location once per
       parent request, only while the app is on its screen, and shows a notice on the screen while
@@ -185,18 +188,18 @@
       device's settings.
     </li>
     <li>
-      <b>Camera and microphone.</b> Used only for the overt peek on the child's device, after a
+      <b>Camera and microphone.</b> Used for the overt peek on the child's device, after a
       parent arms it there; a banner and a sound show while it records. A clip is encrypted with
       the family key and kept in your own Google Drive for <b>30 days</b>. The live view goes
-      directly between your two devices and works only on the same local network.
+      directly between your two devices and works only on the same local network. Video calls use the camera and microphone too (see below): a call can ring even while the child's device is under a rest lock, and if the child accepts it, the camera and microphone open at that moment and close when the call ends.
     </li>
     <li>
       <b>Video calls between your devices</b> (version 1.3.0, on by default and switchable on each
       device in its own remote-control tab). They work on your home network and between
       your family's devices: there is no relay server. Outside the home network a call is possible only if a parent turns on the family's experiment "calls outside the home" (off by default). In that experiment each device asks Cloudflare's public STUN server for its public address, and the other device sees it. The STUN server receives that public address and the time of the request; what it keeps is set by its own privacy policy. The picture and sound go directly between the devices and never through a server; if the network blocks a direct connection, the call does not connect. The camera and microphone open only after a
       person on that device chooses whom to call (the caller) or answers the ring (the person called), and they close when the call ends. Calls are
-      <b>not recorded</b>. The invitation and the answer travel through the database, <b>encrypted
-      with the family key</b>, and are deleted when the call ends. Picture and sound go directly
+      <b>not recorded</b>. A call can ring even while the device is under a rest lock; if the child accepts it, the camera and microphone open then. The invitation and the answer travel through the database, <b>encrypted
+      with the family key</b>, and are deleted when the call ends (normally within seconds; a device that could not delete them deletes them the next time the app starts). Picture and sound go directly
       between the devices, encrypted by WebRTC.
     </li>
     <li>
@@ -205,7 +208,7 @@
       feature off.
     </li>
     <li>
-      <b>No third party</b> receives any of this. The only services involved are Google's, in your
+      <b>No third party</b> receives any of this, with one exception: when a parent turns on the family's experiment "calls outside the home" (off by default), each device's public IP address goes to Cloudflare's public STUN server, as described in the calls bullet above. The only other services involved are Google's, in your
       own account or the ones named above: Google Drive, Firebase, Firebase Cloud Messaging and your
       own Apps Script relay.
     </li>
@@ -239,7 +242,10 @@
       שום הרשאה: לא בחשבון Google ולא במכשיר.
     </li>
     <li>
-      <b>גרסה 1.3.0:</b> נוספה ההצצה הגלויה, כבויה כברירת מחדל. נוספו גם שיחות וידאו בין מכשירי המשפחה ברשת הביתית, פעילות כברירת מחדל וניתנות לכיבוי, וניסוי כבוי כברירת מחדל (<b>שיחות מחוץ לבית</b>) שמאפשר שיחות גם מחוץ לרשת הביתית דרך שרת STUN ציבורי. ההורה מפעיל אותה במכשיר הילד בקוד ההורה, והיא נכבית בכל הפעלה מחדש של האפליקציה. לראשונה האפליקציה מבקשת הרשאות <b>מצלמה</b> ו<b>מיקרופון</b>, במכשיר הילד רק כשההורה מפעיל את ההצצה, ובמכשיר ההורה בלחיצה הראשונה על כפתור "צילום סרטון" (אנדרואיד עשוי לשאול על הרשאת המצלמה). הרשאת הגדרות השמע נכללת במניפסט וניתנת בהתקנה, בלי שאלה. ההצצה נשמרת כקובץ <b>מוצפן</b> בתיקייה נפרדת בדרייב של המשפחה ("הצצות KidsPlayer"), ומנוגנת רק במכשירי ההורים. בדרייב נשמר ממנה קובץ מוצפן בלבד; המפתח נמצא בקובץ הגיבוי שבדרייב, כך שמי שפותח את הדרייב שלכם יכול לפתוח גם אותו. ההצצה נמחקת לצמיתות אחרי <b>30 יום</b>, בפתיחה הבאה של האפליקציה במכשיר כלשהו. תצוגה חיה עובדת רק כשהמכשירים באותה רשת ביתית, ואינה עוברת דרך שרת. ההצעה והתשובה של החיבור עוברות דרך Firebase מוצפנות, ונמחקות כשההצצה מסתיימת.
+      <b>גרסה 1.3.0:</b> נוספה ההצצה הגלויה, כבויה כברירת מחדל. נוספו גם שיחות וידאו בין מכשירי המשפחה ברשת הביתית, פעילות כברירת מחדל וניתנות לכיבוי, וניסוי כבוי כברירת מחדל (<b>שיחות מחוץ לבית</b>) שמאפשר שיחות גם מחוץ לרשת הביתית דרך שרת STUN ציבורי. ההורה מפעיל אותה במכשיר הילד בקוד ההורה, והיא נכבית בכל הפעלה מחדש של האפליקציה. לראשונה האפליקציה מבקשת הרשאות <b>מצלמה</b> ו<b>מיקרופון</b>, במכשיר הילד רק כשההורה מפעיל את ההצצה, או כשאדם במכשיר לוחץ על חיוג או על מענה לשיחת וידאו, ובמכשיר ההורה בלחיצה הראשונה על כפתור "צילום סרטון" (אנדרואיד עשוי לשאול על הרשאת המצלמה). הרשאת הגדרות השמע נכללת במניפסט וניתנת בהתקנה, בלי שאלה. ההצצה נשמרת כקובץ <b>מוצפן</b> בתיקייה נפרדת בדרייב של המשפחה ("הצצות KidsPlayer"), ומנוגנת רק במכשירי ההורים. בדרייב נשמר ממנה קובץ מוצפן בלבד; המפתח נמצא בקובץ הגיבוי שבדרייב, כך שמי שפותח את הדרייב שלכם יכול לפתוח גם אותו. ההצצה נמחקת לצמיתות אחרי <b>30 יום</b>, בפתיחה הבאה של האפליקציה במכשיר כלשהו. תצוגה חיה עובדת רק כשהמכשירים באותה רשת ביתית, ואינה עוברת דרך שרת. ההצעה והתשובה של החיבור עוברות דרך Firebase מוצפנות, ונמחקות כשההצצה מסתיימת.
+    </li>
+    <li>
+      <b>גרסה 1.3.1:</b> כשההורה מפעיל את השליטה מרחוק במכשיר, האפליקציה מבקשת הרשאה <b>להציג התראות</b> (ההרשאה כבר הייתה מוצהרת במניפסט, ואין הרשאה חדשה), כדי שהתראת השירות שמחזיקה את החיבור תוצג. מפתח המשפחה נקשר לחשבון Google שבו הוא נוצר: מכשיר שמחובר לחשבון אחר לא ישתמש בו. הזמנות ותשובות לשיחה שהמכשיר כתב ולא הצליח למחוק נמחקות בפתיחה הבאה של האפליקציה.
     </li>
   </ul>
 
@@ -249,7 +255,7 @@
       אינה אוספת, שולחת או מעבדת מידע קריא בשרתים שלנו — אין לנו שרתים משלנו. "שליטה
       מרחוק", אם הופעלה, מעבירה הודעות מוצפנות דרך Firebase, ואיננו יכולים לקרוא אותן.
     </li>
-    <li>אינה מוכרת, משכירה או משתפת מידע עם צד שלישי.</li>
+    <li>אינה מוכרת, משכירה או משתפת מידע עם צד שלישי, למעט כתובת ה-IP הציבורית שמגיעה לשרת ה-STUN של Cloudflare, כשההורים מפעילים במשפחה את הניסוי "שיחות מחוץ לבית" (כבוי כברירת מחדל).</li>
     <li>אינה ניגשת לקבצים, אנשי קשר, מיקום או נתונים אחרים מעבר למתואר לעיל.</li>
     <li lang="en" dir="ltr">
       <b>Superseded in version 1.3.0 for location:</b> location is read only as described in
@@ -257,7 +263,7 @@
     </li>
     <li>
       בייצוא רשימת לינקים היא כותבת <b>רק</b> לתיקייה הפרטית של האפליקציה במכשיר;
-      בייבוא היא קוראת <b>רק</b> את הקובץ היחיד שבחרתם במפורש.
+      בייבוא היא קוראת את הקובץ שבחרתם, ואם הוא מפנה לתיקייה בדרייב שלכם — גם את הקבצים שבתיקייה ההיא בדרייב, דרך חשבון ה-Google שלכם.
     </li>
     <li>אינה מציגה פרסומות ואינה עוקבת אחרי הילד.</li>
   </ul>
@@ -268,7 +274,7 @@
     בקובץ הגיבוי היחיד שבגוגל דרייב הפרטי שלכם. אין עותק אצל המפתח או אצל כל גורם אחר.
     כש"שליטה מרחוק" פועלת, ההודעות המוצפנות שלה נשמרות גם במסד נתונים של Firebase (ראו
     <a href="#remote">שליטה מרחוק</a>); אי אפשר לקרוא אותן בלי המפתח שבידיכם. הודעות
-    מוקלטות ששלחתם לילד נשמרות זמנית בדרייב שלכם, וכך גם הצצות מוצפנות שההורה הפעיל, כמתואר למעלה.
+    מוקלטות ששלחתם לילד נשמרות זמנית בדרייב שלכם, וכך גם הצצות מוצפנות שההורה הפעיל, וכן נקודות מיקום מוצפנות שההורה ביקש (כל נקודה נשמרת כקובץ בדרייב הפרטי שלכם ונמחקת לצמיתות אחרי 30 יום), כמתואר למעלה.
   </p>
   <p>
     <b>קובץ לינקים שאתם מייצאים</b> נשמר בתיקייה הפרטית של האפליקציה במכשיר
@@ -291,7 +297,7 @@
 
   <h2>מחיקת נתונים</h2>
   <p>
-    ניתן למחוק את קובץ הגיבוי — ואת ההודעות המוקלטות ששלחתם ואת ההצצות — ישירות מגוגל דרייב,
+    ניתן למחוק את קובץ הגיבוי — ואת ההודעות המוקלטות ששלחתם, ואת ההצצות ונקודות המיקום — ישירות מגוגל דרייב,
     ולהסיר את האפליקציה כדי למחוק את כל הנתונים המקומיים. ניתוק החשבון בכל עת דרך מסך
     ההורים.
   </p>

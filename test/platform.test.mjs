@@ -551,3 +551,24 @@ test('notifyPermission answers granted only for a literal true (v1.3.0)', async 
   withPlugins({ KidsNative: { notifyPermission: async () => ({ granted: true }) } });
   assert.deepEqual(await plat.notifyPermission(), { granted: true });
 });
+
+test('notificationsGranted reads the grant and never asks: only a literal boolean is an answer (v1.3.1)', async () => {
+  await statusQuo('notificationsGranted', null);
+  for (const junk of [null, 'true', 1, {}, { granted: 1 }, { granted: 'yes' }]) {
+    withPlugins({ KidsNative: { notificationsGranted: async () => junk } });
+    assert.equal(await plat.notificationsGranted(), null, `junk ${JSON.stringify(junk)}`);
+  }
+  withPlugins({ KidsNative: { notificationsGranted: async () => ({ granted: false }) } });
+  assert.equal(await plat.notificationsGranted(), false);
+  withPlugins({ KidsNative: { notificationsGranted: async () => ({ granted: true }) } });
+  assert.equal(await plat.notificationsGranted(), true);
+  withPlugins({ KidsNative: { notificationsGranted: async () => { throw new Error('bridge'); } } });
+  assert.equal(await plat.notificationsGranted(), null, 'a failed read is unknown, never a grant');
+  let asked = 0;
+  withPlugins({ KidsNative: {
+    notificationsGranted: async () => ({ granted: false }),
+    notifyPermission: async () => { asked++; return { granted: true }; }
+  } });
+  await plat.notificationsGranted();
+  assert.equal(asked, 0, 'reading the grant never shows the system prompt');
+});

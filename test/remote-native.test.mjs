@@ -531,7 +531,7 @@ test('the volume-changed receiver: literal action, application context, export f
     assert.match(sync, /boolean want = volumeMaxPct < 100 \|\| volumeKeysLocked;/,
       `${f}: the receiver no longer exists exactly while a policy does (a ceiling OR a button lock)`);
     assert.match(sync, /new android\.content\.IntentFilter\(VOLUME_CHANGED\)/, `${f}: the receiver listens for something else`);
-    // the registerPipReceiver rule: API 33+ wants the export flag said out loud (a bare
+    // the export-flag rule: API 33+ wants the flag said out loud (a bare
     // registerReceiver throws on 34), and before 33 the flagged overload does not exist
     assert.match(sync, /if\s*\(\s*Build\.VERSION\.SDK_INT >= 33\s*\)\s*app\.registerReceiver\(r, f, Context\.RECEIVER_NOT_EXPORTED\);\s*else app\.registerReceiver\(r, f\);/,
       `${f}: the receiver's export flag is no longer chosen by SDK level`);

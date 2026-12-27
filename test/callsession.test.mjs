@@ -260,6 +260,22 @@ test('C6: a live call reads the mailbox for the other side\'s hang-up, even when
   assert.equal(t.caller.media.peers[0].closes, 1, 'the link is closed once');
 });
 
+test('v1.3.1 (review item 8): a hang-up this side wrote is removed after two of the slowest poll cycles, even when the other side never reads it', async () => {
+  const t = await liveCall();
+  // the other side is AWAY: its polls see nothing in the mailbox, so it never reads the hang-up (and never removes it)
+  const peerGet = t.callee.sig.get;
+  t.callee.sig.get = async (s, k) => (k === CALL_HANGUP ? { ok: true, value: undefined } : peerGet(s, k));
+  // this side ends the call
+  assert.deepEqual(await t.caller.s.hangup('hangup'), { ok: true, code: 'ok' });
+  assert.deepEqual(t.store.get(t.session + '/' + CALL_HANGUP), { reason: 'hangup' }, 'the hang-up is written for the peer');
+  // the peer has its window to read it: two cycles of the slowest poll it can be on
+  await t.clock.advance(2 * CALL_LIVE_POLL_MS - 1);
+  assert.equal(t.store.has(t.session + '/' + CALL_HANGUP), true, 'still there while the peer may read it');
+  await t.clock.advance(1);
+  assert.equal(t.store.has(t.session + '/' + CALL_HANGUP), false, 'then removed: no hang-up is left in the mailbox');
+  assert.ok(t.caller.events.includes('A remove:' + CALL_HANGUP), 'this side removed the node it wrote');
+});
+
 test('C6: a live call that nobody ends is read at CALL_LIVE_POLL_MS — not every second — and stays live', async () => {
   const t = await liveCall();
   let reads = 0;

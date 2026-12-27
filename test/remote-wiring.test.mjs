@@ -282,9 +282,11 @@ test('the family key is named in ONE module and can leave the device by ONE door
   const rotate = fnBody(host, 'export async function rotateRemoteKey(', 'remotehost.js');
   assert.match(rotate, /if \(!b \|\| b\.on !== true\) return \{ ok: false, reason: 'need-backup' \};\s*if \(b\.ok !== true\) return \{ ok: false, reason: 'retry' \};/,
     'rotateRemoteKey replaces the key without a backup that was read');
-  assert.ok(at(rotate, 'e.wipeFamily()', 'rotateRemoteKey', 'the old mailbox is no longer emptied')
-    < at(rotate, 'putSetting(ACCOUNT, KEY_SETTING, key)', 'rotateRemoteKey', 'rotate no longer writes a key'),
-    'rotateRemoteKey writes the new key before it emptied the old mailbox — nothing can reach it afterwards');
+  // v1.3.1, review item 12: the NEW key is stored first, and only then is the OLD mailbox emptied, by the key it
+  // was built under (`previous`): the engine follows the key setting as soon as it is stored
+  assert.ok(at(rotate, 'putSetting(ACCOUNT, KEY_SETTING, key)', 'rotateRemoteKey', 'rotate no longer stores the new key')
+    < at(rotate, 'e.wipeFamily(previous)', 'rotateRemoteKey', 'the old mailbox is no longer emptied by the key it was built under'),
+    'rotateRemoteKey stores the new key before it empties the old mailbox');
 
   // Whole-store readers: every one of them is a place the key could leave from.
   const readers = [...CODE].filter(([, src]) => /\bgetAllSettings(?:Strict)?\(/.test(src)).map(([file]) => file).sort();
@@ -349,8 +351,11 @@ test('what could not be READ is never taken for empty: the identity, the key, th
     'remotehost.js: the strict address read forgives a failed read');
   const build = fnBody(host, 'function build(', 'remotehost.js');
   const tried = at(build, 'try { url = await resolveDbUrlStrict(); } catch {', 'build', 'the engine is built on the forgiving address read');
-  assert.match(block(build, tried + 'try { url = await resolveDbUrlStrict(); } catch '.length), /^\{\s*if \(engine\) return engine;\s*url = await resolveDbUrl\(\);\s*\}$/,
-    'remotehost.js: an address that could not be read REBUILDS a running engine — onto the build\'s own database, while the family uses another');
+  // v1.3.1 (review item 12): an address that could not be read builds NOTHING — with an engine running, and without one
+  // (the build's own database would stand in for a family address nobody could read). This replaces the v1.2.0 rule
+  // that let a rebuild without an engine fall back to the build's database.
+  assert.match(block(build, tried + 'try { url = await resolveDbUrlStrict(); } catch '.length), /^\{\s*return engine;\s*\}$/,
+    'remotehost.js: an address that could not be read falls back to the build\'s own database — the family could be split onto a second mailbox');
   // …and what a parent TYPED is judged by the pure rule (rtdb.typedDbUrl), never here: a
   // field cleared down to one stray space is "back to the build's own database", and only
   // node's test of that rule can show it — a test that clears this address through the
@@ -374,17 +379,19 @@ test('what could not be READ is never taken for empty: the identity, the key, th
   const settings = code('settings.js');
   assert.match(fnBody(settings, 'export async function getAllSettingsStrict(', 'settings.js'), /^\{\s*return loadSettingsDoc\(\);\s*\}$/,
     'settings.js: the strict whole-document read forgives a failed read');
-  assert.match(fnBody(settings, 'export async function putSetting(', 'settings.js'), /^\{\s*const all = await loadSettingsDoc\(\);/,
+  // v1.3.1: the read-modify-write lives in the queue, and the queue reads STRICTLY (putSetting asks the queue — pinned further down)
+  assert.match(fnBody(settings, 'export function updateSettings(', 'settings.js'), /const doc = await loadSettingsDoc\(\);/,
     'settings.js: a setting is written over a document read through the forgiving read — one failed read, and the write replaces EVERY setting with one');
   const drive = code('drive.js');
   assert.doesNotMatch(drive, /\bgetAllSettings\(/,
     'drive.js reads the settings through the forgiving read — a store that could not be read is uploaded, or merged into, as an empty one');
-  assert.equal(count(drive, /\bgetAllSettingsStrict\(\)/g), 2, 'drive.js: the strict settings read gained a caller, or lost one (the push and the apply)');
+  // one strict read left in drive.js: the push's. The pull reads and writes INSIDE the settings queue (v1.3.1)
+  assert.equal(count(drive, /\bgetAllSettingsStrict\(\)/g), 1, 'drive.js: the strict settings read gained a caller, or lost one (the push; the pull merges through updateSettings)');
   assert.match(fnBody(drive, 'async function buildLocalDoc(', 'drive.js'), /\bsettings: await getAllSettingsStrict\(\),/,
     'drive.js: the Drive document is built from settings read some other way');
   assert.match(fnBody(drive, 'async function applyRemoteDoc(', 'drive.js'),
-    /if \(doc\.settings\) await putAllSettings\(mergeSettings\(await getAllSettingsStrict\(\), doc\.settings\)\);/,
-    'drive.js: a pulled document is merged into settings read some other way');
+    /if \(doc\.settings\) await updateSettings\(\(local\) => mergeSettings\(local, doc\.settings\)\);/,
+    'drive.js: a pulled document is merged into settings read and written in two steps — a write that lands between them is erased (review item 2)');
   const gate = code('pin.js');
   assert.doesNotMatch(gate, /\bgetAllSettings\(|\bgetSetting\(/,
     'pin.js: the parent code is read through a forgiving read — "could not read" becomes "no code", and the gate offers to choose one');
@@ -1485,7 +1492,7 @@ test('the Drive door for recorded messages: ONE, never a consent screen on a chi
     'the location reaches the Drive door from somewhere other than locationDeps()');
   assert.doesNotMatch(fnBody(app, 'async function runRemoteCommand('), /driveMedia\./, 'a command reaches the Drive door');
   assert.doesNotMatch(fnBody(app, 'async function remotePeekCommand('), /driveMedia\./, 'the peek command reaches the Drive door directly');
-  assert.match(fnBody(app, 'function sweepPeekClips('), /driveMedia\.sweepClips\(Date\.now\(\)\)/, 'the clip sweep moved, or no longer sweeps with the clock');
+  assert.match(fnBody(app, 'function sweepPeekClips('), /driveMedia\.sweepClips\(now\)/, 'the clip sweep moved, or no longer sweeps with the server clock (v1.3.1: never the device clock)');
   assert.match(block(app, app.indexOf('const peekCapture = createPeekCapture(')), /uploadClip: \(sealed, name\) => driveMedia\.uploadClip\(sealed, name\),/,
     'the capture uploads a clip some other way than the Drive door\'s own uploadClip');
   const init = fnBody(app, 'function initRemote(');
@@ -1628,7 +1635,7 @@ test('a settings listener can never fail or delay a write, and the engine hears 
   const settings = code('settings.js');
   // ONE write path: the single-setting write goes through the whole-document write, so a
   // key that arrives with a Drive pull and one typed on this device are noticed alike
-  const all = fnBody(settings, 'export async function putAllSettings(', 'settings.js');
+  const all = fnBody(settings, 'async function storeSettingsDoc(', 'settings.js');
   const write = at(all, 'await prefSet(K,', 'settings.js putAllSettings', 'lost the write — re-anchor this guard');
   // a COPY of the set: a listener that unsubscribes while being told must not skip its neighbour
   const tell = at(all, 'for (const fn of [...writeListeners]) {', 'settings.js putAllSettings',
@@ -1640,7 +1647,10 @@ test('a settings listener can never fail or delay a write, and the engine hears 
     'settings.js: a listener is awaited, handed the settings, or able to fail the write by throwing');
   assert.equal(count(settings, /prefSet\(K,/g), 1, 'settings.js stores the document on a second path that tells nobody');
   const one = fnBody(settings, 'export async function putSetting(', 'settings.js');
-  assert.match(one, /await putAllSettings\(all\);\s*\}$/, 'a single-setting write no longer goes through the notifying write');
+  assert.match(one, /await updateSettings\(\(all\) => \{[\s\S]*return all;\s*\}\);\s*\}$/,
+    'a single-setting write no longer goes through the queue, and so through the one notifying write');
+  // the document is stored from the queue and from nowhere else: the definition, updateSettings, putAllSettings
+  assert.equal(count(settings, /\bstoreSettingsDoc\(/g), 3, 'settings.js stores the document from a place outside the queue');
   const host = code('remotehost.js');
   assert.equal(count(host, /\bonSettingsWritten\(/g), 1, 'the engine no longer listens for settings writes (or listens twice and rebuilds twice)');
   assert.match(block(host, at(host, 'onSettingsWritten(() => {', 'remotehost.js', 'lost the listener')), /remoteRefresh\(\)/,
@@ -1969,4 +1979,39 @@ test('the app wires the service: a leaving app ends the siren, says goodbye and 
     'a resume no longer tells the engine the screen is on: the connection and the service stay as the background left them');
   assert.ok(count(app, /remoteForeground\(true\);/g) >= 2,
     'the launch no longer tells the engine the screen is on, or a resume path was lost');
+});
+
+test('v1.3.1 (review item 8): the host sweeps the signalling journal ONCE per process, from the first engine that is ready — after the engine is initialised', () => {
+  const host = CODE.get('www/js/remotehost.js');
+  assert.match(host, /^let sigSwept = false;/m,
+    'the once-per-process flag is gone: a rebuild during a live call would sweep that call\'s nodes');
+  const b = fnBody(host, 'function build(', 'remotehost.js');
+  const init = at(b, 'await engine.init();', 'remotehost.js', 'the engine is no longer initialised in build()');
+  const sweep = at(b, 'engine.sweepSignalling()', 'remotehost.js', 'build() no longer sweeps the signalling journal');
+  assert.ok(init < sweep, 'the sweep runs before the engine has loaded its key: it would find nothing to name');
+  assert.ok(b.slice(Math.max(0, sweep - 120), sweep).includes('!sigSwept'),
+    'the sweep is not guarded by the once-per-process flag: every rebuild would sweep');
+  assert.ok(b.includes('sigSwept = true'), 'the flag is never set: the sweep would run on every rebuild');
+});
+
+test('v1.3.1 (plan item 9): the switch-on press asks for the notification grant once the switch is on, and the notifications row reads the grant as it stands', () => {
+  const panel = CODE.get('www/js/ui/remotepanel.js');
+  const press = at(panel, 'els.enable.addEventListener(', 'remotepanel.js', 'the switch-on press is gone');
+  const asked = at(panel, 'if (r && r.ok) askNotifyOnEnable();', 'remotepanel.js',
+    'the switch-on press no longer asks for the notification grant: the service notice and the wake need it on Android 13+');
+  const watch = at(panel, 'if (r && r.ok && visible) await remoteWatch(true);', 'remotepanel.js', 'the watch after the switch-on press moved');
+  assert.ok(press < asked && asked < watch,
+    'the grant is asked in the switch-on press, after the switch is on, and a system prompt does not hold the list back');
+  assert.ok(!/await\s+askNotifyOnEnable\(/.test(panel), 'askNotifyOnEnable is awaited: the watch would wait for a system prompt');
+  const ask = fnBody(panel, 'function askNotifyOnEnable(', 'remotepanel.js');
+  assert.ok(ask.includes('deps.notify.request()') && ask.includes('notifyResultText('),
+    'askNotifyOnEnable no longer asks the platform and says its answer');
+  at(panel, 'notifyRowText(notifyGranted, notifyNote)', 'remotepanel.js', 'the notifications row no longer reads the grant as it stands');
+  at(panel, 'showIf(els.selfNotifyBtn, notifyGranted !== true);', 'remotepanel.js', 'the request button is not hidden once the grant is held');
+  const read = at(panel, 'readSelfNotify().then(schedulePaint, schedulePaint);', 'remotepanel.js', 'the grant is not read when the tab comes on screen');
+  assert.ok(panel.slice(Math.max(0, read - 400), read).includes('if (visible) {'),
+    'the notification grant is read outside the visit block: a tab opened over a changed grant would show the old line');
+  const app = CODE.get('www/js/app.js');
+  assert.ok(/granted:\s*\(\)\s*=>\s*notificationsGranted\(\)/.test(app), 'app.js: deps.notify.granted no longer reads the grant');
+  assert.ok(count(app, /\bnotificationsGranted\b/g) >= 2, 'app.js no longer imports notificationsGranted');
 });

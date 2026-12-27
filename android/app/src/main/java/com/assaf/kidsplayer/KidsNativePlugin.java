@@ -552,6 +552,16 @@ public class KidsNativePlugin extends Plugin {
     @PluginMethod
     public void notifyPermission(PluginCall call) { ensureNotificationPermission(call); }
 
+    /**
+     * v1.3.1 (plan item 9) — is the notification grant held RIGHT NOW? A READ: it never asks (the prompt is
+     * ensureNotificationPermission, pressed by a parent on this device's own switch-on). The remote tab shows
+     * its notifications row from this answer. Below API 33 there is no such permission: granted.
+     */
+    @PluginMethod
+    public void notificationsGranted(PluginCall call) {
+        resolveGranted(call, Build.VERSION.SDK_INT < 33 || getPermissionState(NOTIF) == PermissionState.GRANTED);
+    }
+
     /* ---------------- v1.3.0 Phase 2: device-admin screen-off ---------------- */
     // ONE policy (res/xml/device_admin.xml: force-lock). A person activates it on the device,
     // through the system's own screen; the app never confirms it. No wipe, no password policy.
@@ -984,9 +994,10 @@ public class KidsNativePlugin extends Plugin {
 
     @androidx.annotation.RequiresApi(26)
     private static android.app.RemoteAction pipAction(Activity a, int req, int icon, String title, String action) {
-        // setPackage keeps the broadcast inside this app: below API 33 a context-registered
-        // receiver is reachable from outside, and a stranger must not skip the child's track.
-        Intent i = new Intent(action).setPackage(a.getPackageName());
+        // EXPLICIT (v1.3.1, review item 13): the button names its own receiver, which the manifest
+        // declares android:exported="false". The old form was an implicit broadcast, and below API 33
+        // its context-registered receiver was reachable from any app: a stranger could skip the track.
+        Intent i = new Intent(action).setClass(a, PipActionReceiver.class);
         android.app.PendingIntent pi = android.app.PendingIntent.getBroadcast(a, req, i,
                 android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
         return new android.app.RemoteAction(
@@ -1012,8 +1023,7 @@ public class KidsNativePlugin extends Plugin {
      */
     static void onPipModeChanged(Activity a, boolean isIn) {
         pipActive = isIn;
-        if (isIn) registerPipReceiver(a);
-        else { unregisterPipReceiver(a); pipExitAt = android.os.SystemClock.uptimeMillis(); }
+        if (!isIn) pipExitAt = android.os.SystemClock.uptimeMillis();
         KidsNativePlugin p = instance;
         if (p != null) {
             JSObject o = new JSObject();
@@ -1109,34 +1119,20 @@ public class KidsNativePlugin extends Plugin {
         } catch (Throwable ignored) { }
     }
 
-    /** ⏮/⏯/⏭ taps, registered only while the window is up and always unregistered with it. */
-    private static android.content.BroadcastReceiver pipReceiver = null;
-
-    private static void registerPipReceiver(Activity a) {
-        if (pipReceiver != null) return;
-        pipReceiver = new android.content.BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                String act = intent == null ? null : intent.getAction();
-                if (PIP_PREV.equals(act)) emitPlaybackCommand("prev");
-                else if (PIP_NEXT.equals(act)) emitPlaybackCommand("next");
-                else if (PIP_TOGGLE.equals(act)) emitPlaybackCommand("toggle");
-            }
-        };
-        android.content.IntentFilter f = new android.content.IntentFilter();
-        f.addAction(PIP_PREV);
-        f.addAction(PIP_TOGGLE);
-        f.addAction(PIP_NEXT);
-        try {
-            if (Build.VERSION.SDK_INT >= 33) a.registerReceiver(pipReceiver, f, Context.RECEIVER_NOT_EXPORTED);
-            else a.registerReceiver(pipReceiver, f);
-        } catch (Throwable ignored) { pipReceiver = null; }
-    }
-
-    private static void unregisterPipReceiver(Activity a) {
-        if (pipReceiver == null) return;
-        try { a.unregisterReceiver(pipReceiver); } catch (Throwable ignored) {}
-        pipReceiver = null;
+    /**
+     * The PiP window's three buttons (v1.3.1, review item 13). The manifest declares this receiver
+     * with android:exported="false" and no intent filter, so only this app's own PendingIntents reach
+     * it, on every API level: no other app can send the action and skip the child's track. A tap with
+     * no plugin loaded does nothing, as emitPlaybackCommand does for any command.
+     */
+    public static final class PipActionReceiver extends android.content.BroadcastReceiver {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String act = intent == null ? null : intent.getAction();
+            if (PIP_PREV.equals(act)) emitPlaybackCommand("prev");
+            else if (PIP_NEXT.equals(act)) emitPlaybackCommand("next");
+            else if (PIP_TOGGLE.equals(act)) emitPlaybackCommand("toggle");
+        }
     }
 
     /* ---------------- remote control: device levers (v1.2.0) ---------------- */
@@ -1405,7 +1401,7 @@ public class KidsNativePlugin extends Plugin {
                     }
                 };
                 android.content.IntentFilter f = new android.content.IntentFilter(VOLUME_CHANGED);
-                // The registerPipReceiver rule: API 33+ wants the export flag said out loud.
+                // The export-flag rule: API 33+ wants the flag said out loud.
                 // NOT_EXPORTED still receives this broadcast — the system itself sends it.
                 if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
                 else app.registerReceiver(r, f);
@@ -1898,6 +1894,10 @@ public class KidsNativePlugin extends Plugin {
      */
     @Override
     protected void handleOnDestroy() {
+        // v1.3.1 (review item 12): the static reference kept this plugin, its bridge and the destroyed activity
+        // reachable for the life of the process. Only THIS instance is released: a newer activity may already have
+        // loaded its own plugin (load() sets it).
+        if (instance == this) instance = null;
         try {
             ttsClosed = true;
             ttsWaiting.clear();

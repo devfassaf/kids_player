@@ -278,6 +278,10 @@ export function createCallSession(rawDeps) {
     }
     if (!opts.fromPeer && !opts.quiet) {
       void safeAsync(() => sig.put(c.session, CALL_HANGUP, { reason: r }), null);
+      // v1.3.1 (review item 8): the hang-up this side wrote is removed after two of the slowest poll cycles, so the
+      // peer can read it. A side that is closed before then leaves the node in the device's signalling journal,
+      // and the next start sweeps it (remote.js sweepSignalling).
+      safe(() => clock.setTimeout(() => { safe(() => sig.remove(c.session, CALL_HANGUP)); }, 2 * CALL_LIVE_POLL_MS));
       if (c.role === 'caller' && was === 'ringing-out' && c.rung) {
         void safeAsync(() => send(c.peerId, 'call', { action: 'cancel', session: c.session }), null);
       }

@@ -1007,6 +1007,20 @@ export async function notifyPermission() {
 }
 
 /**
+ * v1.3.1 (plan item 9) — is the notification grant held RIGHT NOW? A read: it never asks (notifyPermission is
+ * the prompt, pressed by a parent). → true | false, or null when it cannot be read (a browser, an older APK, a
+ * failed bridge call). Only a literal boolean is an answer.
+ */
+export async function notificationsGranted() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.notificationsGranted) return null;
+  try {
+    const r = await kids.notificationsGranted();
+    return r && typeof r.granted === 'boolean' ? r.granted : null;
+  } catch { return null; }
+}
+
+/**
  * Set the media volume -> the volume the stream actually has afterwards (0..100), or null.
  * The parent's ceiling clamps it natively unless `force` is LITERALLY true — and force is
  * for "find the tablet" alone, which has to be heard whatever the ceiling says (the native

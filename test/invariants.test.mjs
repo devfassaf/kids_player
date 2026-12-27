@@ -2987,6 +2987,42 @@ test("a swiped-away task kills the playback service, and a previous life's comma
     'the listener registration drops the stamp');
 });
 
+test('v1.3.1 (review item 12): handleOnDestroy releases the static KidsNativePlugin instance — only when it is THIS plugin, and before the teardown that could fail — in both copies', () => {
+  // The static reference kept the destroyed plugin, its bridge and its activity reachable for the life of the
+  // process. The clear is guarded by identity: a newer activity may already have loaded its own plugin (load()).
+  for (const p of ['android/app/src/main/java/com/assaf/kidsplayer/KidsNativePlugin.java',
+                   'native-reference/KidsNativePlugin.java']) {
+    const code = readRepoCode(p);
+    const at = code.indexOf('protected void handleOnDestroy(');
+    assert.ok(at >= 0, `${p}: handleOnDestroy is gone`);
+    const body = javaMethodBody(code, at);
+    const release = body.indexOf('if (instance == this) instance = null;');
+    assert.ok(release >= 0,
+      `${p}: handleOnDestroy no longer releases the static instance — the destroyed plugin, its bridge and its activity stay reachable for the life of the process`);
+    assert.ok(release < body.indexOf('try {'),
+      `${p}: the release sits after the TTS teardown — it must come first, so no failure there can skip it`);
+  }
+});
+
+test('v1.3.1 (plan item 9): notificationsGranted is a READ — a PluginMethod in both copies that never asks for the grant', () => {
+  // The remote tab's notifications row is drawn from this answer on every visit. A read that prompted would put a
+  // system dialog in front of a child's tablet on a render; the prompt is ensureNotificationPermission and
+  // notifyPermission, and both are pressed by a parent.
+  for (const p of ['android/app/src/main/java/com/assaf/kidsplayer/KidsNativePlugin.java',
+                   'native-reference/KidsNativePlugin.java']) {
+    const code = readRepoCode(p);
+    const at = code.indexOf('public void notificationsGranted(PluginCall call)');
+    assert.ok(at >= 0, `${p}: notificationsGranted is gone — the row cannot say whether the grant is held`);
+    assert.ok(/@PluginMethod\s+public void notificationsGranted\(/.test(code),
+      `${p}: notificationsGranted is not a @PluginMethod — JS cannot call it`);
+    const body = javaMethodBody(code, at);
+    assert.ok(body.includes('getPermissionState(NOTIF)') && body.includes('SDK_INT < 33'),
+      `${p}: notificationsGranted no longer reads the grant, or lost the API 33 gate`);
+    assert.ok(!/requestPermissionForAlias|ensureNotificationPermission|notifyPermission\(/.test(body),
+      `${p}: notificationsGranted ASKS for the grant — a read that prompts puts a system dialog in front of a tablet on every render`);
+  }
+});
+
 test("the PiP window's X kills the playback service too (v1.0.98)", () => {
   // Field report on v1.0.97, same day: clean exit and swipe-kill both heal now, but closing
   // the PiP window with its X left the media notification STUCK and the next launch opening
@@ -5528,9 +5564,9 @@ test('PiP: the native half is declared, lock-gated, ordered, and identical in bo
     assert.match(plug, new RegExp(`emitPlaybackCommand\\(${verb}\\)`),
       `the PiP window's ${verb} button no longer reaches JS`);
   }
-  // the broadcast stays inside this app (pre-33 context receivers are world-reachable)
-  assert.match(plug, /setPackage\(a\.getPackageName\(\)\)/,
-    'the PiP action broadcasts lost setPackage — a stranger can skip the child\'s track');
+  // the buttons name their own receiver, which the manifest declares non-exported (review item 13)
+  assert.match(plug, /new Intent\(action\)\.setClass\(a, PipActionReceiver\.class\)/,
+    'the PiP action broadcasts are no longer explicit — a stranger can skip the child\'s track');
   assert.match(plug, /FLAG_IMMUTABLE/, 'the PiP PendingIntents are mutable');
   // both event names, retained (a frozen WebView must not lose the pause contract)
   assert.match(plug, /notifyListeners\("pipChanged", o, true\)/, 'pipChanged is not retained');
