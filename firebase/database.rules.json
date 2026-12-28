@@ -73,7 +73,7 @@
             },
             "want": {
               "$name": {
-                ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && ($name === 'lock' || $name === 'contain' || $name === 'volmax' || $name === 'dim') && newData.hasChildren(['n', 'c'])",
+                ".validate": "$dev.length === 20 && $dev.matches(/^d[0-9a-z]+$/) && ($name === 'lock' || $name === 'contain' || $name === 'volmax' || $name === 'dim' || $name === 'fx') && newData.hasChildren(['n', 'c'])",
                 "n": {
                   ".validate": "newData.isString() && newData.val().length === 16"
                 },

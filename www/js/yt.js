@@ -42,6 +42,17 @@ async function apiGet(path, params, key) {
   return { data };
 }
 
+/**
+ * The device's self-check probe of the key (v1.3.2): ONE unit, asking for a video id that does not exist. A valid
+ * key answers with an empty list; a bad key or a spent quota answers 403, which apiGet records as it always does.
+ * Never a search (search.list is 100 units). → { data } | { error } | { error: 'nokey' }.
+ */
+export async function checkApiKey(key) {
+  if (typeof key !== 'string' || !key.trim()) return { error: 'nokey' };
+  const r = await apiGet('videos', { part: 'id', id: 'AAAAAAAAAAA', maxResults: 1 }, key.trim());
+  return r.error ? { error: r.error } : { data: r.data };
+}
+
 /* ---------------- handle / custom-url resolution ---------------- */
 
 /**

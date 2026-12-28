@@ -8,6 +8,28 @@ import { planProfilePurge } from '../www/js/plan.js';
 
 const local = [{ id: 'p1', name: 'דני', avatar: '🦁', color: '#ffd166' }];
 
+test('B8: the strict profile list REJECTS a stored list that cannot be read; an absent one is empty; a stored array is read as it is; the lenient reader is unchanged (v1.3.2 review)', async () => {
+  const S = await import('../www/js/store.js');
+  // platform.js falls back to localStorage in node; the list is kept under the key store.js uses (K_PROFILES = 'profiles')
+  const kept = new Map();
+  const shim = { getItem: (k) => (kept.has(k) ? kept.get(k) : null), setItem: (k, v) => { kept.set(k, String(v)); }, removeItem: (k) => { kept.delete(k); } };
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { value: shim, configurable: true, writable: true });
+  try {
+    assert.deepEqual(await S.getProfilesStrict(), [], 'nothing stored: no profile, not an error');
+    kept.set('profiles', JSON.stringify(local));
+    assert.deepEqual(await S.getProfilesStrict(), local, 'a stored array is read as it is');
+    kept.set('profiles', '{not json');
+    await assert.rejects(() => S.getProfilesStrict(), 'a stored list that is not JSON is refused, never taken for "no profile"');
+    kept.set('profiles', JSON.stringify({ id: 'p1' }));
+    await assert.rejects(() => S.getProfilesStrict(), 'a stored value that is not a list is refused');
+    assert.deepEqual(await S.getProfiles(), [], 'the lenient reader is unchanged: junk reads as no profile');
+  } finally {
+    if (desc) Object.defineProperty(globalThis, 'localStorage', desc);
+    else delete globalThis.localStorage;
+  }
+});
+
 test('remote-only profiles are added, existing ids keep the LOCAL record', () => {
   const remote = [
     { id: 'p1', name: 'דני-מהגיבוי', avatar: '🐸', color: '#000' }, // conflict: local wins

@@ -7,6 +7,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakeRtdb, asFetch } from '../tools/fake-rtdb.mjs';
+import { signWake } from '../www/js/wakelogic.js';
 
 const BASE = 'https://family-wake.firebaseio.com';
 const BASE_FRESH = 'https://family-wake-token.firebaseio.com';
@@ -52,7 +53,9 @@ const replyWith = (code) => (code === 'ok' ? OK : { status: 200, body: JSON.stri
 let token = null;            // this device's own FCM token
 let online = false;          // the target's presence
 let card = { role: 'controlled', fcm: TOKEN };
+let tabletStat = null;       // the tablet's last status (its `call` word says whether calls are switched off); null = unknown
 let reply = OK;
+let holdPost = null;         // a promise the relay's answer waits for (the at-once test holds it); null = no hold
 let clock = 1_800_000_000_000;
 const posts = [];            // { req, dbAt }: what was posted, and how far the database log was then
 const lines = [];            // what the parent is told (the log hook)
@@ -76,12 +79,14 @@ const hooks = {
   wake: {
     post: async (req) => {
       posts.push({ req, dbAt: db.log.length });
+      if (holdPost) await holdPost;
       if (reply === 'throw') throw new Error('offline');
       return reply;
     },
     now: () => clock,
     online: () => online,
     card: () => card,
+    status: () => tabletStat,
     // the wait passes time: the clock the gap rule reads moves on, as it would on a phone
     sleep: async (ms) => {
       sleeps.push(ms);
@@ -273,6 +278,285 @@ test('a FAILING wake lets its command go at once, and the parent is told why —
   clock += 120000;
   assert.equal((await host.remoteNow().send(TABLET, 'ping')).ok, true, 'a throwing wake dep stopped the command');
   hooks.wake.online = onlineHook;
+});
+
+/* ---- v1.3.2: the call's wake (docs/REMOTE_CONTROL.md §14.4) ---- */
+const PARENT_DEV = 'dparent0000000000000';
+const RING = Object.freeze({ action: 'ring', session: 's' + 'c'.repeat(19), name: 'אמא' });
+const CANCEL = Object.freeze({ action: 'cancel', session: 's' + 'c'.repeat(19) });
+
+test("a PARENT's ring to an OFFLINE tablet is woken with the CALL kind (c:'call'), and the ring goes once it is up (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  const e = host.remoteNow();
+  await e.setRole('parent'); // only a PARENT's ring keeps the call kind (B2); a child's ring is refused, or woken plainly (tested below)
+  try {
+    bootsAfter(2000, { real: true });
+    const n = posts.length;
+    const r = await e.send(TABLET, 'call', RING);
+    assert.equal(r.ok, true, 'the ring did not go: ' + JSON.stringify(r));
+    assert.equal(posts.length, n + 1, 'not exactly one wake');
+    const body = JSON.parse(posts[n].req.body);
+    assert.equal(body.c, 'call', 'the ring was woken as a plain wake: the tablet would not ring its own call sound');
+    assert.equal(body.t, TOKEN);
+    assert.equal(JSON.stringify(posts[n].req).includes(SECRET), false, 'the secret left in the request');
+  } finally {
+    await e.setRole('controlled');
+  }
+});
+
+test("a ring to a tablet whose calls the parent switched OFF is never woken for it (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  online = false;
+  tabletStat = { call: 'off' };
+  const e = host.remoteNow();
+  await e.setRole('parent'); // the rule is about a PARENT's ring: a child's is refused before it could be woken (B2)
+  const n = posts.length;
+  try {
+    await e.send(TABLET, 'call', RING);
+    assert.equal(posts.length, n, 'a wake was sent for a tablet whose calls are switched off');
+  } finally {
+    tabletStat = null;
+    await e.setRole('controlled');
+  }
+});
+
+test("a call to a PARENT's device is not held for the relay's answer: the ring is written while the wake is still on its way (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'parent', fcm: TOKEN };
+  online = false;
+  let release = () => {};
+  holdPost = new Promise((resolve) => { release = resolve; });
+  const n = posts.length;
+  try {
+    const sent = host.remoteNow().send(PARENT_DEV, 'call', RING).then((r) => ({ r }));
+    // a bound of 8 s, not a tick: the command is encrypted before it is written, and a loaded machine may take a while
+    let timer = null;
+    const held = new Promise((resolve) => { timer = setTimeout(() => resolve('held'), 8000); });
+    const first = await Promise.race([sent, held]);
+    clearTimeout(timer);
+    assert.notEqual(first, 'held', 'the ring waited for the relay to answer the wake: it must be written at once');
+    assert.equal(first.r.ok, true, JSON.stringify(first.r));
+    for (let i = 0; i < 1600 && posts.length === n; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(posts.length, n + 1, 'the parent device was not woken for its ring');
+    assert.equal('c' in JSON.parse(posts[n].req.body), false, "a CHILD's ring woke a parent's device as a call: only a parent's ring is a call wake");
+  } finally {
+    release();
+    holdPost = null;
+    card = { role: 'controlled', fcm: TOKEN };
+  }
+});
+
+test("a call's CANCEL wakes nothing: the ring it withdraws is over (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  online = false;
+  const n = posts.length;
+  await host.remoteNow().send(TABLET, 'call', CANCEL);
+  assert.equal(posts.length, n, 'a cancel woke a tablet');
+});
+
+test("a PARENT's ring to a parent's device is woken once and sent AT ONCE: a parent's phone never publishes a status, so there is nothing to wait for (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'parent', fcm: TOKEN };
+  online = false;
+  const e = host.remoteNow();
+  await e.setRole('parent'); // the call kind is a parent's ring (B2): a child's ring to a parent's device is a plain wake (tested below)
+  const n = posts.length;
+  const sleepsBefore = sleeps.length;
+  try {
+    const r = await e.send(PARENT_DEV, 'call', RING);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(sleeps.length, sleepsBefore, 'the ring waited for a parent device to come online');
+    for (let i = 0; i < 100 && posts.length === n; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(posts.length, n + 1, 'the parent device was not woken for its ring');
+    assert.equal(JSON.parse(posts[n].req.body).c, 'call');
+  } finally {
+    card = { role: 'controlled', fcm: TOKEN };
+    await e.setRole('controlled');
+  }
+});
+
+test("a CHILD's ring to a parent's device is a PLAIN wake, sent at once: no call kind, no sender label, nothing to wait for (v1.3.2, review B2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'parent', fcm: TOKEN };
+  online = false;
+  const e = host.remoteNow();
+  await e.setRole('controlled'); // a child's ring: this device is not a parent's
+  const n = posts.length;
+  const sleepsBefore = sleeps.length;
+  try {
+    const r = await e.send(PARENT_DEV, 'call', RING);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(sleeps.length, sleepsBefore, "a child's ring to a parent's device waited for that device to come online");
+    for (let i = 0; i < 100 && posts.length === n; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(posts.length, n + 1, "a parent's device was not woken for a child's ring");
+    const body = JSON.parse(posts[n].req.body);
+    assert.equal('c' in body, false, "a child's ring woke a parent's device AS A CALL");
+    assert.equal('p' in body, false, "a child's ring named a parent as its sender");
+  } finally {
+    card = { role: 'controlled', fcm: TOKEN };
+  }
+});
+
+test("a PARENT's forced retry wakes an ONLINE tablet once per call, past the gap a plain wake keeps (forced, v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  online = true;
+  const e = host.remoteNow();
+  await e.setRole('parent'); // the call kind is a PARENT's ring (B2): a child's retry is a plain wake (tested below)
+  try {
+    const n = posts.length;
+    const first = await host.remoteWakeFor(TABLET);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const second = await host.remoteWakeFor(TABLET);
+    assert.equal(second.ok, true, 'the forced retry was held back by the gap');
+    assert.equal(posts.length, n + 2, 'not exactly one wake per call');
+    assert.equal(JSON.parse(posts[n + 1].req.body).c, 'call');
+  } finally {
+    await e.setRole('controlled');
+    online = false;
+  }
+});
+
+test("a call's wake names its SENDER: a parent's ring carries p:'parent' beside c:'call', under its MAC (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  const e = host.remoteNow();
+  await e.setRole('parent');
+  try {
+    bootsAfter(2000);
+    const n = posts.length;
+    const r = await e.send(TABLET, 'call', RING);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(posts.length, n + 1, 'not exactly one wake');
+    const body = JSON.parse(posts[n].req.body);
+    assert.equal(body.c, 'call');
+    assert.equal(body.p, 'parent', "a parent's ring went out without its sender's label: a tablet under a lock would hold it back");
+    const mac = await signWake({ secret: SECRET, token: body.t, ts: body.ts, nonce: body.n, kind: 'call', parent: true });
+    assert.equal(body.m, mac, 'the label is not under the MAC: a plain request could carry it');
+  } finally {
+    await e.setRole('controlled');
+  }
+});
+
+test("a CHILD's ring is written with NO wake and NO wait, online or not: a closed tablet never takes a child's ring (v1.3.2, review B2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  for (const up of [true, false]) {
+    online = up;
+    if (!up) bootsAfter(Infinity); // the tablet never comes up: a wake would have to wait for it
+    sleeps.length = 0;
+    const n = posts.length;
+    const before = cmdWrites().length;
+    const r = await host.remoteNow().send(TABLET, 'call', RING);
+    const which = up ? 'online' : 'offline';
+    assert.equal(r.ok, true, which + ': the ring did not go: ' + JSON.stringify(r));
+    assert.equal(posts.length, n, which + ": a wake was sent for a child's ring");
+    assert.equal(sleeps.length, 0, which + ': a child\'s ring waited');
+    assert.equal(cmdWrites().length, before + 1, which + ': the ring was not written');
+  }
+  online = false;
+});
+
+test("a CHILD's forced retry is a PLAIN wake: no call kind and no sender label, so an online tablet is brought up and rings nothing (v1.3.2, review B2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  online = true;
+  const n = posts.length;
+  const r = await host.remoteWakeFor(TABLET);
+  online = false;
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(posts.length, n + 1, 'not exactly one wake');
+  const body = JSON.parse(posts[n].req.body);
+  assert.equal('c' in body, false, "a child's retry carried the call kind: the tablet would ring it");
+  assert.equal('p' in body, false, "a child's retry named a parent");
+});
+
+test("a plain wake does not stand in for a parent's ring: a ring inside the minute still wakes the tablet, with the CALL kind (v1.3.2, review A2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  const e = host.remoteNow();
+  await e.setRole('parent');
+  try {
+    online = false;
+    bootsAfter(1000, { real: true });
+    const n = posts.length;
+    assert.equal((await e.send(TABLET, 'ping')).ok, true, 'the plain command did not go');
+    assert.equal(posts.length, n + 1, 'the plain command did not wake the tablet once');
+    assert.equal('c' in JSON.parse(posts[n].req.body), false, 'the plain wake named a call');
+    // the tablet is away again, inside the minute: the ring has its own gap, so it is woken
+    online = false;
+    bootsAfter(1000, { real: true });
+    assert.equal((await e.send(TABLET, 'call', RING)).ok, true, 'the ring did not go');
+    assert.equal(posts.length, n + 2, 'the ring inside the minute was not woken: a plain wake stood in for it');
+    assert.equal(JSON.parse(posts[n + 1].req.body).c, 'call', 'the ring was woken as a plain wake');
+  } finally {
+    online = false;
+    await e.setRole('controlled');
+  }
+});
+
+test("a plain command waiting for an offline tablet does not swallow a parent's ring: the ring has its own gate and its own wake (v1.3.2, review A2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  const e = host.remoteNow();
+  await e.setRole('parent');
+  try {
+    online = false;
+    bootsAfter(2000, { real: true });
+    const n = posts.length;
+    const before = cmdWrites().length;
+    // the plain command's gate is up and waiting when the ring is pressed: the ring must not join it
+    const [plain, ring] = await Promise.all([e.send(TABLET, 'ping'), e.send(TABLET, 'call', RING)]);
+    assert.equal(plain.ok && ring.ok, true, 'a press was refused: ' + JSON.stringify([plain, ring]));
+    assert.equal(posts.length, n + 2, "the ring joined the plain command's wait: it was never woken");
+    const bodies = posts.slice(n).map((p) => JSON.parse(p.req.body));
+    assert.equal(bodies.filter((b) => b.c === 'call').length, 1, 'the ring was not woken as a call');
+    assert.equal(bodies.filter((b) => !('c' in b)).length, 1, 'the plain command was not woken once, plainly');
+    assert.equal(cmdWrites().length, before + 2, 'a press did not reach the tablet');
+  } finally {
+    online = false;
+    await e.setRole('controlled');
+  }
+});
+
+test("a forced re-wake for a ring names its SENDER too: remoteWakeFor from a parent's device carries p:'parent' (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  online = true;
+  const e = host.remoteNow();
+  await e.setRole('parent');
+  try {
+    const n = posts.length;
+    const r = await host.remoteWakeFor(TABLET);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(posts.length, n + 1, 'not exactly one wake');
+    assert.equal(JSON.parse(posts[n].req.body).p, 'parent', "the forced re-wake lost its sender's label");
+  } finally {
+    await e.setRole('controlled');
+    online = false;
+  }
+});
+
+test("a parent's device wakes a tablet for a COMMAND with a plain wake: no label, no call kind, and the wake still goes (v1.3.2)", { timeout: 20000 }, async () => {
+  clock += 120000;
+  card = { role: 'controlled', fcm: TOKEN };
+  const e = host.remoteNow();
+  await e.setRole('parent');
+  try {
+    bootsAfter(2000);
+    const n = posts.length;
+    const r = await e.send(TABLET, 'ping');
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(posts.length, n + 1, "a parent's plain wake did not go: a label on a plain wake is refused, so the command would wait for a tablet nobody woke");
+    const body = JSON.parse(posts[n].req.body);
+    assert.equal('c' in body, false, "a plain wake named a call");
+    assert.equal('p' in body, false, "a parent's plain wake carried the sender's label: only a call carries it");
+    const mac = await signWake({ secret: SECRET, token: body.t, ts: body.ts, nonce: body.n, kind: null, parent: false });
+    assert.equal(body.m, mac, 'the plain wake is not signed as a plain wake');
+  } finally {
+    await e.setRole('controlled');
+  }
 });
 
 test('no relay configured: no wake and no wait, the command goes', async () => {

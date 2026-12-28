@@ -49,6 +49,36 @@ test('wakePlan: offline + relay + token → wake; anything missing, online, too 
   }
 });
 
+test('sendWake (E7): once the caller has been answered "unavailable", a late answer posts NOTHING more — no plain retry after the bound', async () => {
+  // The bound is fired BY HAND, not by a clock: a real 20 ms bound could fire before the first post is even issued
+  // (the signing is async), and the test would then pass or fail for the wrong reason. The one timer of this bound is
+  // recognised by its value; every other timer is the real one.
+  const realSetTimeout = globalThis.setTimeout;
+  let fireBound = null;
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms === 7777 ? ((fireBound = fn), 0) : realSetTimeout(fn, ms, ...rest));
+  let posts = 0;
+  let postStarted = null;
+  const started = new Promise((resolve) => { postStarted = resolve; });
+  let answerPost = null;
+  const post = () => {
+    posts += 1;
+    postStarted();
+    return new Promise((resolve) => { answerPost = resolve; });
+  };
+  try {
+    const pending = sendWake({ url: URL_OK, secret: SECRET, token: TOKEN, kind: 'call', timeoutMs: 7777, now: () => NOW, randomBytes, post });
+    await started;                                   // the first wake is on its way
+    fireBound();                                     // the bound passes: the caller is answered 'unavailable'
+    answerPost(json({ ok: false, code: 'auth' }));   // the late answer: a relay that predates calls asks for a plain retry
+    const r = await pending;
+    assert.equal(r.code, 'unavailable', 'the caller is answered at the bound');
+    await new Promise((resolve) => realSetTimeout(resolve, 30)); // the late answer has been handled by now
+    assert.equal(posts, 1, 'the late answer posted no second wake');
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+});
+
 test('sendWake: one https request, signed, with a fresh nonce each time — and the secret never in it', async () => {
   const { post, seen } = fakePost([json({ ok: true, status: 200 })]);
   const a = await sendWake({ url: URL_OK, secret: SECRET, token: TOKEN, now: () => NOW, randomBytes, post });
@@ -84,7 +114,44 @@ test('sendWake: a "replay" answer is retried ONCE with a NEW nonce — and a sec
   assert.equal(twice.seen.length, 2, 'more than one retry');
 });
 
-test('sendWake: the relay\'s refusals come back as their codes; junk and a throwing post as "unavailable"', async () => {
+test("sendWake: a call's wake carries c:'call' under its MAC, and is answered ok (v1.3.2)", async () => {
+  const { post, seen } = fakePost([json({ ok: true, status: 200 })]);
+  const r = await sendWake({ url: URL_OK, secret: SECRET, token: TOKEN, kind: 'call', now: () => NOW, randomBytes, post });
+  assert.deepEqual(r, { ok: true, code: 'ok', tries: 1 });
+  const body = JSON.parse(seen[0].body);
+  assert.deepEqual(Object.keys(body).sort(), ['c', 'm', 'n', 't', 'ts']);
+  assert.equal(body.c, 'call');
+  assert.equal(JSON.stringify(seen[0]).includes(SECRET), false, 'the wake secret is in the request');
+});
+
+test("sendWake: a relay that predates calls refuses the call's MAC as 'auth', so the same wake goes again as a PLAIN one — and the answer says so (v1.3.2)", async () => {
+  const { post, seen } = fakePost([json({ ok: false, code: 'auth', status: 401 }), json({ ok: true, status: 200 })]);
+  const r = await sendWake({ url: URL_OK, secret: SECRET, token: TOKEN, kind: 'call', now: () => NOW, randomBytes, post });
+  assert.deepEqual(r, { ok: true, code: 'plain', tries: 2 });
+  assert.equal(JSON.parse(seen[0].body).c, 'call');
+  assert.equal('c' in JSON.parse(seen[1].body), false, 'the fallback is a plain wake');
+  assert.notEqual(JSON.parse(seen[0].body).n, JSON.parse(seen[1].body).n, 'the fallback reused the nonce');
+});
+
+test("sendWake: a plain wake refused as 'auth' is never retried; a call whose plain fallback is refused too gets one fallback only (v1.3.2)", async () => {
+  const plain = fakePost([json({ ok: false, code: 'auth', status: 401 })]);
+  assert.deepEqual(await sendWake({ url: URL_OK, secret: SECRET, token: TOKEN, now: () => NOW, randomBytes, post: plain.post }),
+    { ok: false, code: 'auth', tries: 1 });
+  assert.equal(plain.seen.length, 1);
+  const both = fakePost([json({ ok: false, code: 'auth', status: 401 })]);
+  assert.deepEqual(await sendWake({ url: URL_OK, secret: SECRET, token: TOKEN, kind: 'call', now: () => NOW, randomBytes, post: both.post }),
+    { ok: false, code: 'auth', tries: 2 });
+  assert.equal(both.seen.length, 2, 'more than one fallback');
+});
+
+test("wakeText: a call's wake that fell back to a plain one says so, and names the relay file the family must copy (v1.3.2)", () => {
+  const line = wakeText('plain');
+  assert.match(line, /wake-relay\.gs/);
+  assert.notEqual(line, wakeText('ok'));
+  assert.notEqual(line, wakeText('auth'));
+});
+
+test("sendWake: the relay's refusals come back as their codes; junk and a throwing post as \"unavailable\"", async () => {
   for (const code of ['auth', 'skew', 'rate', 'gone', 'fcm', 'bad', 'unavailable']) {
     const { post, seen } = fakePost([json({ ok: false, code, status: 400 })]);
     assert.deepEqual(await sendWake({ url: URL_OK, secret: SECRET, token: TOKEN, now: () => NOW, randomBytes, post }),

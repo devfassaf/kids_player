@@ -29,7 +29,7 @@ import {
   STREAM_RETRY_MS, POLL_MS, IDLE_POLL_MS, cadenceFor, LEASE_REFRESH_MS, OFFSET_MAX_AGE_MS, MAX_FUTURE_MS,
   newDeviceId, newCmdId, cmdIdTime, randomToken, isId, remotePaths, aadFor, canonical, clipText,
   makeCommand, readCommand, makeWant, readWant, makeLease, readLease, leaseLive,
-  makeAck, readAck, makeDeviceRecord, readDeviceRecord, makeStatus, readStatus, deviceOnline,
+  makeAck, readAck, makeDeviceRecord, readDeviceRecord, makeStatus, readStatus, deviceOnline, callWakeKind,
   readDedupConfig, commandVerdict, noteCommand, noteResult, failureCode, wantVerdict, nextWantStamp, lockPlan,
   containPlan, statusPublishPlan, backoffMs, transportMode, applyDbEvent, auditPush, outboxPut,
   outboxDrop, readOutbox, isWantName, isWantEnding, screenPlan
@@ -315,11 +315,15 @@ export function createRemote(deps = {}) {
     };
   }
 
+  /** Writes the engine's state, one write at a time, in order. → true when it is on disk (or there is no store to write to),
+   *  false when the store refused it. The caller that MUST know reads it (the command gate: a command whose id is not on disk
+   *  does not run); the rest may ignore it, as they always did (v1.3.2). */
   function save() {
-    if (!st || !store) return saveChain;
+    if (!st || !store) return saveChain.then(() => true);
     const snapshot = JSON.parse(JSON.stringify(st));
-    saveChain = saveChain.then(() => store.set(STATE_KEY, snapshot)).catch(() => {});
-    return saveChain;
+    const written = saveChain.then(() => store.set(STATE_KEY, snapshot)).then(() => true, () => false);
+    saveChain = written; // never rejects, so the chain stays usable after a refusal
+    return written;
   }
 
   /** cmdId → { resolve }: a phone waiting for the receipt of a command it sent (awaitAck). */
@@ -766,7 +770,8 @@ export function createRemote(deps = {}) {
       STATUS_TIMEOUT_MS
     );
     if (g !== gen) return;
-    const body = { ...(isObj(seen) ? seen : {}), fg: foreground, mode: inbox ? inbox.mode() : 'sse', app: info.app, want: wantMap() };
+    // v1.3.2 (review B6): the screen the tablet is on. A parent's phone reads a dark screen from it and says the tablet waits for it
+    const body = { ...(isObj(seen) ? seen : {}), fg: foreground, mode: inbox ? inbox.mode() : 'sse', app: info.app, want: wantMap(), screen: screenOn };
     // never at or below the last one this process wrote: a watcher keeps the NEWEST stamp
     // it has seen for a device and treats an older envelope as a replay (processPub)
     const stamp = Math.max(serverNow(), lastStatStamp + 1);
@@ -819,8 +824,8 @@ export function createRemote(deps = {}) {
       return { ok: true, code: 'ok' };
     }
     // a call is judged by its SENDER: the handler is told, before it runs, whether that sender is a parent's device
-    const fromParent = cmd.t === 'call' ? await senderIsParent(cmd.from) : false;
-    const r = await bounded(() => runCommand(cmd, { fromParent }), HANDLER_TIMEOUT_MS);
+    // (the sender is read INSIDE the bound, with the handler: a card that answers slowly is a slow command, never an unbounded wait — E3)
+    const r = await bounded(async () => runCommand(cmd, { fromParent: cmd.t === 'call' ? await senderIsParent(cmd.from) : false }), HANDLER_TIMEOUT_MS);
     // not "it failed" — "it did not answer in time": the action may still happen, and the
     // parent is told exactly that
     if (r === LATE) return { ok: false, code: 'slow' };
@@ -1077,10 +1082,14 @@ export function createRemote(deps = {}) {
         // is woken ONCE for it, and the pass after setScreen(true) runs it. Its life still runs out — a
         // pass that finds it expired answers it like any other. Presses that wait together meet the
         // same-press window on the way out, exactly as they would online.
-        if (verdict.run && !phoneRefuses && screenPlan({ type: cmd.t, screenOn }) === 'wait') {
+        if (verdict.run && !phoneRefuses && screenPlan({ type: cmd.t, value: cmd.x, screenOn }) === 'wait') {
           handledLocal.delete(key); // not handled: the next pass decrypts and judges it again
           deferredKeys.add(key);
-          wakeOnce(key);
+          const kind = callWakeKind(cmd.t, cmd.x);
+          // a waiting RING names its SENDER to the wake (v1.3.2): a parent's ring passes a tablet's lock, and the native side
+          // needs the flag before the app is up. Read once per command — the app is woken once for it.
+          const fromParent = kind === 'call' && !wokenKeys.has(key) ? await senderIsParent(cmd.from) : false;
+          wakeOnce(key, kind, fromParent);
           continue;
         }
         const noted = noteCommand(home, { cmd, cmdId: key, serverNow: now, ran: verdict.run && !phoneRefuses, future: verdict.reason === 'future' });
@@ -1102,9 +1111,12 @@ export function createRemote(deps = {}) {
           // receipt "slow" (it may have been done) are written BEFORE anything runs: a handler that returns replaces the
           // marker with its own answer (below); a process that ends under it pays "slow" when it is back (the start-up pass).
           if (st && st.fam === home) home.res = noteResult(home.res, home.seen, key, 'slow');
-          await save(); // AT MOST ONCE: the id is on disk before anything runs
+          // AT MOST ONCE (v1.3.2, decision 2026-12-28): a store that REFUSES the id does not run the command — a restart that found
+          // the id missing would run it a second time. Such a command is answered as refused (the receipt below), and nothing it would do is done.
+          const recorded = await save(); // the id is on disk before anything runs
           if (!alive()) return;
-          result = await execute(cmd);
+          if (recorded === false) result = { ok: false, code: 'error' };
+          else result = await execute(cmd);
           // THE ANSWER IS KEPT UNTIL ITS RECEIPT IS WRITTEN — on disk, so a session (or a
           // process) that ends under the handler still owes it, and pays when it is back
           if (st && st.fam === home) { home.res = noteResult(home.res, home.seen, key, result.code); save(); }
@@ -1550,12 +1562,16 @@ export function createRemote(deps = {}) {
     if (on && inbox && phase === 'ready' && foreground && fam) coalesce(inboxRun, processInbox);
   }
 
-  /** The app is woken for a command that waits for the screen — ONCE per command id. */
-  function wakeOnce(key) {
+  /**
+   * The app is woken for a command that waits for the screen — ONCE per command id. `kind` is the wake's kind
+   * (v1.3.2): 'call' for a waiting RING, so the tablet rings it with the call's sound; null for everything else.
+   * `parent` (v1.3.2): true when the ring's SENDER is a parent's device; it reaches the wake as the label.
+   */
+  function wakeOnce(key, kind = null, parent = false) {
     if (wokenKeys.has(key)) return;
     if (wokenKeys.size >= WAKE_MEMORY) wokenKeys.clear();
     wokenKeys.add(key);
-    try { Promise.resolve(wakeScreen(key)).catch(() => {}); } catch { /* a wake never throws */ }
+    try { Promise.resolve(wakeScreen(key, kind, parent === true)).catch(() => {}); } catch { /* a wake never throws */ }
   }
 
   /**
@@ -1801,7 +1817,10 @@ export function createRemote(deps = {}) {
     return {
       sent: out, ack, settled: !!(out && ack && ack.at >= out.at),
       online: deviceOnline(stat, serverNow()),
-      statAt: stat ? stat.at : null
+      statAt: stat ? stat.at : null,
+      // v1.3.2 (review B6): a request the tablet holds until its screen comes on is said so (wantText), not "send again" — the same
+      // screen rule the tablet applies (screenPlan; only an explicit screen-off waits, and a silent verb never does)
+      screenWait: !!stat && screenPlan({ type: name, screenOn: stat.screen }) === 'wait'
     };
   }
 
@@ -1895,7 +1914,8 @@ export function createRemote(deps = {}) {
     const t = await net.serverTime(P.clk(me));
     noteNet(t);
     add('clock', t.ok ? 'ok' : 'fail', t.ok ? `${t.rtt}ms / ${t.offset}ms` : why(t));
-    if (!t.ok) return out; // without a working write nothing below can be judged
+    // without a working write nothing below can be judged: the rules group says so in one line, and nothing below runs
+    if (!t.ok) { add('rules', 'skip', 'clock'); return out; }
 
     const probeId = newCmdId(serverNow(), randomBytes);
     const aad = aadFor('ack', me, probeId);
@@ -1921,11 +1941,22 @@ export function createRemote(deps = {}) {
     const shape = await net.put(shapePath, 1);
     if (shape.ok) { await net.remove(shapePath); add('rules-shape', 'warn', 'open'); } else add('rules-shape', isDenied(shape) ? 'ok' : 'warn', why(shape));
 
-    // the rules also say what a node may be NAMED: a standing request that is not one of
-    // the four must be refused even when its value has the right shape
+    // the rules also say what a node may be NAMED: a standing request that is not one of the names the rules list
+    // (the WANTS catalog) must be refused even when its value has the right shape
     const namePath = `${P.inbox(me)}/want/zz`;
     const named = await net.put(namePath, { n: 'x'.repeat(16), c: 'x' });
     if (named.ok) { await net.remove(namePath); add('rules-keys', 'warn', 'open'); } else add('rules-keys', isDenied(named) ? 'ok' : 'warn', why(named));
+
+    // v1.3.2: `fx` is the newest standing request. A database still running the v1.3.1 rules refuses it, and no row above
+    // says so: the first effects switch would be refused and read "לא נשלח". The probe writes under a random device id of
+    // its own (the rules admit any well-formed id's `want/fx`), never under this device's inbox, and removes only its own
+    // node at once: a request a parent's phone writes into this inbox while the probe runs is not touched.
+    const probeInbox = newDeviceId(randomBytes);
+    const fxPath = `${P.inbox(probeInbox)}/want/fx`;
+    const fx = await net.put(fxPath, { n: 'x'.repeat(16), c: 'x' });
+    if (fx.ok) { await net.remove(fxPath); add('rules-fx', 'ok', 'accepted'); }
+    else if (isDenied(fx)) add('rules-fx', 'fail', 'denied');
+    else add('rules-fx', 'warn', why(fx));
 
     const forged = await net.put(P.clk(me), 1);
     if (forged.ok) { await net.serverTime(P.clk(me)); add('rules-clock', 'warn', 'open'); } else add('rules-clock', isDenied(forged) ? 'ok' : 'warn', why(forged));
@@ -1933,7 +1964,8 @@ export function createRemote(deps = {}) {
     // (Either role holds the inbox while it is in the foreground — a parent's phone too, for a call.)
     if (inbox) add('stream', inbox.mode() === 'sse' && inbox.live() ? 'ok' : 'warn', inbox.mode());
     else add('stream', 'skip', 'idle');
-    add('route', 'ok', typeof net.writeRoute === 'function' ? net.writeRoute() : 'native');
+    // how writes travel is information, not a check: the row is skipped (never ok), and the line names the route
+    add('route', 'skip', typeof net.writeRoute === 'function' ? net.writeRoute() : 'native');
     return out;
   }
 

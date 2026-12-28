@@ -38,7 +38,11 @@ const PAIRS = [
   // v1.3.0: the two files the permanent service and the blank-page viewer changed. Both were unpinned
   // (native-reference/KidsWebPlugin.java still carried the timer pause); now every such file is pinned.
   [JAVA + 'KidsWebPlugin.java', 'native-reference/KidsWebPlugin.java'],
-  [JAVA + 'RemoteControlService.java', 'native-reference/RemoteControlService.java']
+  [JAVA + 'RemoteControlService.java', 'native-reference/RemoteControlService.java'],
+  // v1.3.2: the call's wake routes to the ring, and the ring is a service of its own (docs/REMOTE_CONTROL.md §14.4).
+  // Appended, so the indexes above (PLUGIN_COPIES, ACTIVITY_COPIES, MANIFEST_COPIES) do not move.
+  [JAVA + 'KidsMessagingService.java', 'native-reference/KidsMessagingService.java'],
+  [JAVA + 'CallRingService.java', 'native-reference/CallRingService.java']
 ];
 const PLUGIN_COPIES = PAIRS[0];
 const ACTIVITY_COPIES = PAIRS[1];
@@ -141,7 +145,7 @@ const manifests = MANIFEST_COPIES.map((f) => ({ f, xml: stripXmlComments(read(f)
 
 /* ---------------- the pairs ---------------- */
 
-test('the three native files this feature touches are byte-identical to their rebuild copies (v1.2.0)', () => {
+test('the native files this feature touches are byte-identical to their rebuild copies (v1.2.0, v1.3.0, v1.3.2)', () => {
   for (const [live, ref] of PAIRS) {
     assert.ok(readFileSync(join(ROOT, live)).equals(readFileSync(join(ROOT, ref))),
       `${live} and ${ref} drifted — native-reference is the rebuild copy, and a rule in one of them is a rule a rebuild loses`);
@@ -1100,6 +1104,15 @@ test('the wake: only k == wake raises the notification, and nothing in the servi
     'the google-services plugin is applied unconditionally — a build without google-services.json would fail');
 });
 
+test("a call's wake rings ONLY when a parent's device sent it: a child's call wake rings nothing (v1.3.2, B2)", () => {
+  const svc = stripComments(read(JAVA + 'KidsMessagingService.java'));
+  const recv = method(svc, 'public void onMessageReceived(RemoteMessage message)', 'KidsMessagingService.java');
+  assert.match(recv, /if \("call"\.equals\(data\.get\("c"\)\)\) \{\s*if \("parent"\.equals\(data\.get\("p"\)\)\) CallRingService\.start\(this, true\);\s*return;\s*\}/,
+    "a call wake without the parent's label can ring, or the call branch falls through to the plain wake");
+  assert.doesNotMatch(recv, /CallRingService\.start\(this, "parent"/, "the label is passed as the ring's parent flag: a child's call would ring under no lock");
+  assert.doesNotMatch(recv, /CallRingService\.start\(this, false\)/, "a child's call is started");
+});
+
 test('USE_FULL_SCREEN_INTENT is declared exactly once, and the service calls setFullScreenIntent only with it (v1.3.0)', () => {
   const svc = stripComments(read(JAVA + 'KidsMessagingService.java'));
   const calls = count(svc, /setFullScreenIntent\(/g);
@@ -1203,7 +1216,8 @@ test('KidsNativePlugin: the service starts as a FOREGROUND start that answers wh
     assert.match(start, /o\.put\("started", started\);/, `${f}: the answer must say whether the start held`);
     assert.match(method(plug, 'public void stopRemoteService(', f), /stopService\(new Intent\(c, RemoteControlService\.class\)\)/,
       `${f}: the stop is not reachable`);
-    assert.match(method(plug, 'public void remoteWake(', f), /RemoteControlService\.postWake\(getContext\(\)\)/, `${f}: the wake does not post`);
+    // v1.3.2: a call's kind rings (call-ring.test.mjs pins that branch); every other kind is the plain wake, as before
+    assert.match(method(plug, 'public void remoteWake(', f), /else RemoteControlService\.postWake\(c\);/, `${f}: the wake does not post`);
     const beat = method(plug, 'static void emitRemoteBeat(', f);
     assert.match(beat, /KidsNativePlugin p = instance;/, `${f}: the beat must reach the one instance`);
     assert.match(beat, /p\.notifyListeners\("remoteBeat", new JSObject\(\)\)/, `${f}: the beat is one plain event, with no retained backlog`);

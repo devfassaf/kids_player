@@ -61,6 +61,11 @@ host.configureRemote({
   applyWant: async () => ({ ok: true })
 });
 
+// The family's own address, written into this test's own store: the engine then talks only to the fake
+// database above. Without it the engine falls back to the address the build ships with (keys.local.js),
+// which a clean checkout does not have — the engine stayed unconfigured and two tests failed there.
+await host.writeRemoteDbUrl(BASE);
+
 const keyNow = () => getSetting(ACCOUNT, host.KEY_SETTING, '');
 const ownerNow = () => getSetting(ACCOUNT, host.OWNER_SETTING, '');
 const entry = (v) => ({ v, at: 1 });
@@ -126,8 +131,15 @@ test('minting binds the new key to THIS account: the key is written first, its b
 
 test('a device that signs into ANOTHER account: its key is inert there, and it is withheld from that account\'s document', async () => {
   const key = await keyNow();
+  // THE OUTCOME, not the return value. A refresh that was already running when the account changed (a settings
+  // write asks for one, remotehost.js) may apply the switch first, and the refresh that follows then has nothing
+  // new to report — probed: with one in flight, `remoteRefresh()` answered false here. What must hold is that the
+  // engine no longer uses the foreign key, whichever refresh saw the switch.
+  const inFlight = host.remoteRefresh();
   signedInAs = OTHER;
-  assert.equal(await host.remoteRefresh(), true, 'the engine stops using a key that is not this account\'s');
+  await host.remoteRefresh();
+  await inFlight;
+  assert.equal(host.remoteNow().state().phase, 'off', 'the engine stops using a key that is not this account\'s');
   assert.equal(await keyNow(), key, 'the key stays on the device, unused — nothing was erased under the other account');
   assert.equal(await host.familyKeyNeedsRemote(), true, 'the push must read the other account\'s document first');
 
@@ -169,10 +181,19 @@ test('switching off a key that belongs to another account writes nothing to any 
   assert.equal(await ownerNow(), await keyOwnerBinding(ME, await keyNow()), 'its binding is not rewritten either');
 });
 
+test('switching ON over a key that belongs to another account writes nothing either: refused as switching it off is (v1.3.2)', async () => {
+  signedInAs = OTHER;
+  const key = await keyNow();
+  assert.deepEqual(await host.enableRemote(), { ok: false, reason: 'account' }, 'a switch-on refuses it, as the switch-off does');
+  assert.equal(await keyNow(), key, 'the other account\'s key is not replaced by a key minted for this one');
+  assert.equal(await ownerNow(), await keyOwnerBinding(ME, await keyNow()), 'its binding is not rewritten either');
+});
+
 test('back on the family account: the key comes back to life without a new key being minted', async () => {
   const key = await keyNow();
   signedInAs = ME;
-  assert.equal(await host.remoteRefresh(), true, 'the same key is in use again');
+  await host.remoteRefresh(); // the outcome is asserted, not who saw it (see the switch test above)
+  assert.equal(host.remoteNow().state().phase, 'ready', 'the same key is in use again');
   assert.equal(await keyNow(), key, 'no new key was minted');
   assert.equal(await host.familyKeyNeedsRemote(), false);
 });

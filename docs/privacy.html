@@ -34,8 +34,8 @@
     "הסרטונים שלי" (להלן "האפליקציה") היא אפליקציית אנדרואיד פרטית לנגן וידאו מסונן
     לילדים. מדיניות זו מסבירה איזה מידע האפליקציה ניגשת אליו וכיצד הוא נשמר. עקרון-העל:
     <b>הנתונים שלכם נשארים שלכם</b> — בחשבון Google ובמכשיר, ולא מועברים לאיש.
-    היוצא מן הכלל היחיד, ורק אם תפעילו אותו בעצמכם: הודעות <b>מוצפנות</b> של "שליטה
-    מרחוק", שאיש מלבדכם אינו יכול לקרוא (ראו <a href="#remote">למטה</a>).
+    שני היוצאים מן הכלל, ורק אם תפעילו אותם בעצמכם: (1) הודעות <b>מוצפנות</b> של "שליטה
+    מרחוק", שאיש מלבדכם אינו יכול לקרוא (ראו <a href="#remote">למטה</a>); (2) כתובת ה-IP הציבורית של המכשיר, שנחשפת לשרת ה-STUN הציבורי של Cloudflare בניסוי "שיחות מחוץ לבית" (כבוי כברירת מחדל).
   </p>
 
   <h2>גישה לחשבון Google</h2>
@@ -115,9 +115,9 @@
     </li>
     <li>
       <b>שיחות וידאו בין מכשירי המשפחה</b> (מגרסה 1.3.0, פעילות כברירת מחדל, וניתנות לכיבוי בלשונית
-      השליטה מרחוק, במכשיר עצמו). השיחה מתאפשרת <b>ברשת הביתית</b>, בין מכשירי המשפחה בלבד: אין
+      השליטה מרחוק, במכשיר עצמו). שיחה יכולה להיות בין שני מכשירים לארבעה (שיחה קבוצתית, מגרסה 1.3.2): כל מכשיר שולח את המצלמה והמיקרופון שלו לכל האחרים בשיחה. השיחה מתאפשרת <b>ברשת הביתית</b>, בין מכשירי המשפחה בלבד: אין
       שרת ממסר. מחוץ לרשת הביתית השיחה אפשרית רק אם ההורים הדליקו במשפחה את הניסוי <b>שיחות מחוץ לבית</b> (כבוי כברירת מחדל). בניסוי, כל מכשיר מבקש מהשרת הציבורי STUN של Cloudflare את כתובתו החיצונית, והמכשיר השני רואה אותה. השרת מקבל את הכתובת הציבורית ואת זמן הבקשה, ומה שהוא שומר נקבע במדיניות הפרטיות שלו. התמונה והקול עוברים ישירות בין המכשירים ואינם עוברים דרך שרת, ואם הרשת חוסמת חיבור ישיר השיחה לא תתחבר. המצלמה והמיקרופון נפתחים <b>רק אחרי שאדם במכשיר לחץ</b>
-      על המכשיר שאליו רוצים להתקשר ברשימה "למי להתקשר?" (המתקשר), או על "לענות" (הנענה), ונסגרים כשהשיחה מסתיימת. השיחה <b>אינה מוקלטת</b>. שיחה יכולה לצלצל גם כשהמכשיר נמצא תחת נעילת מנוחה (השיחות פעילות כברירת מחדל); אם הילד מקבל אותה, המצלמה והמיקרופון נפתחים באותו רגע.
+      על המכשיר שאליו רוצים להתקשר ברשימה "למי להתקשר?" (המתקשר), או על "לענות" (הנענה), או על הצטרפות לשיחה קבוצתית (המצטרף), ונסגרים כשהשיחה מסתיימת. השיחה <b>אינה מוקלטת</b>. שיחה שמגיעה ממכשיר הורה יכולה לצלצל גם כשהמכשיר נמצא תחת נעילה, כולל נעילת מנוחה (השיחות פעילות כברירת מחדל); אם הילד מקבל אותה, המצלמה והמיקרופון נפתחים באותו רגע.
       ההזמנה והתשובה לשיחה נשלחות דרך מסד הנתונים <b>מוצפנות במפתח המשפחה</b>, ונמחקות כשהשיחה
       מסתיימת (בדרך כלל תוך שניות ספורות); אם המכשיר לא הצליח למחוק אותן, הוא מוחק אותן בפתיחה הבאה של האפליקציה. התמונה והקול עוברים ישירות בין המכשירים, ו-WebRTC מצפין אותם.
     </li>
@@ -126,7 +126,7 @@
       הזה, גם אם יש לו את כתובת מסד הנתונים, ואינו יכול לכבות את השליטה מרחוק של המשפחה.
     </li>
     <li>
-      האפליקציה <b>אינה</b> מצלמת או מקליטה בלי שההורה הפעיל זאת במכשיר הילד, או בלי שאדם במכשיר לחץ על חיוג או על מענה לשיחת וידאו (ראו למעלה). המיקום נקרא רק כשההורה הפעיל את מתג המיקום במכשיר הילד, ורק לפי בקשה שלו.
+      האפליקציה <b>אינה</b> מצלמת או מקליטה בלי שההורה הפעיל זאת במכשיר הילד, או בלי שאדם במכשיר לחץ על חיוג, על מענה לשיחת וידאו או על הצטרפות לשיחה קבוצתית (ראו למעלה). המיקום נקרא רק כשההורה הפעיל את מתג המיקום במכשיר הילד, ורק לפי בקשה שלו.
       ההצצה הגלויה (מגרסה 1.3.0, כבויה כברירת מחדל) היא הדרך היחידה שבה היא עושה זאת: ההורה מפעיל אותה במכשיר הילד בקוד ההורה, והיא נכבית בכל הפעלה מחדש של האפליקציה. בזמן ההקלטה מופיע על המסך פס אדום שאי אפשר לכבות, ונשמע צליל. ההקלטה נעצרת אחרי שתי דקות לכל היותר, או מוקדם יותר אם ההורה עוצר, וגם כשהאפליקציה יוצאת מהמסך. כדי לשלוח לילד סרטון מצלמים אותו <b>באפליקציית המצלמה של הטלפון</b> (או בוחרים קובץ קיים), והאפליקציה מקבלת קובץ מוכן. המכשיר של הילד רק מנגן.
     </li>
     <li lang="en" dir="ltr">
@@ -177,8 +177,8 @@
       closed. The child's device receives a Firebase Cloud Messaging token from Google; it is kept
       on the device and shared with the family's other devices only inside the device's encrypted
       record. The parent's device asks a relay that <b>you</b> deploy in your own Google account
-      (Google Apps Script) to have Google deliver an empty "wake" message to that token. The wake
-      carries no command and no content. Google's messaging service sees the token and that a wake
+      (Google Apps Script) to have Google deliver a "wake" message to that token. The wake
+      carries no command and no content, only its kind: "call", and "parent" for a parent's call. Google's messaging service sees the token, the kind, and that a wake
       was sent. The relay's address and its secret are kept in your Drive backup.
     </li>
     <li>
@@ -191,16 +191,16 @@
       <b>Camera and microphone.</b> Used for the overt peek on the child's device, after a
       parent arms it there; a banner and a sound show while it records. A clip is encrypted with
       the family key and kept in your own Google Drive for <b>30 days</b>. The live view goes
-      directly between your two devices and works only on the same local network. Video calls use the camera and microphone too (see below): a call can ring even while the child's device is under a rest lock, and if the child accepts it, the camera and microphone open at that moment and close when the call ends.
+      directly between your two devices and works only on the same local network. Video calls use the camera and microphone too (see below): a call from a parent's device can ring even while the child's device is under a lock, rest break included, and if the child accepts it, the camera and microphone open at that moment and close when the call ends.
     </li>
     <li>
       <b>Video calls between your devices</b> (version 1.3.0, on by default and switchable on each
       device in its own remote-control tab). They work on your home network and between
       your family's devices: there is no relay server. Outside the home network a call is possible only if a parent turns on the family's experiment "calls outside the home" (off by default). In that experiment each device asks Cloudflare's public STUN server for its public address, and the other device sees it. The STUN server receives that public address and the time of the request; what it keeps is set by its own privacy policy. The picture and sound go directly between the devices and never through a server; if the network blocks a direct connection, the call does not connect. The camera and microphone open only after a
-      person on that device chooses whom to call (the caller) or answers the ring (the person called), and they close when the call ends. Calls are
-      <b>not recorded</b>. A call can ring even while the device is under a rest lock; if the child accepts it, the camera and microphone open then. The invitation and the answer travel through the database, <b>encrypted
+      person on that device chooses whom to call (the caller) or answers the ring (the person called), or joins a group call (the joiner), and they close when the call ends. Calls are
+      <b>not recorded</b>. A call from a parent's device can ring even while the device is under a lock, rest break included; if the child accepts it, the camera and microphone open then. The invitation and the answer travel through the database, <b>encrypted
       with the family key</b>, and are deleted when the call ends (normally within seconds; a device that could not delete them deletes them the next time the app starts). Picture and sound go directly
-      between the devices, encrypted by WebRTC.
+      between the devices, encrypted by WebRTC. <b>Group calls (version 1.3.2):</b> up to four family devices can share one call, and each device sends its camera and microphone to every other device in it. A device joins a call that is already running when a device in the call dials it, while the call has room. Every ring waits for a tap to answer, the joiner's included, and the devices the joiner then dials each wait for a tap too, so no device joins a call without a tap. A join's invitation travels the same way as the others.
     </li>
     <li>
       <b>The family key belongs to the Google account it was created with.</b> A device signed in to

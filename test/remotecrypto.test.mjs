@@ -157,10 +157,13 @@ test('the LENGTH of an envelope does not say which button was pressed, or what t
     // …and the overt peek's start, which carries a 20-character session id (the longest value a
     // command has): it must hide in the same block as everything else
     peek: { action: 'start', session: 's' + 'a'.repeat(19) },
-    // v1.3.0 — a ring carries a 20-character session AND a name of up to 40 characters (the
-    // longest value a command has now): it, too, must hide in the same block
-    call: { action: 'ring', session: 's' + 'a'.repeat(19), name: 'ה'.repeat(40) },
-    screen: { action: 'off' }
+    // v1.3.0 — a ring carries a 20-character session AND a name of up to 40 characters; v1.3.2 — a ring of a
+    // GROUP also carries the group's 20-character room (the longest value a command has now): it, too, must hide
+    // in the same block
+    call: { action: 'ring', session: 's' + 'a'.repeat(19), name: 'ה'.repeat(40), room: 's' + 'b'.repeat(19) },
+    screen: { action: 'off' },
+    // v1.3.2 — a look carries a verb's name and a symbol's id (up to 12 letters): the longest value of its shape
+    look: { what: 'avatar', id: 'a'.repeat(12) }
   };
   const sizes = new Map();
   const note = (what, env) => { sizes.set(what, env.c.length); };
@@ -173,6 +176,9 @@ test('the LENGTH of an envelope does not say which button was pressed, or what t
   }
   // the peek's STOP is a second shape of the same verb: a stop must not be told apart by its length either
   note('cmd:peek:stop', await seal(encKey, 'kp1/cmd/x/y', makeCommand('peek', { action: 'stop' }, { at, from, dedupSec: 5 })));
+  // the second SHAPES of the two verbs that carry more than one kind of value (v1.3.2): a parent's mute, a look of a filter
+  note('cmd:call:mute', await seal(encKey, 'kp1/cmd/x/y', makeCommand('call', { action: 'mute', session: 's' + 'a'.repeat(19) }, { at, from, dedupSec: 5 })));
+  note('cmd:look:filter', await seal(encKey, 'kp1/cmd/x/y', makeCommand('look', { what: 'filter', id: 'sepia' }, { at, from, dedupSec: 5 })));
   // …every answer a tablet can give…
   for (const code of Object.keys(ACK_CODES)) note('ack:' + code, await seal(encKey, 'a', makeAck({ at, ok: code === 'ok', code, from })));
   // …and every standing request, set and released, and the watch lease
@@ -180,7 +186,8 @@ test('the LENGTH of an envelope does not say which button was pressed, or what t
     lock: [{ on: true, afterMs: 300000, durationMs: 1200000, tablet: true }, { on: false }],
     contain: [{ mode: 'folder', folderId: 'cf:abcdefgh12345678', durationMs: 600000 }, { mode: 'off' }],
     volmax: [{ max: 40, lockKeys: true }, { max: 100, lockKeys: false }],
-    dim: [{ pct: 30 }, { pct: 0 }]
+    dim: [{ pct: 30 }, { pct: 0 }],
+    fx: [{ off: true }, { off: false }]
   };
   assert.deepEqual(Object.keys(wants).sort(), Object.keys(WANTS).sort(), 'a new want needs a sample here');
   for (const [name, list] of Object.entries(wants)) {

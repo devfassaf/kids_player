@@ -40,16 +40,29 @@ function tokenShape(token) {
 }
 
 /**
- * The exact string that is signed: 'wake|' + token + '|' + ts + '|' + nonce.
- * Returns null unless the token is a non-empty string of at most WAKE_TOKEN_MAX chars with no
- * '|' and no whitespace, ts is a finite integer, and nonce is 32 lowercase hex chars.
+ * The kinds of wake (v1.3.2). A plain wake has no kind; a CALL's wake has kind 'call', which the relay reads
+ * as "send the call's data message" and which the MAC covers, so a plain request cannot be turned into one.
+ */
+function wakeKindShape(kind) {
+  return kind === undefined || kind === null || kind === 'call';
+}
+
+/**
+ * The exact string that is signed: 'wake|' + token + '|' + ts + '|' + nonce, then '|call' for a call's wake
+ * (kind 'call'), then '|parent' for a PARENT's call (parent === true, v1.3.2). Returns null unless the token is a
+ * non-empty string of at most WAKE_TOKEN_MAX chars with no '|' and no whitespace, ts is a finite integer, nonce is
+ * 32 lowercase hex chars, kind is absent or 'call', and a parent label comes only with a call. Only the boolean
+ * true is the label: anything else reads as no label.
  */
 export function wakeMessage(x) {
-  const { token, ts, nonce } = obj(x);
+  const { token, ts, nonce, kind, parent } = obj(x);
   if (!tokenShape(token)) return null;
   if (typeof ts !== 'number' || !Number.isInteger(ts)) return null;
   if (!wakeSecretShape(nonce)) return null;
-  return 'wake|' + token + '|' + ts + '|' + nonce;
+  if (!wakeKindShape(kind)) return null;
+  if (parent === true && kind !== 'call') return null;
+  const label = kind === 'call' && parent === true;
+  return 'wake|' + token + '|' + ts + '|' + nonce + (kind === 'call' ? '|call' : '') + (label ? '|parent' : '');
 }
 
 /**
@@ -59,9 +72,9 @@ export function wakeMessage(x) {
  */
 export async function signWake(x) {
   try {
-    const { secret, token, ts, nonce } = obj(x);
+    const { secret, token, ts, nonce, kind, parent } = obj(x);
     if (!wakeSecretShape(secret)) return null;
-    const msg = wakeMessage({ token, ts, nonce });
+    const msg = wakeMessage({ token, ts, nonce, kind, parent });
     if (msg === null) return null;
     const subtle = globalThis.crypto && globalThis.crypto.subtle;
     if (!subtle) return null;
@@ -108,23 +121,28 @@ export function newWakeNonce(bytes) {
  * it then refuses the wake for its rate, so a retry with the same body is answered 'replay'.
  */
 export function buildWakeRequest(x) {
-  const { url, token, ts, nonce, mac } = obj(x);
+  const { url, token, ts, nonce, mac, kind, parent } = obj(x);
   if (typeof url !== 'string') return null;
   try {
     if (new URL(url).protocol !== 'https:') return null;
   } catch {
     return null;
   }
-  if (wakeMessage({ token, ts, nonce }) === null) return null;
+  if (wakeMessage({ token, ts, nonce, kind, parent }) === null) return null;
   if (typeof mac !== 'string' || !/^[0-9a-f]{64}$/.test(mac)) return null;
   // text/plain, NOT application/json: a JSON type makes a browser ask for a CORS preflight first,
   // and an Apps Script web app cannot answer one, so the wake would never leave the WebView. The
   // relay reads the raw body whatever its type; the type only keeps this a "simple" request.
+  // The call's kind travels as c:'call' and a parent's label as p:'parent', beside it (v1.3.2); a plain wake's body
+  // is the same as before. A label without a call is refused by wakeMessage above, so p never travels alone.
+  const body = { t: token, ts, n: nonce, m: mac };
+  if (kind === 'call') body.c = 'call';
+  if (kind === 'call' && parent === true) body.p = 'parent';
   return {
     url,
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ t: token, ts, n: nonce, m: mac }),
+    body: JSON.stringify(body),
   };
 }
 

@@ -28,18 +28,20 @@ import {
 import {
   COMMANDS, DEDUP_MAX_SEC, DIM_MIN_PCT, statusSummary, statusChips, agoText, sentText, wantText, linkText,
   enableResultText, rotateResultText, disableResultText, urlResultText, localHeldText,
-  diagnoseLine, auditLine, sendErrorText, minutesToMs, cardLeaves,
+  auditLine, sendErrorText, minutesToMs, cardLeaves,
   siteLockSupported, pageLockSupported, SITE_ID_RE,
   peekOffer, peekPhaseText, peekArmText, peekSelfText, peekRefusalText, peekClipLine, peekClipErrorText,
-  locateSupported, screenSupported
+  locateSupported, screenSupported, fxSwitchView, wantPending
 } from '../remotelogic.js';
 import { mediaSendRefusal, mediaErrorText, mediaChosenText, mediaKeptAfterSend } from '../medialogic.js';
 import { mapUrl, formatAccuracy, locateRefusalText } from '../locationlogic.js';
 import { validWakeUrl, validWakeSecret, newWakeSecret } from '../wakesettings.js';
 import * as db from '../db.js';
 import { rankItems } from '../search.js';
+import { CALL_FILTERS, CALL_AVATARS } from '../callfx.js';
 import { confirmKid } from './modal.js';
 import { toast } from './toast.js';
+import { SELF_CHECK_GROUPS, READ_ONLY_GROUPS, runChecks, runOneCheck, checkLine, reportText, stampText, dbRunRow } from '../selfchecklogic.js';
 
 const PAINT_COALESCE_MS = 60;
 const CLOCK_TICK_MS = 1000;   // "לפני 12 שנ׳" and the lock countdowns move by themselves
@@ -158,6 +160,7 @@ let paintTimer = null;
 let clock = null;
 let urlEngine = null;         // the engine the address form was last read under (see paint)
 let urlLoaded = '';           // what that form's field was last given (see loadUrl)
+let urlReadOk = false;        // the address form was READ in full in this visit (loadUrl): a save writes only after a read has answered (saveUrl)
 let ticks = 0;
 let held = [];          // what a remote parent left on, on THIS device
 let els = null;         // the static skeleton
@@ -445,6 +448,37 @@ function volumeSection(c) {
   ]);
 }
 
+/** The call's look on a child's device (v1.3.2, REMOTE_CONTROL.md §14.4a): its filter, or its symbol avatar that replaces the
+ *  camera picture. The tablet judges the verb (commandGate: refused under ANY lock); a tablet older than 1.3.2 does not know
+ *  the verb and refuses it as an invalid command, which the card says — never a silent success. The tint and the corner
+ *  emoji are the child's own choice on the call's look sheet, so they are not sent from here. */
+function lookSection(c) {
+  const w = c.w;
+  // v1.3.2 — the call-effects switch (WANTS.fx). It shows the TABLET'S reported state (fxSwitchView, paintCallEffects);
+  // a press turns the box back at once and sends the request, and the box moves only when the tablet reports it.
+  w.fxRow = checkRow('אפקטים בשיחות');
+  w.fxNote = msgLine();
+  w.fxFb = msgLine();
+  w.fxRow.input.addEventListener('change', () => {
+    const wantOn = w.fxRow.input.checked; // the box showed the request for one moment
+    w.fxRow.input.checked = !wantOn;      // back to the tablet's state: it changes only when the tablet reports it
+    w.fxRow.input.disabled = true;        // one request at a time (the next paint decides when the box is pressable again)
+    sendWant(c, 'fx', { off: !wantOn }).catch(() => {}).finally(() => schedulePaint());
+  });
+  const filters = Object.keys(CALL_FILTERS).map((id) =>
+    cmdBtn(c, 'look', CALL_FILTERS[id].label, () => ({ what: 'filter', id })));
+  const avatars = Object.keys(CALL_AVATARS).map((id) =>
+    cmdBtn(c, 'look', CALL_AVATARS[id].label, () => ({ what: 'avatar', id })));
+  return section('✨ המראה בשיחה', [
+    w.fxRow.wrap,
+    w.fxNote,
+    w.fxFb,
+    h('p', { class: 'hint rc-sub', text: 'פילטר לתמונה של הילד, ודמות שמחליפה את התמונה. נשמר במכשיר עד שמשנים.' }),
+    h('div', { class: 'row-btns' }, filters),
+    h('div', { class: 'row-btns' }, avatars)
+  ]);
+}
+
 function lockSection(c) {
   const w = c.w;
   w.lockAfter = numField('בעוד כמה דקות לנעול (0 = עכשיו)', { value: 0, max: 720 });
@@ -553,6 +587,25 @@ function paintSiteLock(c, d) {
     text: 'נעילה לדף דורשת שהמכשיר יעודכן לגרסה 1.3.0 לפחות. בגרסה הישנה הנעילה הייתה חלה על כל האתר, לא על הדף.',
     kind: 'err'
   } : null);
+}
+
+/** v1.3.2 — the call-effects switch and its lines, from the tablet's own report (fxSwitchView). The request's own line
+ *  (sent, waiting, "sent but not confirmed — send again") comes from wantLine, as for every standing request. */
+function paintCallEffects(c, d, e) {
+  const w = c.w;
+  if (!w.fxRow) return;
+  const view = fxSwitchView({
+    app: d.rec.app,
+    online: d.online === true,
+    // v1.3.2 (review B5): the tablet's LAST reported state, online or not — an away tablet shows what it reported, and stays disabled
+    stat: d.stat,
+    pending: wantPending(e.wantInfo(c.id, 'fx'))
+  });
+  showIf(w.fxRow.wrap, view.show);
+  w.fxRow.input.checked = view.checked;
+  w.fxRow.input.disabled = view.disabled;
+  setMsg(w.fxNote, view.note ? { text: view.note, kind: view.show ? 'warn' : 'err' } : null);
+  setMsg(w.fxFb, wantLine(c, e, 'fx'));
 }
 
 /* ---------------- the overt peek (v1.3.0) — what a parent sees of a tablet's peek ----------------
@@ -1284,7 +1337,7 @@ function buildControls(c, controlled) {
   ]);
   c.controls.replaceChildren(
     w.offline, quick, w.fb,
-    playSection(c), volumeSection(c), lockSection(c), containSection(c), messageSection(c), mediaSection(c), peekSection(c), locateSection(c), moreSection(c)
+    playSection(c), volumeSection(c), lookSection(c), lockSection(c), containSection(c), messageSection(c), mediaSection(c), peekSection(c), locateSection(c), moreSection(c)
   );
 }
 
@@ -1376,6 +1429,7 @@ function updateCard(c, d, e, now) {
   setMsg(w.containFb, wantLine(c, e, 'contain'));
   setMsg(w.dimFb, wantLine(c, e, 'dim'));
   paintSiteLock(c, d);
+  paintCallEffects(c, d, e);
   paintPeek(c, d);
   paintLocate(c, d);
   if (c.sitesFor !== c.profileId) { c.sitesFor = c.profileId; refreshSiteChoices(c).catch(() => {}); }
@@ -1539,7 +1593,15 @@ async function loadDedup() {
  * has left (its Save would write that one back, for every device).
  */
 async function loadUrl() {
-  const u = await readRemoteDbUrl();
+  let u;
+  try { u = await readRemoteDbUrl(); } catch {
+    // pre-release review: a store that could not be READ is not an empty address (readRemoteDbUrl rejects). The field keeps what it shows,
+    // and a save is refused until a read has answered: the blank form of an unreadable store must never be saved as "no database"
+    urlReadOk = false;
+    setText(els.urlHint, 'לא ניתן לקרוא כרגע את כתובת מסד הנתונים מהאחסון של המכשיר. לא נשמר דבר — נסו שוב.');
+    return;
+  }
+  urlReadOk = true;
   const own = u.own || '';
   if (document.activeElement !== els.urlInput || els.urlInput.value === urlLoaded) { els.urlInput.value = own; urlLoaded = own; }
   setText(els.urlHint, u.own
@@ -1558,6 +1620,9 @@ async function loadUrl() {
  * stored it (after an address saved in the setup box they still said "none defined").
  */
 async function saveUrl(input, line) {
+  // pre-release review: a form that no read has answered shows nothing the family has, and a save of it would write that blank to every
+  // device (a blank address = the build's database). Refused until loadUrl has read the store.
+  if (!urlReadOk) { setMsg(line, { text: 'לא נשמר: הכתובת לא נקראה מהאחסון. נסו שוב.', kind: 'err' }); return; }
   const answer = urlResultText(await writeRemoteDbUrl(input.value));
   urlEngine = remoteNow(); // the engine THIS save built is not news to paint, which would take the answer below for an old one
   setMsg(els.notice, null);
@@ -1620,24 +1685,83 @@ function buildAdvanced() {
   ]);
   url.addEventListener('toggle', () => { if (url.open) loadUrl().catch(() => {}); });
 
+  // v1.3.2 — the self-check (selfchecklogic.js, docs/REMOTE_CONTROL.md §10.1). The press runs the database check and the
+  // device and link checks, and never a sound. The sound group has its own two buttons, one press each, behind a
+  // warning. The report is the rows on screen, copied or shared: the app sends it nowhere.
   els.diagList = h('ul', { class: 'rc-log' });
+  const diagRows = []; // every row on screen, in order: the report is made from exactly these
+  const paintDiag = () => {
+    const items = [];
+    for (const g of SELF_CHECK_GROUPS) {
+      const rows = diagRows.filter((r) => r.group === g.id);
+      if (!rows.length) continue;
+      items.push(h('li', { class: 'rc-diag-head', text: g.title }));
+      for (const row of rows) {
+        const t = checkLine(row);
+        if (t.text) items.push(h('li', { class: 'rc-diag' + (t.kind ? ' ' + t.kind : ''), dir: 'auto', text: t.text }));
+      }
+    }
+    els.diagList.replaceChildren(...(items.length ? items : [h('li', { text: 'הבדיקה לא החזירה תוצאות' })]));
+  };
+  const keepSound = (row) => {
+    const at = diagRows.findIndex((r) => r.group === 'sound' && r.id === row.id);
+    if (at >= 0) diagRows[at] = row; else diagRows.push(row);
+    paintDiag();
+  };
   const diagBtn = button('🔍 הרצת הבדיקה', { act: 'diagnose' });
   diagBtn.addEventListener('click', () => run(diagBtn, async () => {
     els.diagList.replaceChildren(h('li', { text: 'בודק…' }));
-    const e = await remote();
-    const rows = e ? await e.diagnose() : [];
-    const items = [];
-    for (const row of Array.isArray(rows) ? rows : []) {
-      const t = diagnoseLine(row);
-      if (t.text) items.push(h('li', { class: 'rc-diag' + (t.kind ? ' ' + t.kind : ''), dir: 'auto', text: t.text }));
+    // a database check that cannot run is one line in its group, never a list stuck on "בודק…"
+    let dbRows = [];
+    try {
+      const e = await remote();
+      // no engine (the database address cannot be read) is one database line that says so, never an empty group
+      dbRows = e ? await e.diagnose() : [dbRunRow('no-engine')];
+    } catch {
+      dbRows = [dbRunRow('error')];
     }
-    els.diagList.replaceChildren(...(items.length ? items : [h('li', { text: 'הבדיקה לא החזירה תוצאות' })]));
+    const checked = await runChecks(deps.checks, READ_ONLY_GROUPS);
+    const sound = diagRows.filter((r) => r.group === 'sound'); // a sound check made earlier stays on screen
+    diagRows.length = 0;
+    for (const row of Array.isArray(dbRows) ? dbRows : []) {
+      if (row && typeof row === 'object') diagRows.push({ ...row, group: 'database' });
+    }
+    diagRows.push(...checked, ...sound);
+    paintDiag();
+  }));
+  const ringBtn = button('🔔 צלצול ניסיון', { act: 'diag-ring' });
+  ringBtn.addEventListener('click', () => run(ringBtn, async () => keepSound(await runOneCheck(deps.checks, 'ring'))));
+  const wakeBtn = button('📳 העירה למכשיר עצמו', { act: 'diag-wake' });
+  wakeBtn.addEventListener('click', () => run(wakeBtn, async () => keepSound(await runOneCheck(deps.checks, 'wake'))));
+  const reportNow = () => reportText({ when: stampText(Date.now()), rows: diagRows });
+  const copyBtn = button('📋 העתקת הדוח', { act: 'diag-copy' });
+  copyBtn.addEventListener('click', () => run(copyBtn, async () => {
+    if (!diagRows.length) { toast('עדיין אין דוח — הריצו את הבדיקה קודם', 'warn'); return; }
+    // the copy and the share come in through deps.report (app.js), like every other device verb: this tab never imports platform.js
+    if (!(deps.report && typeof deps.report.copy === 'function')) { toast('ההעתקה לא זמינה במכשיר הזה', 'warn'); return; }
+    const how = await deps.report.copy(reportNow(), 'הדוח');
+    if (how === 'none') toast('ההעתקה לא הצליחה', 'warn'); else toast('הדוח הועתק', 'ok');
+  }));
+  const shareBtn = button('📤 שיתוף הדוח', { act: 'diag-share' });
+  shareBtn.addEventListener('click', () => run(shareBtn, async () => {
+    if (!diagRows.length) { toast('עדיין אין דוח — הריצו את הבדיקה קודם', 'warn'); return; }
+    if (!(deps.report && typeof deps.report.share === 'function')) { toast('השיתוף לא זמין במכשיר הזה', 'warn'); return; }
+    const how = await deps.report.share(reportNow(), 'בדיקה עצמית KidsPlayer');
+    // a share that failed, or one that only copied the report (no share sheet here), says so: the parent expected a sheet
+    if (how === 'none') toast('השיתוף לא הצליח', 'warn');
+    else if (how === 'clipboard') toast('השיתוף לא זמין במכשיר הזה — הדוח הועתק ללוח', 'warn');
   }));
   const diag = h('details', { class: 'rc-sec' }, [
     h('summary', { text: '🔍 בדיקה עצמית' }),
     h('div', { class: 'rc-sec-body' }, [
-      h('p', { class: 'hint', text: 'בודקת מול מסד הנתונים האמיתי שההצפנה עובדת, שהשעון מסונכרן, ושחוקי האבטחה באמת חוסמים גישה של זרים. הבדיקה לא משאירה אחריה שום דבר.' }),
-      h('div', { class: 'row-btns' }, [diagBtn]), els.diagList
+      h('p', { class: 'hint', text: 'הבדיקה בודקת את המכשיר, את החיבורים ואת מסד הנתונים האמיתי. "הרצת הבדיקה" לא משמיעה צליל ולא מעירה את המכשיר. היא כותבת למסד הנתונים רק בדיקה שנמחקת מיד, ומשתמשת במכסה אחת של YouTube. בדיקת המכשיר קוראת את מצבו ומחילה תוך כך את הגבלות העוצמה של ההורה, ולכן העוצמה עשויה לרדת או לחזור לרמה הנעולה.' }),
+      h('div', { class: 'row-btns' }, [diagBtn]),
+      els.diagList,
+      h('div', { class: 'rc-diag-sound' }, [
+        h('p', { class: 'hint rc-warn', text: '⚠️ הכפתורים האלה משמיעים צליל או מעירים את המכשיר. לחצו רק כשאתם מוכנים לשמוע. להשכמה: לחצו "העירה", ואז צאו מהאפליקציה (כפתור הבית), וההתראה תופיע במכשיר.' }),
+        h('div', { class: 'row-btns' }, [ringBtn, wakeBtn])
+      ]),
+      h('div', { class: 'row-btns' }, [copyBtn, shareBtn])
     ])
   ]);
 
@@ -1732,9 +1856,11 @@ function buildSkeleton() {
   els.selfHeldText = h('p', { class: 'form-msg rc-line warn' });
   const release = button('שחרור כל ההגבלות במכשיר הזה', { cls: 'btn-danger', act: 'self-release' });
   release.addEventListener('click', () => run(release, async () => {
-    if (typeof deps.localRelease === 'function') await deps.localRelease();
+    const done = typeof deps.localRelease === 'function' ? await deps.localRelease() : null;
     await readHeld();
-    toast('ההגבלות במכשיר הזה שוחררו');
+    // a release that did not store the call-effects switch is not "released" (v1.3.2 review, B4)
+    if (done && done.ok === false) toast('לא כל ההגבלות שוחררו: כיבוי האפקטים בשיחות לא נשמר, נסו שוב', 'warn');
+    else toast('ההגבלות במכשיר הזה שוחררו');
   }));
   els.selfHeld = h('div', { class: 'rc-held hidden' }, [els.selfHeldText, h('div', { class: 'row-btns' }, [release])]);
   els.self = h('div', { class: 'rc-box hidden' }, [h('h3', { class: 'rc-h', text: 'המכשיר הזה' }), els.selfBody, els.selfHeld]);

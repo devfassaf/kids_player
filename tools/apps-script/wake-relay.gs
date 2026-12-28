@@ -1,9 +1,11 @@
 /**
  * KidsPlayer wake relay — a content-free FCM "wake" for a tablet whose app is closed.
  *
- * What it does: a parent's phone POSTs {t, ts, n, m} here; if the HMAC is right, the request is
- * fresh, not a replay and within the rate limits, this script sends ONE high-priority FCM data
- * message {k:'wake'} to token t. It carries no command and reads nothing; it only wakes. The
+ * What it does: a parent's phone POSTs {t, ts, n, m} here (plus c:'call' for a call's ring, and p:'parent' beside it when the
+ * call comes from a parent's device); if the HMAC is right, the request is fresh, not a replay and within the rate
+ * limits, this script sends ONE high-priority FCM data message {k:'wake'} to token t, or {k:'wake', c:'call'} (with
+ * p:'parent' for a parent's call) for a call's ring, which makes the tablet ring the call with its own sound (v1.3.2).
+ * It carries no command and reads nothing; it only wakes. The
  * phone then talks to the tablet through the family's encrypted mailbox as usual. This relay
  * never sees the family key.
  *
@@ -63,7 +65,9 @@ function doPost(e) {
   // The MAC first: whoever lacks the family's secret is 'auth' whatever the timestamp says. Only an
   // authentic request whose clock is outside the window is 'skew', and it is refused before anything
   // is recorded below.
-  var message = 'wake|' + body.t + '|' + body.ts + '|' + body.n;
+  // A call's wake signs '|call' too (v1.3.2): the kind is under the MAC, so a plain request cannot be made a call's.
+  // A parent's call signs '|parent' after it: the label is under the MAC too, so it cannot be added to, or taken from, a call.
+  var message = 'wake|' + body.t + '|' + body.ts + '|' + body.n + (body.c === 'call' ? '|call' : '') + (body.p === 'parent' ? '|parent' : '');
   var expected = hex_(Utilities.computeHmacSha256Signature(message, secret));
   if (!sameHex_(expected, body.m)) return fail_('auth', 401);
   if (Math.abs(Date.now() - body.ts) > WAKE_MAX_SKEW_MS) return fail_('skew', 412);
@@ -89,7 +93,7 @@ function doPost(e) {
     if (lock) lock.releaseLock();
   }
 
-  return sendWake_(target, body.t);
+  return sendWake_(target, body.t, body.c === 'call' ? 'call' : null, body.p === 'parent');
 }
 
 function validBody_(b) {
@@ -98,6 +102,10 @@ function validBody_(b) {
   if (typeof b.ts !== 'number' || !isFinite(b.ts) || Math.floor(b.ts) !== b.ts) return false;
   if (typeof b.n !== 'string' || !/^[0-9a-f]{32}$/.test(b.n)) return false;
   if (typeof b.m !== 'string' || !/^[0-9a-f]{64}$/.test(b.m)) return false;
+  // the only kind a request may name is the call's (v1.3.2); any other value is refused before anything is judged
+  if (b.c !== undefined && b.c !== 'call') return false;
+  // the parent's label (v1.3.2) is only ever with the call's kind: any other value, or a label without a call, is refused
+  if (b.p !== undefined && (b.p !== 'parent' || b.c !== 'call')) return false;
   return true;
 }
 
@@ -132,17 +140,22 @@ function fcmTarget_(props) {
   return { sa: sa, project: String(project) };
 }
 
-function sendWake_(target, token) {
+function sendWake_(target, token, kind, parent) {
   try {
     var sa = target.sa;
     var project = target.project;
     var access = accessToken_(sa);
     if (!access) return fail_('fcm', 502);
+    // the data message stays content-free: a wake, and for a call the word 'call' that tells the tablet which sound to ring,
+    // and for a parent's call the word 'parent' that lets the tablet's native side ring it past a lock (v1.3.2)
+    var data = { k: 'wake' };
+    if (kind === 'call') data.c = 'call';
+    if (kind === 'call' && parent === true) data.p = 'parent';
     var res = UrlFetchApp.fetch('https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(project) + '/messages:send', {
       method: 'post',
       contentType: 'application/json',
       headers: { Authorization: 'Bearer ' + access },
-      payload: JSON.stringify({ message: { token: token, data: { k: 'wake' }, android: { priority: 'HIGH', ttl: '60s' } } }),
+      payload: JSON.stringify({ message: { token: token, data: data, android: { priority: 'HIGH', ttl: '60s' } } }),
       muteHttpExceptions: true
     });
     var code = res.getResponseCode();

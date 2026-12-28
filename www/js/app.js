@@ -2,20 +2,20 @@
 // PIN and parent screens. Navigation goes through nav.js; dialogs through ui/modal.js.
 import {
   loadItems, getSource, youtubeThumbCandidates,
-  getProfiles, getActiveId, getActiveProfile, createProfile, deleteProfile,
+  getProfiles, getProfilesStrict, getActiveId, getActiveProfile, createProfile, deleteProfile,
   migrateLegacyIfNeeded, loadActiveId, setActiveId, fetchYouTubeTitle,
   profileNameExists, profileNameConflict, duplicateProfileNames
 } from './store.js';
 import * as wake from './wake.js';
 import { pinGateMode, setPin, verifyPin, clearPin } from './pin.js';
-import { getSetting, getSettings, putSetting, onSettingsWritten } from './settings.js';
+import { getSetting, getSettings, putSetting, onSettingsWritten, getSettingStrict } from './settings.js';
 import { playItem, stop, playbackState, pauseCurrent, resumeCurrent, seekRelative, markUserToggle } from './player.js';
 import { clearCache } from './media.js';
 import { onAppResume, onAppPause, onBackButton, exitApp, prefGet, prefSet, prefRemove,
   siteViewerAvailable, openSiteViewer, closeSiteViewer, siteViewerCurrentUrl, clearSiteData, onSiteEvent,
   setOrientation, httpGetBlob, audioMode, startBackgroundPlayback, stopBackgroundPlayback, onPlaybackCommand, ensureNotificationPermission, notificationsGranted,
   pipSupported, setPipState, onPipChanged, onPipHidden, setKioskGuard, allowLeave,
-  deviceStatus, mediaPermissions, setDeviceVolume, setVolumePolicy, setScreenBrightness, speakText, stopSpeaking } from './platform.js';
+  deviceStatus, mediaPermissions, setDeviceVolume, setVolumePolicy, setScreenBrightness, speakText, stopSpeaking, callRingStop, setCallRinging, setCallLock } from './platform.js';
 import { canonicalSitePrefix, ruleCandidatesFor, ruleIdFor, shortcutIdFor,
   extractSiteIconFromHtml, rulesForLockedSite, rulesForLockedPage } from './weblock.js';
 import { runMigrationIfNeeded } from './migrate.js';
@@ -49,7 +49,7 @@ import { groupSinglesByChannel, shouldFlattenHome, isLooseRecord,
   folderPickOptions, normalizeFolderTitle, customFolderId, customFolderTitleClash,
   isCustomFolder, planFolderDeletion, planDriveFolderImport, planDriveTreeImport, driveFolderOutcome,
   evalContainment, containmentChrome, normalizeLockMinutes, containConfirmText, relockChoice, siteLockGrain, externalContentChoice,
-  folderAncestry, folderSubtreeIds, folderWithinLock, homeFolderRows, folderPageSlots, folderPageTotal } from './plan.js';
+  folderAncestry, folderSubtreeIds, folderWithinLock, homeFolderRows, folderPageSlots, folderPageTotal, scheduledLockWindow, containLockWindow } from './plan.js';
 import { makePager } from './ui/pager.js';
 import { attachSwipePager } from './ui/swipe.js';
 import * as loading from './ui/loading.js';
@@ -58,17 +58,20 @@ import * as db from './db.js';
 import { syncLibrary, shouldSync } from './sync2.js';
 import { normalizeTitle, homeOf } from './normalize.js';
 import { burst } from './ui/confetti.js';
-import { playUnwrap, playRing, stopRing } from './ui/sound.js';
+import { playUnwrap, playRing, stopRing, playCallRing, stopCallRing } from './ui/sound.js';
 import { mountRemotePanel } from './ui/remotepanel.js';
-import { configureRemote, remoteForeground, remoteQuit, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch } from './remotehost.js';
+import { selfCheckProbes } from './selfcheck.js';
+import { configureRemote, remoteForeground, remoteQuit, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch, remoteWakeFor, remoteWakeNow } from './remotehost.js';
 import { makeDriveMedia } from './drivemedia.js';
 import { DRIVE_FOLDER_MIME } from './gdrivepub.js';
 // the overt peek (v1.3.0): the tablet's one capture (peek.js) and the phone's viewer, both wired below
 import { createPeekCapture, createPeekViewer, createCallMedia } from './peek.js';
-// the live call (v1.3.0): its controller, its screens and its pure rules, wired below runRemoteCommand
-import { createCallSession } from './callsession.js';
+// the live call (v1.3.0; v1.3.2: a room of pair controllers): its screens and its pure rules, wired below runRemoteCommand
+import { createCallRoom } from './callroom.js';
 import { mountCallPanel } from './ui/callpanel.js';
-import { judgeRing, judgeCancel, callableDevices, callCapableRecords, endReasonText } from './calllogic.js';
+import { judgeRing, readCallValue, callableDevices, callCapableRecords, endReasonText, muteRefusedText, CALL_ACK_WAIT_MS, videoCallsAllowed, videoDecidingIds, VIDEO_CALLS_KEY } from './calllogic.js';
+import { lookOf, readLookValue, fxOffAtBoot, fxUnreadAtBoot, fxOffRefusalCode, CALL_FX_OFF_VALUE } from './callfx.js';
+import { restEdge } from './callroomlogic.js';
 import { readPeekValue, peekClipType, peekKeepUntil } from './peeklogic.js';
 import {
   MEDIA_ANSWER_WAIT_MS, MEDIA_DECODE_WAIT_MS, mediaRefusal, mediaFirstAnswer, mediaLoadedPhase, mediaShownKind, mediaCardView, mediaPhaseOn,
@@ -85,7 +88,8 @@ import { isNative as onNativePlatform, httpRequest, adminStatus, adminRequest, s
   openExternal, locationRequest, notifyPermission, setExitHold } from './platform.js';
 import {
   commandGate, evalRemoteLock, remoteLockRecord, remoteLockStarted, armedAfterRest, countdownText, clockText,
-  overlayResume, cardHoldPlan, transportPlan, siteReturnPlan, fixedVolumeRefuses, dimLevel, ringLeftover
+  overlayResume, cardHoldPlan, transportPlan, siteReturnPlan, fixedVolumeRefuses, dimLevel, ringLeftover,
+  callLockWindows, callLockedAt, remoteLockWindow, restingNow, refusalEndsNativeRing
 } from './remotelogic.js';
 import { initShareTarget, drainShareQueue } from './share.js';
 import { TOUR_SLIDES, ADD_GUIDE_SLIDES, nextIndex, slideState, deckChrome, backAction } from './tour.js';
@@ -333,16 +337,21 @@ async function loadRemoteRested() {
 async function setRemoteLock(rec) {
   const next = rec && typeof rec === 'object' ? rec : null;
   if (remoteLockRec === undefined) await loadRemoteLock(); // only ever before a session's first read
-  const rested = remoteLockStarted(remoteLockRec, Date.now());
-  if (rested) remoteRestedAt = Date.now();
-  remoteLockRec = next;
+  // WRITTEN FIRST (v1.3.2, decision 2026-12-28): a record the store refuses changes nothing here either, and the caller answers
+  // "not done" — a lock is never said to be kept when a restart would lose it
   try {
     if (next) await prefSet(REMOTE_LOCK_KEY, JSON.stringify(next));
     else await prefRemove(REMOTE_LOCK_KEY);
-  } catch { /* the in-memory record still holds for this session */ }
+  } catch { return false; }
+  // judged and replaced in ONE synchronous step (no await between them): "no lock" is never visible one await before "the tablet rested"
+  const rested = remoteLockStarted(remoteLockRec, Date.now());
+  if (rested) remoteRestedAt = Date.now();
+  remoteLockRec = next;
   // AFTER the record: a process that dies between the two writes must not come back to a
   // lock its parent had already released
   if (rested) { try { await prefSet(REMOTE_RESTED_KEY, String(remoteRestedAt)); } catch { /* held in memory for this session */ } }
+  pushCallLock(); // v1.3.2 — a lock that was just written is a window the closed tablet's ring must hold at once
+  return true;
 }
 
 /** → evalRemoteLock's answer. A finished or unreadable record is DROPPED here, so it can
@@ -376,12 +385,101 @@ async function evalActiveLock() {
     return { phase: 'locked', msLeft: rl.msLeft, pid, durationMin: 0, remote: true, forever: rl.forever };
   }
   if (!pid) return { phase: 'off', msLeft: 0, pid: null };
+  const { afterMin, durationMin, armedAt, lockedUntil } = await readScheduledLock(pid);
+  return { ...evalScheduledLock({ armedAt, lockedUntil, afterMin, durationMin }), pid, durationMin };
+}
+
+/**
+ * The rest break's stored inputs for a profile, read in ONE place: the only reader of its armed stamp. A countdown
+ * armed BEFORE the tablet last rested under a parent's lock is not armed any more: the rest was the break
+ * (armedAfterRest; stamped by setRemoteLock, v1.2.0 review). The call's lock windows (v1.3.2) read the break through
+ * here too, so they can never disagree with the break's own screen.
+ */
+async function readScheduledLock(pid) {
   const { afterMin, durationMin } = await schedLockSettings(pid);
-  // v1.2.0 review — a countdown armed BEFORE the tablet last rested under a parent's lock
-  // is not armed any more: the rest was the break (armedAfterRest; stamped by setRemoteLock)
   const armedAt = armedAfterRest(await prefGet(lockArmedKey(pid)), await loadRemoteRested(), Date.now());
   const lockedUntil = Number(await prefGet(lockUntilKey(pid))) || 0;
-  return { ...evalScheduledLock({ armedAt, lockedUntil, afterMin, durationMin }), pid, durationMin };
+  return { afterMin, durationMin, armedAt, lockedUntil };
+}
+
+/* ---------------- Call lock windows (v1.3.2, docs/REMOTE_CONTROL.md §14.5) ----------------
+ * A call from a device that is not a parent's must not ring a tablet that is under a lock of ANY kind, and the
+ * ring runs with the app CLOSED, so the tablet keeps the windows it is locked in, in its native store (setCallLock).
+ * The windows are recomputed from the same readers the locks use, and pushed whenever they might have changed: the
+ * lock ticker, every write of a lock, a profile switch, the boot and every return to the screen.
+ */
+let callLockSent = null; // the JSON the native ring last confirmed; null = nothing confirmed yet
+let callLockChain = Promise.resolve(); // two pushes never run at once: the older windows could otherwise land last
+
+/** The lock sources as they stand now, read by the same readers the locks use: the phone's standing lock (device-wide),
+ *  the profile's rest break, and its folder or site lock. The windows and the rest edge are both made from this one read. */
+async function callLockSourcesNow() {
+  const now = Date.now();
+  const pid = activeProfileId;
+  await loadRemoteLock();
+  const remote = remoteLockWindow(remoteLockRec, now);
+  // v1.3.2 (B1): with no profile open (the app closed, or between two profiles) every profile's rest break and folder or site lock
+  // still stands, and the native ring reads them. Each source is then a LIST of windows, one per profile; with a profile open,
+  // that profile's alone, as before
+  const ids = pid ? [pid] : await allProfileIdsForLock();
+  const scheduled = [];
+  const contain = [];
+  for (const id of ids) {
+    scheduled.push(scheduledLockWindow({ now, ...(await readScheduledLock(id)) }));
+    contain.push(containLockWindow({ now, ...(await readContainmentRaw(id)) }));
+  }
+  return { now, remote, scheduled, contain };
+}
+
+/** The profile ids the lock sources are read for when no profile is open (v1.3.2, B1). A profile list that cannot be read throws:
+ *  the push that asked keeps the windows the ring already holds. */
+async function allProfileIdsForLock() {
+  return (await getProfilesStrict()).filter((p) => p && typeof p.id === 'string' && p.id !== '').map((p) => p.id);
+}
+
+/** The windows a call's ring must respect right now (see callLockSourcesNow). */
+async function callLockWindowsNow() {
+  const s = await callLockSourcesNow();
+  return callLockWindows({ remote: s.remote, scheduled: s.scheduled, contain: s.contain }, s.now);
+}
+
+/** The lock windows the last push computed (pushCallLock). null = none computed yet: a dial then waits for the first push,
+ *  so a lock nobody has read yet reads as a lock. */
+let callLockWindowsHeld = null;
+/** Is this tablet under a lock NOW, from the held windows? SYNCHRONOUS on purpose: callroom.dial makes its pair (and its
+ *  session) in the same turn, and a roster's dials depend on that, so the room cannot wait for a read. Each window is
+ *  judged against the clock on every read, so a break that comes due is seen at its deadline, not at the next push. */
+function callLockedHereNow() {
+  return callLockWindowsHeld === null ? true : callLockedAt(callLockWindowsHeld, Date.now());
+}
+
+/** THE REST EDGE (v1.3.2, decision 2): the first push that finds this tablet resting — the phone's rest lock or the
+ *  profile's own break — makes THIS device leave its calls ('rest'); no other device's call is touched. The edge is
+ *  edge-triggered (callroomlogic.restEdge): a parent's call that rings under the rest is not ended by the next push. */
+let callRestHeld = false;
+function callRestEdge(resting) {
+  const step = restEdge(callRestHeld, resting === true);
+  callRestHeld = step.held;
+  if (step.leave && callActive()) callRoom.leaveForRest().catch(() => {});
+}
+
+/** Hands the windows to the native ring when they changed, and records them as sent only once the ring confirmed
+ *  them (an unconfirmed set is sent again on the next push). The rest edge is read from the same sources. Never throws. */
+function pushCallLock() {
+  callLockChain = callLockChain.then(async () => {
+    try {
+      const s = await callLockSourcesNow();
+      // v1.3.2 (review finding 1): the rest edge reads only a rest that HOLDS now. A break still counting down is not a rest
+      // yet — or a call up at the arming would end, and a call started during the countdown would not end at the break.
+      callRestEdge(restingNow({ remote: s.remote, scheduled: s.scheduled }, s.now));
+      const windows = callLockWindows({ remote: s.remote, scheduled: s.scheduled, contain: s.contain }, s.now);
+      callLockWindowsHeld = windows; // the synchronous reader of a dial (callLockedHereNow)
+      const json = JSON.stringify(windows);
+      if (json === callLockSent) return;
+      if (await setCallLock(windows)) callLockSent = json;
+    } catch { /* the next push tries again */ }
+  });
+  return callLockChain;
 }
 
 /**
@@ -392,7 +490,10 @@ async function evalActiveLock() {
 async function armScheduledLock() {
   try {
     const e = await evalActiveLock();
-    if (e.phase === 'idle') await prefSet(lockArmedKey(e.pid), String(Date.now()));
+    if (e.phase === 'idle') {
+      await prefSet(lockArmedKey(e.pid), String(Date.now()));
+      pushCallLock(); // v1.3.2 — the countdown's window is held even if the app closes right after this video
+    }
   } catch {}
 }
 
@@ -400,6 +501,7 @@ async function armScheduledLock() {
 async function enterScheduledLock(pid, durationMin) {
   await prefSet(lockUntilKey(pid), String(Date.now() + scheduledLockDurationMs(durationMin, SCHED_LOCK_DEFAULT_DURATION_MIN)));
   await prefRemove(lockArmedKey(pid)).catch(() => {});
+  pushCallLock(); // v1.3.2 — a break entered now holds its own window
   await showLockedScreen();
 }
 
@@ -655,6 +757,10 @@ function startLockTicker() {
     tickScheduledLock().catch(() => {});
     tickContainment().catch(() => {}); // v1.0.56 — expire + re-assert the pin
     remoteTick().catch(() => {}); // v1.2.0 — the "N more minutes" chip + a landing still owed
+    pushCallLock(); // v1.3.2 — the call's windows follow the clock: a break that came due, a lock that ended
+    // v1.3.2 (B4, B10): a calls switch that the preferences or the native ring did not take is sent again, until it is
+    if (callsStorePending) void storeCallsOn();
+    if (callRingPending) void pushCallSwitch();
   }, 5000);
 }
 
@@ -682,16 +788,24 @@ const CONTAIN_LAST_MIN = 'contain:lastMin'; // feature 5: the remembered default
 let containPinHeld = false;
 let containState = { active: false, mode: null, folderId: null, siteUrl: null, siteGrain: null, msLeft: 0 };
 
+/**
+ * The containment stamps of a profile, read in ONE place (v1.3.2): readContainment judges them, and the call's lock
+ * windows (callLockWindowsNow) read the same raw values, so the ring and the lock cannot disagree.
+ */
+async function readContainmentRaw(pid) {
+  return {
+    mode: await prefGet(containModeKey(pid)),
+    folderId: await prefGet(containFolderKey(pid)),
+    siteUrl: await prefGet(containSiteKey(pid)),
+    siteGrain: await prefGet(containGrainKey(pid)),
+    until: Number(await prefGet(containUntilKey(pid))) || 0
+  };
+}
+
 async function readContainment(pid = activeProfileId) {
   if (!pid) return evalContainment({});
   try {
-    return evalContainment({
-      mode: await prefGet(containModeKey(pid)),
-      folderId: await prefGet(containFolderKey(pid)),
-      siteUrl: await prefGet(containSiteKey(pid)),
-      siteGrain: await prefGet(containGrainKey(pid)),
-      until: Number(await prefGet(containUntilKey(pid))) || 0
-    });
+    return evalContainment(await readContainmentRaw(pid));
   } catch { return evalContainment({}); }
 }
 
@@ -721,6 +835,7 @@ async function clearContainment(pid = activeProfileId, ending = 'released') {
   } catch { /* browser preview / plugin absent */ }
   containPinHeld = false;
   containState = { active: false, mode: null, folderId: null, siteUrl: null, siteGrain: null, msLeft: 0 };
+  pushCallLock(); // v1.3.2 — a released lock's window leaves the ring at once
   refreshPipState().catch(() => {}); // v1.0.76: a released lock may re-allow PiP
   if (byPhone && ending) remoteWantEnded('contain', ending);
 }
@@ -957,6 +1072,7 @@ async function commitLockSetup() {
   await prefSet(CONTAIN_LAST_MIN, String(minutes)); // remembered for next time
   lockSetupCtx = null;
   await applyContainment();
+  pushCallLock(); // v1.3.2 — the new lock's window reaches the ring with the lock itself
   refreshPipState().catch(() => {}); // v1.0.76: a containment lock refuses PiP — push it NOW
   // Land the child where the lock holds them.
   if (ctx.mode === 'folder') { folderId = ctx.folderId; nav.reset('folder'); await renderFolderView(); }
@@ -1218,7 +1334,7 @@ async function onProfileChip() {
 async function labelProfileSettings() {
   const p = await getActiveProfile();
   const who = p ? ` — ${p.name}` : '';
-  for (const id of ['exit-lock-owner', 'share-approval-owner', 'autoplay-owner', 'resume-owner', 'boot-resume-owner', 'fullscreen-owner', 'bgplay-owner', 'pip-owner', 'sched-lock-owner', 'screen-off-owner', 'keep-newest-owner', 'recent-limit-owner']) {
+  for (const id of ['exit-lock-owner', 'share-approval-owner', 'autoplay-owner', 'resume-owner', 'boot-resume-owner', 'video-calls-owner', 'fullscreen-owner', 'bgplay-owner', 'pip-owner', 'sched-lock-owner', 'screen-off-owner', 'keep-newest-owner', 'recent-limit-owner']) {
     const el = $(id);
     if (el) el.textContent = who;
   }
@@ -5419,6 +5535,8 @@ async function refreshParent() {
   $('autoplay-toggle').checked = (await getSetting(activeProfileId, 'autoplay', false)) === true;
   $('resume-toggle').checked = (await getSetting(activeProfileId, 'resume', false)) === true;
   $('boot-resume-toggle').checked = (await getSetting(activeProfileId, 'bootResume', false)) === true;
+  // v1.3.2: the profile's call switch, read STRICTLY like the gate: an unreadable store shows OFF
+  try { $('video-calls-toggle').checked = (await getSettingStrict(activeProfileId, VIDEO_CALLS_KEY, true)) === true; } catch { $('video-calls-toggle').checked = false; }
   // v1.0.86: ON unless explicitly written off — the shareApproval direction, because the
   // default is today's behaviour and only a parent's explicit answer may change it.
   $('fullscreen-toggle').checked = (await getSetting(activeProfileId, 'openFullscreen', true)) !== false;
@@ -9326,6 +9444,7 @@ async function activateProfile(id) {
   teardownMini(); // v1.0.77 — a floating video must not follow a profile switch either
   await setActiveId(id);
   activeProfileId = id;
+  void refreshCallVideo(); // v1.3.2: the new profile's call switch decides the home button, and ends a call it refuses
   source = await getSource();
   items = await loadItems(); // legacy list — parent screen only
   page = 0;
@@ -9350,6 +9469,7 @@ async function activateProfile(id) {
   // answer — re-arm (or release) it and repaint the exit button for whoever this is.
   await applyExitLock();
   await applyContainment(); // v1.0.56 — survives a restart and a profile switch
+  pushCallLock(); // v1.3.2 — the windows of the child just activated
   // …and a relaunch under a FOLDER lock lands INSIDE that folder, not on the home where
   // every other tile is on screen (the openFolder guard refuses the tap, but showing the
   // child a home they cannot use is not the promise).
@@ -9464,6 +9584,7 @@ async function deleteCurrentProfile() {
     await db.purgeProfile(p.id, scopes);
   } catch { /* the profile still goes; leftover rows are invisible without it */ }
   await deleteProfile(p.id);   // also writes the tombstone that stops a Drive pull reviving it
+  void refreshCallVideo();      // v1.3.2: a deleted profile's switch no longer decides the calls or the closed app's ring
   maybeSchedulePush();
   items = [];
   source = { mode: 'manual', url: '' };
@@ -10090,6 +10211,16 @@ function wire() {
       : 'המשך ניגון בכניסה כובה — פתיחת האפליקציה נוחתת במסך הבית';
     msg.className = 'form-msg ok';
   });
+  // v1.3.2: calls per profile, SYNCED like "resume playback". OFF = this profile neither rings nor dials and its home button
+  // goes; a call of this device that the switch now refuses ends at once.
+  $('video-calls-toggle').addEventListener('change', async (e) => {
+    const want = e.target.checked;
+    // a write that did not land is not a change: the box goes back to what the store still holds, and the parent is told (v1.3.2 review, a138 B6)
+    try { await putSetting(activeProfileId, VIDEO_CALLS_KEY, want); }
+    catch { e.target.checked = !want; toast('השינוי לא נשמר, נסו שוב', 'err'); return; }
+    maybeSchedulePush();
+    await refreshCallVideo();
+  });
   // v1.0.86: open-in-fullscreen — per-profile and SYNCED. The cache is what openWatch reads
   // inside the tap gesture (the v1.0.2 no-await rule), so it must be updated HERE too, or
   // the toggle takes effect only at the next home render.
@@ -10486,11 +10617,14 @@ async function settleWithin(p, ms) {
 async function readRemotePref(key) {
   try { const raw = await prefGet(key); return raw ? JSON.parse(raw) : null; } catch { return null; }
 }
+/** → true when the value is kept, false when the store refused it (v1.3.2): the device still holds the state for this session,
+ *  but a restart would not, and a caller that answers a parent says so. */
 async function writeRemotePref(key, value) {
   try {
     if (value === null || value === undefined) await prefRemove(key);
     else await prefSet(key, JSON.stringify(value));
-  } catch { /* the device still holds the state for this session */ }
+    return true;
+  } catch { return false; }
 }
 
 /** The same test tileEl draws a wrapped gift by — a command must agree with the grid. */
@@ -10543,8 +10677,13 @@ async function runRemoteCommand(cmd, judged) {
   const type = cmd && cmd.t;
   const x = cmd && cmd.x && typeof cmd.x === 'object' ? cmd.x : {};
   const callerParent = !!judged && judged.fromParent === true;
-  const refuse = commandGate(type, { ...(await remoteGateState()), callerParent });
-  if (refuse) return { ok: false, code: refuse };
+  // v1.3.2 — a call is judged against the lock windows the ring holds, so a refused call stays refused whatever the lock
+  const callLocked = (type === 'call' || type === 'look') && callLockedAt(await callLockWindowsNow(), Date.now());
+  const refuse = commandGate(type, { ...(await remoteGateState()), callerParent, callLocked });
+  // a call refused here may have had its native ring started by a wake, before this app read the call: that ring ends now
+  // (v1.3.2, review finding 6) — except 'locked': a non-parent's call under a lock never rang natively, so a stop would
+  // silence a parent's ring (refusalEndsNativeRing)
+  if (refuse) { if (type === 'call' && refusalEndsNativeRing(refuse)) void callRingStop(); return { ok: false, code: refuse }; }
   switch (type) {
     case 'pause': return remoteTransport(false);
     case 'resume': return remoteTransport(true);
@@ -10562,7 +10701,8 @@ async function runRemoteCommand(cmd, judged) {
     case 'peek': return remotePeekCommand(cmd); // the overt peek: judged in peek.js, never gated by a lock
     case 'locate': return remoteLocate(x); // one location point: judged by locationlogic.judgeLocate
     case 'screen': return remoteScreenOff(x); // the device admin's screen-off
-    case 'call': return remoteCallCommand(x); // the live call: judged by calllogic before any ring is shown
+    case 'call': return remoteCallCommand(x, cmd && typeof cmd.from === 'string' ? cmd.from : '', callerParent); // the live call: judged by the room and calllogic
+    case 'look': return remoteLookCommand(x); // the call's filter or avatar: refused under every lock (the gate), kept for the next call
     default: return { ok: false, code: 'unsupported' };
   }
 }
@@ -11010,7 +11150,7 @@ async function remotePeekCommand(cmd) {
 }
 
 /* ---- the live call (v1.3.0) — docs/REMOTE_CONTROL.md §14.4 ----
- * ONE call session per process (callsession.js: every decision is calllogic's, every effect is
+ * ONE call room per process (callroom.js over callsession.js: every decision is calllogic's, every effect is
  * handed in here), built lazily once the engine exists. The lens and the peer link are peek.js's
  * (createCallMedia, page defaults); this block names no capture API. Calls are ON by default. A
  * parent's switch on THIS device (the remote tab's row, behind the parent code) turns them OFF, and
@@ -11019,20 +11159,32 @@ async function remotePeekCommand(cmd) {
  * callee only after the child's tap. */
 /** The parent's OFF switch for calls on this device, in its own preferences ('1' = off). Unset = ON. */
 const CALL_OFF_KEY = 'remote.call.off';
-/** How long the caller waits for the callee's receipt of a ring (its judge's answer). */
-const CALL_ACK_WAIT_MS = 12000;
+/** The call's look on this device (JSON of the room's look: filter, tint, overlay, avatar). Unset = the default look. */
+const CALL_LOOK_KEY = 'remote.call.look';
+/** The call-effects switch of THIS device (WANTS.fx, v1.3.2, REMOTE_CONTROL.md §14.4b): '1' = every picture effect and every
+ *  reaction of a call is OFF here. Absent (or any other value) = allowed. Set only by the parent's standing request, and released
+ *  here with the parent code. */
+const CALL_FX_OFF_KEY = 'remote.call.fx.off';
 /** How often the home call button reads the family's registry again while the home screen is up. The
  *  picker reads fresh on each tap, so this only decides how soon a new device shows the button: a
  *  tablet that sits on its home screen all day must not read the registry every 30 s (quota). */
 const CALL_HOME_EVERY_MS = 5 * 60 * 1000;
 let callsOn = true;
+// v1.3.2: the profile's own call switch as the home button last read it (refreshCallVideo). Starts OFF: the button
+// waits for the first read. A ring is judged on a fresh read, never on this.
+let callVideoOk = false;
 /** The family's experiment switch for calls OUTSIDE the home network (callstun.js, REMOTE_CONTROL.md §14.4): a SYNCED
  *  ACCOUNT setting, read into memory because the peer link is built synchronously and reads this value. OFF until the
  *  family turns it on; a read that fails is OFF (the home network only). */
 let callStun = false;
 let callMedia = null;   // peek.js createCallMedia — the lens and the peer link
 let callUi = null;      // ui/callpanel.js — mounted once
-let callSession = null; // callsession.js — null until the engine exists
+let callRoom = null;     // callroom.js — the call's room (a mesh of pair controllers), null until the engine exists
+let callLookBoot = null; // the look kept on this device (prefs), read at boot and applied when the room is built
+// until the boot read answers the switch is OFF and UNREAD: what could not be read is never taken for empty (A2, §14.4b; v1.3.2 review, B1)
+let callFxOff = true;   // the call-effects switch of this device (CALL_FX_OFF_KEY, WANTS.fx): true = no effect of any kind is sent
+let callFxUnread = true; // true only while callFxOff comes from a boot read that FAILED (fxUnreadAtBoot): no parent chose it, and the call's screen says so
+let callFxSet = false;   // a parent's request or a release was written on this device: a boot read that answers later is older, and does not apply (B3)
 let callAckWait = null; // the receipt wait of a ring in flight (C10): its AbortController, stopped when the card closes
 
 function callMediaNow() {
@@ -11057,7 +11209,10 @@ async function callStatus() {
     on: callsOn,
     hasCamera: callHasCamera(),
     foreground: !document.hidden && !inPipMode,
-    busy: peekCapture.state() === 'capturing' || [...remoteHolds].some((h) => h !== 'call') || callActive() || isModalOpen(),
+    // a call of this device is not busy: a join is judged by the room (callroomlogic.judgeJoin), a pair's ring by judgeRing
+    busy: peekCapture.state() === 'capturing' || [...remoteHolds].some((h) => h !== 'call') || isModalOpen(),
+    // v1.3.2: the profile's own switch decides NOW (the active profile's, or every profile's in the picker), read fresh
+    videoOn: await callProfilesAllowed(),
     permitted: p.camera === true && p.microphone === true
   };
 }
@@ -11095,34 +11250,51 @@ function abortCallAckWait() {
   if (w) w.abort();
 }
 
-/** The call screens, mounted once; their taps reach the session that exists at tap time. */
+/** The call screens, mounted once; their taps reach the room that exists at tap time. */
 function callUiNow() {
   if (callUi) return callUi;
-  const s = () => callSession;
   callUi = mountCallPanel(document, {
-    onAccept: () => { if (s()) s().accept().catch(() => {}); },
-    onDecline: () => { if (s()) s().decline().catch(() => {}); },
-    onHangup: () => { if (s()) s().hangup('hangup').catch(() => {}); },
-    onChat: (text) => { if (s()) s().sendChat(text); },
-    onReaction: (emoji) => { if (s()) s().sendReaction(emoji); },
-    onFilter: (name) => { if (s()) s().setFilter(name); },
-    onPick: (deviceId) => { callDial(deviceId).catch(() => {}); }
+    onAccept: () => { if (callRoom) callRoom.accept().catch(() => {}); },
+    onDecline: () => { if (callRoom) callRoom.decline().catch(() => {}); },
+    onHangup: () => { if (callRoom) callRoom.hangup('hangup').catch(() => {}); },
+    onChat: (text) => { if (callRoom) callRoom.sendChat(text); },
+    onReaction: (emoji) => { if (callRoom) callRoom.sendReaction(emoji); },
+    onFilter: (name) => { callLookPick({ filter: name }); },
+    onPick: (deviceId) => { callDial(deviceId).catch(() => {}); },
+    // v1.3.2 (docs/REMOTE_CONTROL.md §14.4): the tray, the look sheet and a member's tile. The local microphone may be
+    // switched on AND off by this device's own tap; a remote unmute does not exist (callroom and remoteCallCommand).
+    onMute: (on) => { if (callRoom && callActive()) callRoom.setLocalMuted(on === true); },
+    onAsk: () => { if (callRoom && callActive()) callRoom.ask(); },
+    onAdd: () => { callAddPicker(); },
+    onMuteMember: (peerId) => { callMuteMember(peerId).catch(() => {}); },
+    onLook: (partial) => { callLookPick(partial); },
+    isParent: () => callParentHere()
   });
   return callUi;
 }
 
-/** The one call session — created the first time the engine exists, never before. */
-function callSessionNow() {
-  if (callSession) return callSession;
+/** The one call room — created the first time the engine exists, never before. A room is a mesh of pair controllers
+ *  (callroom.js over callsession.js): this block builds only its effects, and the room decides what the screens show. */
+function callRoomNow() {
+  if (callRoom) return callRoom;
   if (!remoteNow()) return null;
   const media = callMediaNow();
   const panel = callUiNow();
   if (!media || !panel) return null;
-  // the call's screen is a CARD: every end hides it through hideCall, and that is where the video
-  // held under it is released (C4) and a receipt wait still going for it is stopped (C10). The
-  // panel's API is closures only, so a copy of it is exact.
-  const ui = { ...panel, hideCall: () => { panel.hideCall(); remoteReleaseVideo('call'); abortCallAckWait(); } };
-  callSession = createCallSession({
+  // the call's screen is a CARD: every end hides it through hideCall, and that is where the video held under it is released
+  // (C4) and a receipt wait still going for it is stopped (C10). The panel's API is closures only, so a copy of it is exact.
+  // THE RING'S SOUND (v1.3.2, docs/REMOTE_CONTROL.md §14.4). The app's own ring plays the call's melody, and the tablet's
+  // NATIVE ring — begun by a wake while the app was closed — is stopped the moment the app takes the ring over, and at every
+  // end (a stop with nothing sounding is a no-op). 'stopNativeRing' stops it for a refused ring.
+  const ui = {
+    ...panel,
+    // the native ring gives way only when the in-app tune STARTED: a tune that could not start (no audio context) keeps the native one (v1.3.2 review, A6)
+    showRing: (info) => { panel.showRing(info); if (playCallRing(info && info.ringMs)) void callRingStop(); },
+    hideRing: () => { panel.hideRing(); stopCallRing(); void callRingStop(); },
+    stopNativeRing: () => { void callRingStop(); },
+    hideCall: () => { panel.hideCall(); remoteReleaseVideo('call'); abortCallAckWait(); }
+  };
+  callRoom = createCallRoom({
     media,
     sig: {
       put: (session, k, v) => { const r = remoteNow(); return r ? r.sigPut(session, k, v) : { ok: false, error: 'offline' }; },
@@ -11134,68 +11306,154 @@ function callSessionNow() {
     log: callLog,
     ui,
     status: callStatus,
+    // a tablet that refused a ring as 'not-foreground' is woken once for it (v1.3.2, callsession dial)
+    wakeFor: (deviceId) => remoteWakeFor(deviceId),
     selfName: () => { const r = remoteNow(); return r ? r.state().name : ''; },
-    random: (n) => crypto.getRandomValues(new Uint8Array(n))
+    selfId: () => callSelfId(),
+    // the device's calls switch and the profile's, as the cache of refreshCallVideo holds them (boot, every home entry, every settings
+    // write): a roster dial while either is OFF raises nothing (v1.3.2 review, a138 B7). The picker's own dial is read fresh (callDial)
+    mayDial: () => callsOn === true && callVideoOk === true,
+    random: (n) => crypto.getRandomValues(new Uint8Array(n)),
+    // v1.3.2 (review finding 2): a locked tablet dials no one — read synchronously (callLockedHereNow)
+    locked: () => callLockedHereNow()
   });
-  return callSession;
+  if (callLookBoot) callRoom.setLook(callLookBoot); // the look kept on this device reaches every new room
+  callRoom.setEffects(!callFxOff, callFxUnread); // ...and so does the call-effects switch (WANTS.fx): a new room starts with the device's state
+  return callRoom;
 }
 
-/** Whether a call is ringing (either way), connecting or live. */
+/** Whether this device is in a call: ringing either way, connecting or live. */
 function callActive() {
-  const st = callSession ? callSession.snapshot().state : 'idle';
-  return st !== 'idle' && st !== 'ended';
+  return callRoom ? callRoom.isActive() : false;
 }
 
-/** A screen that covers the app (a fullscreen video, a site viewer) hides the call's screen: a call that
- *  is on ends with that reason — the other side reads it — rather than running unseen (C1). */
+/** A screen that covers the app (a fullscreen video, a site viewer) hides the call's screen: a call that is on ends with that
+ *  reason — the other side reads it — rather than running unseen (C1). In a room, this device's own leaving only. */
 function callCovered() {
-  if (callActive()) callSession.hangup('covered').catch(() => {});
+  if (callActive()) callRoom.hangup('covered').catch(() => {});
 }
 
-/** The phone's `call` command, judged on THIS device. A refusal is an answer, never a throw. */
-async function remoteCallCommand(x) {
+/** The call's look, kept on this device for the next call (prefs, one key). */
+async function callLookSave(look) {
+  try { await prefSet(CALL_LOOK_KEY, JSON.stringify(look)); } catch { /* held in memory for this run */ }
+}
+
+/** A look chosen here or sent by a parent: the room applies it at once, and the device keeps it. → the look, or null. */
+function callLookPick(partial) {
+  const room = callRoomNow();
+  if (!room) return null;
+  const look = room.setLook(partial);
+  void callLookSave(look);
+  // the chips and the look sheet show what the room now holds (a parent's `look` reaches the screen the same way)
+  try { callUiNow().setLook(look); } catch { /* the screen is not there */ }
+  return look;
+}
+
+/** Whether this device is a parent's device (its own card says so): only one sends a member's mute. */
+function callParentHere() {
+  try { const r = remoteNow(); return !!r && r.state().role === 'parent'; } catch { return false; }
+}
+
+/** "Add a device" inside a call (v1.3.2): the picker of the devices that may still be invited — no member is listed. A full
+ *  room says so (the room is the one that refuses a dial, and its answer is the same sentence). */
+function callAddPicker() {
+  const room = callRoomNow();
+  if (!room || !room.isActive()) return;
+  const snap = room.snapshot();
+  if (snap.canAdd !== true) { toast(endReasonText('room-full'), 'err'); return; }
+  const self = callSelfId();
+  const exclude = [...snap.members.map((m) => m.id), self].filter((id) => typeof id === 'string' && id.length > 0);
+  callUiNow().showPicker(callDeviceList(), self, { title: 'להוסיף מכשיר לשיחה?', exclude, empty: 'אין עכשיו מכשיר נוסף במשפחה שאפשר להוסיף' });
+}
+
+/** A parent's mute of one member of the call (the member's tile). Only a parent's device sends it — the tile shows the button to
+ *  one — and the member's own device judges it. A refusal is said in the family's words. */
+async function callMuteMember(peerId) {
+  if (!callRoom || !callActive() || !callParentHere()) return;
+  const r = await callRoom.muteMember(peerId);
+  if (r && r.ok !== true) toast(muteRefusedText(r.code), 'err');
+}
+
+/** A stored look, read as the room reads any look: junk or nothing stored is the default (lookOf is total). */
+function parseCallLook(raw) {
+  try { return lookOf(JSON.parse(raw)); } catch { return lookOf(null); }
+}
+
+/** The phone's `call` command, judged on THIS device. `from` is the sender's device id (the envelope's own) and `fromParent`
+ *  the sender's standing role (remote.js senderIsParent). A refusal is an answer, never a throw. */
+async function remoteCallCommand(x, from, fromParent) {
   try {
-    if (x.action === 'ring') {
-      const judged = judgeRing(await callStatus());
-      if (judged) return { ok: false, code: judged };
-      const s = callSessionNow();
-      if (!s) return { ok: false, code: 'native' };
-      // the ring is a CARD (C4), raised as the siren and the message raise theirs: what the child has
-      // open is closed, a fullscreen video is left, and the video waits under it. A ring that does not
-      // come up releases its hold here; a call that does is released when it ends (the hideCall wrapper)
-      await remoteCloseSiteForCard();
-      exitAnyFullscreen();
-      remoteHoldVideo('call');
-      let code = 'error';
-      try {
-        code = await s.ringIn({ session: x.session, name: x.name });
-      } finally {
-        if (code !== null && !callActive()) remoteReleaseVideo('call');
-      }
+    const v = readCallValue(x);
+    if (!v.ok) return { ok: false, code: 'bad' };
+    if (v.value.action === 'mute') {
+      // a mute is a parent's word only (decision 1): a child's device never silences a child's microphone, and an unmute
+      // does not exist (readCallValue refuses it, and the only unmute is this device's own tap)
+      if (fromParent !== true) return { ok: false, code: 'parent-only' };
+      const room = callRoomNow();
+      const code = room ? room.mute(v.value.session) : 'no-call';
       return code === null ? { ok: true, code: 'ok' } : { ok: false, code };
     }
-    if (x.action === 'cancel') {
-      const snap = callSession ? callSession.snapshot() : null;
-      const judged = judgeCancel({ ringing: !!snap && snap.role === 'callee' && snap.state === 'ringing-in' && snap.session === x.session });
-      if (judged) return { ok: false, code: judged };
-      const code = callSession.cancelRing(x.session);
+    if (v.value.action === 'cancel') {
+      const code = callRoom ? callRoom.cancelRing(v.value.session, from) : 'no-ring';
+      // v1.3.2 (review finding 5b): a cancel with no ring of this app's to cancel may still have a native ring sounding (a wake
+      // this app has not read yet). The caller withdrew it, so that ring ends here too — the stop is the device's (no session id)
+      if (code !== null) void callRingStop();
       return code === null ? { ok: true, code: 'ok' } : { ok: false, code };
     }
-    return { ok: false, code: 'bad' };
+    // a ring: the device's own facts first; a join is then judged by the room against the room's own state
+    const judged = judgeRing(await callStatus());
+    // v1.3.2 (review finding 5a): a refused ring ends the native ring a wake may have started ("a refused call ends it"), except
+    // 'not-foreground': there the native ring IS the ring, and the caller's own wake asks again (refusalEndsNativeRing)
+    if (judged) { if (refusalEndsNativeRing(judged)) void callRingStop(); return { ok: false, code: judged }; }
+    const room = callRoomNow();
+    if (!room) { void callRingStop(); return { ok: false, code: 'native' }; }
+    // the ring is a CARD (C4): what the child has open is closed, a fullscreen video is left, and the video waits under it.
+    // A ring that does not come up releases its hold here; a call that does is released when it ends (hideCall)
+    await remoteCloseSiteForCard();
+    exitAnyFullscreen();
+    remoteHoldVideo('call');
+    let code = 'error';
+    try {
+      code = await room.ring(from, x);
+    } finally {
+      if (code !== null && !callActive()) remoteReleaseVideo('call');
+    }
+    // v1.3.2 (review finding 5a): the room's own refusal of a ring (busy, room-full, a pair's refusal) ends a native ring too
+    if (refusalEndsNativeRing(code)) void callRingStop();
+    return code === null ? { ok: true, code: 'ok' } : { ok: false, code };
   } catch {
     return { ok: false, code: 'error' };
   }
 }
 
-/** The picker's choice: dial it. A call that did not start says why, in the family's words. */
+/** The phone's `look` (decision 4): a filter or an avatar of this device's call. The gate refuses it under every lock; here
+ *  the value is judged, then the room applies it and the device keeps it for the next call. */
+async function remoteLookCommand(x) {
+  try {
+    const v = readLookValue(x);
+    if (!v.ok) return { ok: false, code: 'bad' };
+    // the call-effects switch is OFF on this device: the look is not applied here, and the parent is told why (never a success over a plain picture);
+    // an OFF nobody chose (the boot read failed) says so in its own sentence (fx-unread)
+    if (callFxOff) return { ok: false, code: fxOffRefusalCode(callFxUnread) };
+    const look = callLookPick(v.value.what === 'filter' ? { filter: v.value.id } : { avatar: v.value.id });
+    return look ? { ok: true, code: 'ok' } : { ok: false, code: 'native' };
+  } catch {
+    return { ok: false, code: 'error' };
+  }
+}
+
+/** The picker's choice, or a call from another device's ring: a new room, or a device added to this one. A call that did
+ *  not start says why, in the family's words. */
 async function callDial(deviceId) {
-  const s = callSessionNow();
-  if (!s || !callsOn) return;
+  const room = callRoomNow();
+  if (!room || !callsOn) return;
+  // v1.3.2: the profile's switch, read fresh: a dial from a profile that is OFF is refused before anything is raised or sent
+  if (!(await callProfilesAllowed())) { await refreshCallVideo(); toast(endReasonText('profile-off'), 'err'); return; }
   // v1.3.1 (review item 7): a peek is capturing this device — the call is refused before anything is raised or sent
   if (peekCapture.state() === 'capturing') { toast('אי אפשר להתקשר בזמן שההצצה פעילה', 'err'); return; }
   const rec = callDeviceList().find((d) => d && d.id === deviceId);
-  // the caller's call screen is a CARD too (C4): what the child has open is closed, a fullscreen video is
-  // left and the video waits under it. Only when this dial raises it: a call already on keeps its own hold
+  // the caller's call screen is a CARD too (C4): what the child has open is closed, a fullscreen video is left and the video
+  // waits under it. Only when this dial raises it: a call already on (a room) keeps its own hold, and a device joins it
   const raise = !callActive();
   if (raise) {
     await remoteCloseSiteForCard();
@@ -11204,7 +11462,7 @@ async function callDial(deviceId) {
   }
   let r = { ok: false, code: 'error' };
   try {
-    r = await s.dial({ deviceId, name: rec && rec.rec ? rec.rec.name : '' });
+    r = await room.dial({ deviceId, name: rec && rec.rec ? rec.rec.name : '' });
   } finally {
     // a dial that does not start releases what it raised; a call that does is released when it ends
     if (raise && !(r && r.ok === true) && !callActive()) remoteReleaseVideo('call');
@@ -11240,10 +11498,72 @@ async function callReadDevices() {
 /** Home entry (the gallery's onEnter): read the registry once, then paint the button. */
 function callHomeEntered() {
   refreshCallHome();
+  void refreshCallVideo(); // v1.3.2: the profile's switch is read again on every home entry
   callReadDevices().then(refreshCallHome, refreshCallHome);
 }
 function callSelfId() {
   try { const r = remoteNow(); return r ? r.state().deviceId : null; } catch { return null; }
+}
+
+/** v1.3.2: one profile's own call switch, read STRICTLY. An absent value is the default ON; only a stored `true` lets calls
+ *  through, and a store that cannot be read answers OFF (calls wait until it can be read). */
+async function profileVideoState(pid) {
+  try { return (await getSettingStrict(pid, VIDEO_CALLS_KEY, true)) === true; } catch { return false; }
+}
+
+/** The switches that decide calls NOW: the active profile's, or every profile's while no profile is open (the picker).
+ *  Read fresh on each call: an incoming ring is judged on this, never on a cached answer. */
+async function callProfilesAllowed() {
+  try { return await videoAllowedFor(videoDecidingIds(activeProfileId, activeProfileId ? null : await getProfilesStrict())); } catch { return false; }
+}
+
+/** Every profile on the device, read fresh: the rule of the picker and of a CLOSED app (no profile is open in either). */
+async function allProfilesAllowed() {
+  try { return await videoAllowedFor(videoDecidingIds(null, await getProfilesStrict())); } catch { return false; }
+}
+
+/** The switches of the ids videoDecidingIds chose, each read strictly; `null` (an unreadable list) answers OFF. */
+async function videoAllowedFor(ids) {
+  if (!ids) return false;
+  const states = [];
+  for (const id of ids) states.push(id === null ? false : await profileVideoState(id));
+  return videoCallsAllowed(states);
+}
+
+// v1.3.2 (B10): the ring switch's pushes run in ORDER — two that overlapped could land an older "on" after a newer "off" — and a push
+// the native side refused stays pending: the lock ticker sends it again
+let callRingChain = Promise.resolve();
+let callRingPending = false;
+/** v1.3.2: the ring switch the CLOSED app's native ring reads (kp_call_switch): the device's calls switch AND every
+ *  profile's switch. A ring a profile has switched off is not sounded at all, because the app would refuse it at the
+ *  picker anyway (the picker's rule). Pushed at boot and on every change that can move it. */
+async function pushCallSwitch() {
+  callRingChain = callRingChain.then(async () => {
+    try {
+      let allowed = false;
+      try { allowed = await allProfilesAllowed(); } catch { allowed = false; }
+      // a browser has no native ring to keep in step (setCallRinging answers false there): nothing is pending in it
+      callRingPending = onNativePlatform && !(await setCallRinging(callsOn === true && allowed));
+    } catch { callRingPending = onNativePlatform; }
+  });
+  return callRingChain;
+}
+
+/** The parent screen's switch for the active profile, read again after a settings write (v1.3.2 review, a138 B5): a pull that changes
+ *  it while the screen is open shows at once, not at the next entry. */
+async function paintVideoCallsToggleNow() {
+  try { $('video-calls-toggle').checked = (await getSettingStrict(activeProfileId, VIDEO_CALLS_KEY, true)) === true; } catch { $('video-calls-toggle').checked = false; }
+}
+
+/** Re-reads the switch: the cached answer the home button shows, and the end of a call of this device that the switch now
+ *  refuses (a live call or a ring up here ends at once, with its own reason). */
+async function refreshCallVideo() {
+  let ok = false;
+  try { ok = await callProfilesAllowed(); } catch { ok = false; }
+  callVideoOk = ok;
+  if (!ok && callRoom && callActive()) callRoom.hangup('profile-off').catch(() => {});
+  refreshCallHome();
+  void pushCallSwitch();
 }
 
 /** #home-call-btn: shown while calls are on here (the default), on a device with a camera that is not
@@ -11251,7 +11571,7 @@ function callSelfId() {
 function refreshCallHome() {
   try {
     const ui = callUiNow();
-    const visible = callsOn === true && !callOnTv() && callHasCamera()
+    const visible = callsOn === true && callVideoOk === true && !callOnTv() && callHasCamera()
       && callableDevices(callDeviceList(), callSelfId()).length > 0;
     ui.setHomeButton(visible);
   } catch { /* the button stays as it was */ }
@@ -11259,7 +11579,9 @@ function refreshCallHome() {
 
 /** The home call button's tap: the picker of callable devices. */
 async function onHomeCallTap() {
-  if (!callsOn || callActive() || !callSessionNow()) return;
+  if (!callsOn || callActive() || !callRoomNow()) return;
+  // v1.3.2: the profile's switch, read fresh: a button may still show for a moment after the switch went OFF
+  if (!(await callProfilesAllowed())) { await refreshCallVideo(); toast(endReasonText('profile-off'), 'err'); return; }
   await callReadDevices(); // a fresh registry on each tap: who can be called NOW
   refreshCallHome();
   if (!callsOn || callActive()) return;
@@ -11287,6 +11609,24 @@ async function callGrantsNow() {
   }
 }
 
+/** v1.3.2 (B4): the calls switch is written to the preferences IN ORDER, and a write that failed is written again by the lock
+ *  ticker. A write that was only tried used to be dropped: after a restart the device came back with the old value, and a
+ *  parent's OFF could return. */
+let callsStorePending = false;
+let callsStoreChain = Promise.resolve();
+function storeCallsOn() {
+  callsStoreChain = callsStoreChain.then(async () => {
+    const want = callsOn;
+    try {
+      await prefSet(CALL_OFF_KEY, want ? '0' : '1');
+      callsStorePending = callsOn !== want; // a change that came meanwhile is written by its own call
+    } catch {
+      callsStorePending = true;
+    }
+  });
+  return callsStoreChain;
+}
+
 /** The calls switch (the remote tab's row, behind the parent code). ON by default. Turning it OFF ends a
  *  call that is up first ('off') and is kept in this device's preferences. Turning it ON from OFF asks the
  *  camera and the microphone, and a refusal leaves it OFF. → the state. */
@@ -11295,9 +11635,10 @@ async function setCallsOn(on) {
   if (want && !callsOn) {
     if (callOnTv() || !callHasCamera() || !(await callAskGrants())) want = false;
   }
-  if (!want && callActive()) { try { await callSession.hangup('off'); } catch { /* ended */ } }
+  if (!want && callActive()) { try { await callRoom.hangup('off'); } catch { /* ended */ } }
   callsOn = want;
-  try { await prefSet(CALL_OFF_KEY, want ? '0' : '1'); } catch { /* memory holds it for this run */ }
+  void pushCallSwitch();
+  await storeCallsOn();
   refreshCallHome();
   try { remoteStatusChanged(); } catch { /* a status nudge */ }
   return callsOn;
@@ -11324,8 +11665,10 @@ function callBack() {
   try {
     const panel = $('call-panel');
     const panelOpen = !!panel && !panel.classList.contains('hidden');
+    // v1.3.2: a sheet of the call (the look sheet, the add-a-device picker) closes first, and the call stays up
+    if (panelOpen && callUiNow().closeSheets()) return true;
     if (callActive() || panelOpen) {
-      if (callSession) callSession.hangup('hangup').catch(() => {});
+      if (callRoom) callRoom.hangup('hangup').catch(() => {});
       return true;
     }
     const picker = $('call-picker');
@@ -11336,12 +11679,12 @@ function callBack() {
 
 /** The app left the screen: a call ringing or up ends ('background'). */
 function callBackground() {
-  try { if (callActive()) callSession.hangup('background').catch(() => {}); } catch { /* ended */ }
+  try { if (callActive()) callRoom.hangup('background').catch(() => {}); } catch { /* ended */ }
 }
 
 /** What the status card says about calls here (remotelogic.readStatus: off | armed | ringing | live). */
 function callStatusWord() {
-  const st = callSession ? callSession.snapshot().state : 'idle';
+  const st = callRoom ? callRoom.snapshot().state : 'idle';
   if (st === 'ringing-in' || st === 'ringing-out') return 'ringing';
   if (st === 'connecting' || st === 'live') return 'live';
   return callsOn ? 'on' : 'off';
@@ -11349,14 +11692,26 @@ function callStatusWord() {
 
 /** Boot: the calls switch (ON unless a parent turned it off), the home button and its quiet refresh. */
 function initCalls() {
+  pushCallLock(); // v1.3.2 — the ring keeps the windows from the boot on, before any profile is chosen
   try {
     const btn = $('home-call-btn');
     if (btn) btn.addEventListener('click', () => { onHomeCallTap().catch(() => {}); });
-    prefGet(CALL_OFF_KEY).then((v) => { callsOn = v !== '1'; }, () => {}).then(() => callHomeEntered());
+    prefGet(CALL_OFF_KEY).then((v) => { callsOn = v !== '1'; void pushCallSwitch(); }, () => { callsOn = false; void pushCallSwitch(); }).then(() => callHomeEntered()); // v1.3.2 (B3): a read that FAILED is OFF — what could not be read is never taken for empty
+    // the call's look: read at boot, and applied to the room now or whenever it is built (callRoomNow)
+    prefGet(CALL_LOOK_KEY).then((raw) => { callLookBoot = parseCallLook(raw); if (callRoom) callRoom.setLook(callLookBoot); }, () => {});
+    // the call-effects switch (WANTS.fx): read at boot; a room built before the read takes it here, one built after it at callRoomNow
+    // A read that FAILED is OFF (fxOffAtBoot): what could not be read is never taken for empty (A2 / C2 review finding)
+    const fxBoot = (read) => {
+      if (callFxSet) return; // a request or a release written before this read answered is newer than the value the read holds (B3)
+      callFxOff = fxOffAtBoot(read); callFxUnread = fxUnreadAtBoot(read);
+      if (callRoom) callRoom.setEffects(!callFxOff, callFxUnread);
+      try { remoteStatusChanged(); } catch { /* a status nudge: the phone reads the state this tablet reports (B2) */ }
+    };
+    prefGet(CALL_FX_OFF_KEY).then((raw) => fxBoot({ ok: true, raw }), () => fxBoot({ ok: false }));
     // the family's experiment switch: read at boot, and again after every settings write or Drive pull (onSettingsWritten
     // notifies after the store, never waits, and never fails a write)
     refreshCallStun();
-    onSettingsWritten(() => { refreshCallStun(); });
+    onSettingsWritten(() => { refreshCallStun(); void refreshCallVideo(); void paintVideoCallsToggleNow(); });
     // the registry is READ every 5 min (CALL_HOME_EVERY_MS) while the home screen is up in the foreground (callReadDevices
     // gates it); in the background only the memory is looked at
     setInterval(() => {
@@ -11837,12 +12192,14 @@ async function applyRemoteWant(name, plan) {
   if (name === 'contain') return applyRemoteContainWant(plan);
   if (name === 'volmax') return applyRemoteVolumePolicy(plan);
   if (name === 'dim') return applyRemoteDim(plan);
+  if (name === 'fx') return applyRemoteFxWant(plan);
   return { ok: false, code: 'unsupported' };
 }
 
 async function applyRemoteLockWant(plan) {
   if (plan.kind === 'clear') {
-    await setRemoteLock(null);
+    // a release the store refuses is no release: the lock stands, and the phone is told so (v1.3.2)
+    if (!(await setRemoteLock(null))) return { ok: false, code: 'error' };
     // "release" from the phone opens the tablet, exactly as פתיחה להורים does here — so a
     // break the profile's own timer started goes with it. ONLY a break that is ON: the
     // armed countdown toward the next one is the child's accumulated screen time, and a
@@ -11852,7 +12209,8 @@ async function applyRemoteLockWant(plan) {
   } else {
     const rec = remoteLockRecord(plan, Date.now());
     if (!rec) return { ok: false, code: 'bad' };
-    await setRemoteLock(rec);
+    // a lock the store refuses is not kept, so it is not said to be (v1.3.2)
+    if (!(await setRemoteLock(rec))) return { ok: false, code: 'error' };
   }
   startLockTicker();
   await tickScheduledLock();
@@ -11934,6 +12292,7 @@ async function applyRemoteContainWant(plan) {
   // whose lock this is: read when it ends, so the phone hears how (clearContainment)
   await prefSet(containRemoteKey(pid), '1');
   await applyContainment();
+  pushCallLock(); // v1.3.2 — the lock a phone set reaches the ring with the lock itself
   refreshPipState().catch(() => {}); // a containment lock refuses PiP — push it now (v1.0.76)
   // Land the child where the lock holds them — unless a parent is holding the tablet, a
   // dialog is up or a break is on. The lock stands either way; the landing is OWED and the
@@ -12025,9 +12384,10 @@ async function applyRemoteVolumePolicy(plan) {
   if (!(await setVolumePolicy(policy))) return { ok: false, code: 'native' };
   // kept so EVERY boot pushes it again (applyRemoteDevicePolicy): the native side holds
   // the policy in statics, which a process death forgets
-  await writeRemotePref(REMOTE_VOLPOLICY_KEY, policy.max >= 100 && !policy.lockKeys ? null : policy);
+  // applied on the device for now either way; a store that refuses it is said so, since a restart would give the stored one (v1.3.2)
+  const kept = await writeRemotePref(REMOTE_VOLPOLICY_KEY, policy.max >= 100 && !policy.lockKeys ? null : policy);
   remoteDevStatAt = 0;
-  return { ok: true };
+  return kept ? { ok: true } : { ok: false, code: 'error' };
 }
 
 async function applyRemoteDim(plan) {
@@ -12036,9 +12396,10 @@ async function applyRemoteDim(plan) {
   const pct = dimLevel(plan.pct);
   if (!(await setScreenBrightness(pct > 0 ? pct : -1))) return { ok: false, code: 'native' };
   remoteDimPct = pct;
-  await writeRemotePref(REMOTE_DIM_KEY, pct > 0 ? pct : null);
+  // the same as the volume ceiling: applied for now, and said not kept when the store refuses it (v1.3.2)
+  const kept = await writeRemotePref(REMOTE_DIM_KEY, pct > 0 ? pct : null);
   remoteDevStatAt = 0;
-  return { ok: true };
+  return kept ? { ok: true } : { ok: false, code: 'error' };
 }
 
 /**
@@ -12056,6 +12417,21 @@ async function applyRemoteDevicePolicy() {
   if (remoteDimPct > 0) await setScreenBrightness(remoteDimPct);
 }
 
+/** THE CALL-EFFECTS SWITCH (WANTS.fx, v1.3.2, docs/REMOTE_CONTROL.md §14.4b): the parent's standing request. Kept on THIS device
+ *  only (CALL_FX_OFF_KEY: '1' = off, anything else = allowed) and reported in the status (`fx`). Applied at once: the room drops or
+ *  restores every picture effect, and a reaction, a bubble or a look sent under it follows the switch. A storage failure is an
+ *  error, never a silent "applied". */
+async function applyRemoteFxWant(plan) {
+  if (!plan || plan.kind !== 'set' || typeof plan.off !== 'boolean') return { ok: false, code: 'bad' };
+  try { await prefSet(CALL_FX_OFF_KEY, plan.off ? CALL_FX_OFF_VALUE : '0'); } catch { return { ok: false, code: 'error' }; }
+  callFxOff = plan.off;
+  callFxUnread = false; // a parent's request is never an OFF that nobody chose
+  callFxSet = true;     // ...and a boot read that answers later does not undo it (B3)
+  if (callRoom) callRoom.setEffects(!callFxOff, false);
+  remoteStatusChanged();
+  return { ok: true };
+}
+
 /** What a remote parent left ON on this device — for the parent screen here. */
 async function remoteLocalRestrictions() {
   const out = [];
@@ -12063,6 +12439,9 @@ async function remoteLocalRestrictions() {
   const pol = await readRemotePref(REMOTE_VOLPOLICY_KEY);
   if (pol && typeof pol === 'object' && (Number(pol.max) < 100 || pol.lockKeys === true)) out.push('volume');
   if (remoteDimPct > 0) out.push('dim');
+  // an OFF nobody chose (callFxUnread: the boot read failed) is listed as 'fx-unread', never as 'fx': no phone set it, and its own
+  // word lets the tablet's release button reach it (localHeldText words it; v1.3.2 review, B5)
+  if (callFxOff) out.push(callFxUnread ? 'fx-unread' : 'fx');
   return out;
 }
 
@@ -12086,7 +12465,23 @@ async function remoteLocalRelease() {
   if (held.includes('lock')) remoteWantEnded('lock', 'released');
   if (held.includes('volume')) remoteWantEnded('volmax', 'released');
   if (held.includes('dim')) remoteWantEnded('dim', 'released');
+  // the call-effects switch goes back on here, behind the parent code: an OFF a phone set (listed as 'fx' in `held`; the phone is told the
+  // word "released on the device", §14.4b), or an OFF nobody chose because the boot read failed (listed as 'fx-unread': nobody is told)
+  if (held.includes('fx') || callFxUnread) {
+    const fromPhone = held.includes('fx');
+    // a release that was not STORED is not a release (the rule of applyRemoteFxWant): the OFF stays on this device and the phone's
+    // request stays open, so a restart and the phone agree. The answer says so, and the parent screen does not claim "released" (B4)
+    try { await prefSet(CALL_FX_OFF_KEY, '0'); }
+    catch { remoteStatusChanged(); return { ok: false, code: 'fx' }; }
+    callFxSet = true;
+    callFxOff = false;
+    callFxUnread = false;
+    if (callRoom) callRoom.setEffects(true);
+    // the request it had applied stays consumed (its stamp), so the copy still in the mailbox does not apply again
+    if (fromPhone) remoteWantEnded('fx', 'released');
+  }
   remoteStatusChanged();
+  return { ok: true };
 }
 
 /* ---- "N more minutes, then we rest" ---- */
@@ -12177,6 +12572,8 @@ async function remoteAppStatus(ctx) {
   out.peekWhy = peekCapture.lastReason();
   // the live call on THIS device: off | armed | ringing | live (remotelogic.readStatus)
   out.call = callStatusWord();
+  // the call-effects switch on THIS device (WANTS.fx, v1.3.2): 'on' or 'off'
+  out.fx = callFxOff ? 'off' : 'on';
   // the device-admin right and the location switch on THIS device (§14.3); a failed read is "no"
   try { out.admin = (await adminStatus()).active === true; } catch { out.admin = false; }
   out.loc = locArmed === true ? 'armed' : 'off';
@@ -12312,7 +12709,14 @@ function initRemote() {
         wake: phase2.wake,
         calls: { on: () => callsOn, setOn: (on) => setCallsOn(on), grants: () => callGrantsNow(), askGrants: () => callAskGrants() },
         stun: { on: () => callStun, setOn: (on) => setCallStun(on), refresh: () => refreshCallStun() },
-        peek: peekPanelDeps()
+        peek: peekPanelDeps(),
+        // v1.3.2 — the self-check's probes (selfcheck.js); the sound checks run only from their own buttons
+        checks: selfCheckProbes({ post: wakePost, wakeSettings: phase2.wake.settings, now: remoteWakeNow }),
+        // the copy and the share of the self-check's report: the tab is handed them, it never imports platform.js
+        report: {
+          copy: (text, label) => import('./platform.js').then((m) => m.copyText(text, label)),
+          share: (text, subject) => import('./platform.js').then((m) => m.shareText(text, subject))
+        }
       });
       remotePanelRefresh = remotePanel.refresh;
     } catch { remotePanel = null; remotePanelRefresh = null; }
@@ -12531,6 +12935,7 @@ async function init() {
     } catch {}
     // v1.0.31: a scheduled lock may have matured while backgrounded — check before anything.
     await tickScheduledLock().catch(() => {});
+    pushCallLock(); // v1.3.2 — the windows after the lock check: a break that matured in the background
     // v1.2.0 — back in the foreground: the remote engine reconnects (and reads whatever was
     // left for this device meanwhile). After the lock check, so a lock that matured in the
     // background is on screen before a waiting command is judged against it.

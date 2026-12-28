@@ -12,7 +12,9 @@
 //     ICE gathering to complete (non-trickle, host candidates only), writes the SEALED offer to
 //     sig/<session>/calloffer — and only then rings. An offer that cannot be written rings nobody.
 //   - The CALLEE judges a ring first (calllogic.judgeRing); its refusal is the command's answer.
-//     NO lens opens on the callee before the child taps ACCEPT on the ring card.
+//     NO lens opens on the callee before the child taps ACCEPT on the ring card, a group call's join included (V5,
+//     28.12.2026). The ring is answered at once and the accept waits for the tap, so the joiner's ring is never held by
+//     the member's ICE gathering (C1).
 //   - Every way a call ends (decline, cancel, hang-up, background, off, error, the other side
 //     gone, the cap, a ring or a connect that timed out) closes the lens EXACTLY once, and the
 //     other side is told through sig/<session>/callhangup ({ reason }) unless it was the one
@@ -34,12 +36,14 @@
 //   ui     { showRing(info), hideRing(), showCall(snapshot), hideCall(), setBanner(text),
 //            attachLocal?(stream), attachRemote?(stream), addChat?({mine, text}),
 //            showReaction?(emoji, mine) }
-//   status?() → { native, on, hasCamera, foreground, busy, permitted } — the callee's facts for judgeRing
+//   status?() → { native, on, videoOn, hasCamera, foreground, busy, permitted } — the callee's facts for judgeRing (v1.3.2: videoOn = the profile's own switch)
 //   selfName?  — this device's name (a string or a function), carried in the ring
 //   random?(n) → n random bytes (the session id); defaults to the page's crypto
+//   onData?(peerId, m) — v1.3.2: a data message that is neither chat nor a reaction (the room's roster, mute, ask)
+//   onLive?(peerId, role) — the link went live; onEnd?(peerId, reason) — the call ended (after its state reset)
 
 import {
-  CALL_OFFER, CALL_ANSWER, CALL_HANGUP, CALL_RING_MS, CALL_CONNECT_MS, CALL_MAX_MS,
+  CALL_OFFER, CALL_ANSWER, CALL_HANGUP, CALL_RING_MS, CALL_CONNECT_MS, CALL_MAX_MS, CALL_REACH_MS, CALL_WAKE_WAIT_MS,
   CALL_FILTERS, filterCss, readCallValue, judgeRing, judgeCancel, nextCallState, callBannerText,
   callLogLine, readChatText, readReaction, refusedByCallee
 } from './calllogic.js';
@@ -71,7 +75,7 @@ async function safeAsync(fn, fallback) {
 
 /** The reasons a call may be ended with from outside (BACK, the lifecycle, the calls switch turned off,
  *  and a screen that covers the app — a site viewer or a fullscreen video, whose screen hides the call: C1). */
-const LOCAL_REASONS = Object.freeze(['hangup', 'background', 'off', 'error', 'timeout', 'covered']);
+const LOCAL_REASONS = Object.freeze(['hangup', 'background', 'off', 'error', 'timeout', 'covered', 'rest', 'profile-off']);
 
 /**
  * Which transition event ends a call for a given reason, tried in order: the reason's own events
@@ -93,7 +97,12 @@ const END_EVENTS = Object.freeze({
   'call-off': ['decline'],
   native: ['decline'],
   'not-foreground': ['decline'],
-  covered: ['hangup']
+  covered: ['hangup'],
+  rest: ['hangup'],
+  // v1.3.2: the profile's switch went OFF: it ends a ringing or a live call the way the calls switch does ('off')
+  'profile-off': ['off'],
+  // a callee's refusal under the profile's switch: the caller's ring is declined
+  'video-off': ['decline']
 });
 const END_FALLBACK = Object.freeze(['error', 'cancel', 'decline', 'timeout', 'background']);
 
@@ -119,7 +128,14 @@ function readDeps(d) {
     const selfName = d.selfName;
     return {
       media, sig, send, clock, ui,
+      // v1.3.2: one wake for a tablet that refused a ring as 'not-foreground' (optional: without it no retry is made)
+      wakeFor: isFn(d.wakeFor) ? d.wakeFor : null,
       log: isFn(d.log) ? d.log : () => {},
+      // v1.3.2: the room's hook for the data a pair receives that is not chat or a reaction (roster, mute, ask)
+      onData: isFn(d.onData) ? d.onData : null,
+      // v1.3.2: the room's hooks — a pair went live (its peer and role), a pair ended (its peer and why)
+      onLive: isFn(d.onLive) ? d.onLive : null,
+      onEnd: isFn(d.onEnd) ? d.onEnd : null,
       status: isFn(d.status) ? d.status : () => ({}),
       selfName: isFn(selfName) ? selfName : () => selfName,
       random: isFn(d.random) ? d.random : (n) => globalThis.crypto.getRandomValues(new Uint8Array(n))
@@ -154,6 +170,7 @@ function refusedSession() {
     sendChat: () => false,
     sendReaction: () => false,
     setFilter: () => false,
+    sendData: () => false,
     snapshot: () => ({ ...IDLE_SNAPSHOT, transitions: [] })
   });
 }
@@ -194,6 +211,11 @@ export function createCallSession(rawDeps) {
     transitions.push([from, ev, to]);
     if (transitions.length > PATH_MAX) transitions.shift();
     return true;
+  }
+
+  /** A pause on the clock. Never rejects: a clock that throws ends the pause at once. */
+  function pause(ms) {
+    return new Promise((resolve) => { try { clock.setTimeout(resolve, ms); } catch { resolve(); } });
   }
 
   function setT(c, key, fn, ms) {
@@ -296,6 +318,8 @@ export function createCallSession(rawDeps) {
     lastReason = r;
     call = null;
     move('reset');
+    // v1.3.2: the room learns that this pair is over (its peer and why) — after the state has been reset
+    if (deps.onEnd) safe(() => deps.onEnd(c.peerId, r));
     return true;
   }
 
@@ -309,8 +333,15 @@ export function createCallSession(rawDeps) {
   }
 
   function onMessage(c, m) {
-    if (!live(c) || state !== 'live' || !isObj(m)) return;
+    if (!live(c) || !isObj(m)) return;
     const t = prop(m, 'k');
+    // v1.3.2: the room's data (roster, mute, ask) is taken while the link is connecting as well: the caller's first
+    // message goes out the moment ITS side is up, which can be a moment before this side reads its own link as live
+    if (t !== 'chat' && t !== 'react') {
+      if (state === 'live' || state === 'connecting') safe(() => deps.onData && deps.onData(c.peerId, m));
+      return;
+    }
+    if (state !== 'live') return;
     if (t === 'chat') {
       const text = readChatText(prop(m, 'text'));
       if (text) uiCall('addChat', { mine: false, text });
@@ -332,6 +363,7 @@ export function createCallSession(rawDeps) {
       setT(c, 'tick', tick, 1000);
     };
     tick();
+    if (deps.onLive) safe(() => deps.onLive(c.peerId, c.role));
   }
 
   /** The peer link's events, wired once per call. */
@@ -443,11 +475,27 @@ export function createCallSession(rawDeps) {
     // an offer that is not in the mailbox rings nobody
     if (prop(put, 'ok') !== true) { end(c, 'write', { quiet: true }); return { ok: false, code: 'write' }; }
 
-    setT(c, 'ring', () => { end(c, 'timeout'); }, CALL_RING_MS);
+    // THE REACH WINDOW (v1.3.2): until the tablet has taken the ring. A closed tablet is woken first and needs
+    // seconds to come up, so the ring's own CALL_RING_MS starts only once it has been taken (below)
+    setT(c, 'ring', () => { end(c, 'timeout'); }, CALL_REACH_MS);
     c.rung = true;
     const selfName = clipName(safe(() => deps.selfName(), ''));
-    const sent = await safeAsync(() => send(deviceId, 'call', { action: 'ring', session, name: selfName }), null);
+    // v1.3.2: a dial INTO an existing room carries the room's id; a 1:1 call omits it (the call is its own room)
+    const room = prop(arg, 'room');
+    const joinRoom = typeof room === 'string' && SESSION_RE.test(room) && room !== session ? room : null;
+    const ringValue = joinRoom ? { action: 'ring', session, name: selfName, room: joinRoom } : { action: 'ring', session, name: selfName };
+    let sent = await safeAsync(() => send(deviceId, 'call', ringValue), null);
     if (!live(c)) return { ok: false, code: c.reason || 'error' };
+    // ONLINE but not on the screen: one wake brings the app up, and the ring is asked once more after a wait
+    if (prop(sent, 'ok') !== true && prop(sent, 'code') === 'not-foreground' && isFn(deps.wakeFor)) {
+      const woke = await safeAsync(() => deps.wakeFor(deviceId), null);
+      if (prop(woke, 'ok') === true) {
+        await pause(CALL_WAKE_WAIT_MS);
+        if (!live(c)) return { ok: false, code: c.reason || 'error' };
+        sent = await safeAsync(() => send(deviceId, 'call', ringValue), null);
+        if (!live(c)) return { ok: false, code: c.reason || 'error' };
+      }
+    }
     if (prop(sent, 'ok') !== true) {
       const said = prop(sent, 'code');
       const code = typeof said === 'string' && said && said !== 'ok' ? said : 'error';
@@ -457,6 +505,9 @@ export function createCallSession(rawDeps) {
       end(c, code, { fromPeer: refusedByCallee(code) });
       return { ok: false, code };
     }
+    // the tablet holds the ring now: its 40 seconds start here, as they start there (ringIn)
+    clearT(c, 'ring');
+    setT(c, 'ring', () => { end(c, 'timeout'); }, CALL_RING_MS);
     void poll(c);
     return { ok: true, code: 'ok', session };
   }
@@ -467,21 +518,28 @@ export function createCallSession(rawDeps) {
    *  the caller reads. The facts are read first (status may be asynchronous: the permission is), and
    *  the call's own state is read AFTER them, so a call that began meanwhile is busy. */
   async function ringIn(arg) {
-    const v = readCallValue({ action: 'ring', session: prop(arg, 'session'), name: prop(arg, 'name') });
+    const v = readCallValue({ action: 'ring', session: prop(arg, 'session'), name: prop(arg, 'name'), room: prop(arg, 'room') });
     if (!v.ok) return 'bad';
+    // v1.3.2: the caller's device id — the room judges a join by it, and it is the call's peer. Junk is none.
+    const from = prop(arg, 'from');
+    const peer = typeof from === 'string' && DEVICE_RE.test(from) ? from : null;
     const st = await safeAsync(() => deps.status(), null);
     const code = judgeRing({
       native: prop(st, 'native'),
       on: prop(st, 'on'),
+      videoOn: prop(st, 'videoOn'),
       hasCamera: prop(st, 'hasCamera'),
       foreground: prop(st, 'foreground'),
       busy: call !== null || state !== 'idle' || prop(st, 'busy') === true,
       permitted: prop(st, 'permitted')
     });
-    if (code) return code;
-    const c = newCall('callee', v.value.session, null, v.value.name);
+    // a native ring a wake began is stopped when the ring is refused for good. 'not-foreground' is the one refusal
+    // that leaves it sounding: that ring IS the attention the wake was sent for, and the caller's retry follows it (v1.3.2)
+    if (code) { if (code !== 'not-foreground') uiCall('stopNativeRing'); return code; }
+    const c = newCall('callee', v.value.session, peer, v.value.name);
     call = c;
     move('ring-in');
+    // every ring shows its card, a group call's join included: the child's tap is the answer (V5, decided 28.12.2026)
     uiCall('showRing', { name: c.peerName, session: c.session, ringMs: CALL_RING_MS, until: now() + CALL_RING_MS });
     paint();
     log(callLogLine('ring-in', { name: c.peerName }));
@@ -492,7 +550,7 @@ export function createCallSession(rawDeps) {
     return null;
   }
 
-  /** The child tapped ACCEPT — the ONLY way a lens opens on the callee. */
+  /** The callee's accept: its lens opens here, when the child taps ACCEPT on the ring card (a group call's join included: V5). */
   async function accept() {
     const c = call;
     if (!c || c.role !== 'callee' || state !== 'ringing-in') return { ok: false, code: 'no-ring' };
@@ -597,6 +655,13 @@ export function createCallSession(rawDeps) {
     return true;
   }
 
-  return { dial, ringIn, accept, decline, hangup, cancelRing, onSignal, sendChat, sendReaction, setFilter, snapshot };
+  /** A message on this pair's data channel (v1.3.2: the room's roster, mute and ask). → whether it was sent. */
+  function sendData(obj) {
+    const c = call;
+    if (!live(c) || state !== 'live' || !c.peer) return false;
+    return safe(() => c.peer.send(obj), false) === true;
+  }
+
+  return { dial, ringIn, accept, decline, hangup, cancelRing, onSignal, sendChat, sendReaction, sendData, setFilter, snapshot };
 }
 

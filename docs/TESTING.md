@@ -149,10 +149,39 @@ an in-memory Drive inside its own test file.
 | `drivemedia.test.mjs` | the Drive door against an in-memory Drive that records every request: one request up to 5 MB, a session above it — a session Drive did not open is never sent to, an address that is not Drive's never gets the bytes, an unreadable address costs a slower upload and not the feature, a failed session is not a second upload; what may not be sent is refused before anything leaves the device; the type that was judged and the tag that was promised; **every wait is bounded** — a token that never arrives, a call that never answers, a body that stalls half-way, and `info`'s ONE deadline for the token and the question together; `download` — only a `200` is the file, the whole of it, under the type Drive holds, and a transfer the caller gave up ends at once; the round trip (what one device uploads is what another plays); and **the sweep** — old recordings go, the backup, the young and the untagged stay; a list that NAMES the backup still cannot make it delete the backup; NOTHING is removed when the backup's id could not be read, when there is no clock to measure from, when the list could not be read or after a dead line; only a real removal is counted |
 | `peek.test.mjs` | the overt peek's capture and viewer (`peek.js`) against stubbed devices: arming (both grants, or nothing; taking it away ends a running peek), the refusal order with the camera never opened on a refusal, the banner and the chime, the two-minute cap, every way a peek ends (each one in the activity log), the clip's seal, name and upload (and what a failed upload or seal says), the tablet's answer to the phone's offer (its own session only, host candidates only, none when no offer comes), and the phone's viewer (a refusal keeps its reason; no picture is called live without one) |
 | `call-stun.test.mjs` | the family's STUN switch for calls outside the home network (`callstun.js`): the value's shape (exactly `on`), the one server, a fresh list per call; the peer link reads the switch when it is made, drops every TURN server, and the live view stays host-only; `app.js` (the getter, the boot read, the settings listener, the write value, fail-to-OFF) and the remote tab (the box, its repaint, the visit's read) by source guard. 11 tests. |
+| `call-effects.test.mjs` | the call-effects switch's pure rules (v1.3.2, REMOTE_CONTROL.md §14.4b): the stored value (`'1'` is OFF; absent, `'0'` and any junk are allowed), the look while OFF for every combination of the tables, the request's shape, the version gate (`fxSupported`), the status word, the refusal sentence, `wantPending`, the room's gates (a reaction, the picture's look, the quality line) and the card's view (`fxSwitchView`: the tablet's REPORTED state, never the request); and the line the call screen shows while OFF (`effectsOffLine`, calllogic.js: only an explicit false, the exact words, the same reading as the look), and the sentence for an OFF that no parent chose (`EFFECTS_UNREAD_LINE`; the room's `effectsUnread`), and the code a refused look carries (`fxOffRefusalCode`: `fx-unread` for an OFF nobody chose). 20 tests |
+| `call-effects-wiring.test.mjs` | the switch's wiring at source level (v1.3.2): the tablet's boot read and its status word, the request's handler and its order, the look refusal, release-all (an unread OFF is cleared there and not reported to the phone), the room's gates and the flag it carries, the tray (hidden, not greyed), the line that says why while OFF (one rule, starts hidden, in the controls before the chips), the card (the reported state; a request disables it), the catalog and the rules, and that no capture API was added. 10 tests |
+| `call-effects-boot.test.mjs` | `fxOffAtBoot` and `fxUnreadAtBoot` (v1.3.2, REMOTE_CONTROL.md §14.4b): a boot read that answered decides; a read that failed, and anything that is not a read that answered, is OFF, and UNREAD (no parent chose that OFF); the rules agree with `effectsOffOf` on every read that answered, and unread implies OFF. 5 tests |
+| `callquality.test.mjs` | the picture's quality policy (`callquality.js`, v1.3.2, REMOTE_CONTROL.md §14.4): the statistics interval and the hysteresis (two bad samples step down, ten good ones step up, one level a step), the readers (a call's outbound picture, a nominated pair in milliseconds, the mesh's worst), the table of levels as a frozen product decision, `shedOf` and `senderPlanOf`, `pictureMode` (an avatar replaces the camera), `featureBubble` (the child's sentence only when a feature the child chose is really shed). 19 tests |
+| `callquality-bounds.test.mjs` | the same policy at its edges, written after the planting sweep found 21 mutants the original file let through: the streaks and the one-level step report, the thresholds at their exact values (250 ms and 2 % are good; 400 ms and 5 % are bad only beyond them), the grey band (380 ms and 4 % hold the level and reset both streaks), the readers' worst-of, the precedence of the reasons (CPU, then bandwidth, then round trip, then loss), and the table's limits. 6 tests |
+| `selfchecklogic.test.mjs` | the self-check's pure judges (`selfchecklogic.js`, §10.1): `batteryReading` (E1: the native status read into the judge's shape; an unknown level stays unread, so the row can still read), `judgeRing` with a call ring already sounding (A5: the test ring answers `busy` and silences nothing), every relay answer's own line, and the detail texts |
+| `selfcheck-wiring.test.mjs` | the self-check at source level: the battery row reads through `batteryReading`, never the raw status object (E1); the ring row asks `callRingSounding` before it plays (A5); the report never shows a token, a key or an address (E6) |
+| `call-ring-glue.test.mjs` | the call ring's sound in node with a fake audio context: `playCallRing` schedules the in-app tune; `callRingSounding` (A5) is true while its notes are due and false after them; a stop ends it |
+| `call-ring.test.mjs` | the native call ring as text, both java copies: the melody table equals the in-app table, the permission names, the foreground type, the finish timer re-armed rather than stacked (N4), the ceiling re-applied every 500 ms while the track plays (N5), the refused-start wake inside its own `try` (N6), a track released on every way out (N7) |
+| `wakeclient.test.mjs` | the phone's wake client: the bounded send, the one replay, and (E7) a late answer that arrives after the caller was answered `unavailable` posts nothing more |
+| `callroom.test.mjs` | the group call's room over an in-process mesh (two to five devices, a fake clock): the 1:1 call, the full mesh, the join and the roster (every ring waits for a member's tap; C1: the ring is answered at once, even while the member's answer waits for its ICE gathering), busy and room-full refusals, mute, leave and decline |
+| `remote-screen.test.mjs` | the screen rule's pure function `screenPlan`: the silent verbs and a call's `cancel` run with the screen off (N3); a ring, a mute and junk wait for the screen |
+| `remote-owner.test.mjs` | the family key's owner binding (REMOTE_CONTROL.md §4.1): the binding, the verdicts, the push plans, minting, switching off and a legacy key, driven against the in-memory database at the family's OWN address, which the test writes itself — so the file also passes in a checkout without the build's keys file |
 | `peeklogic.test.mjs` | the overt peek's pure rules (`peeklogic.js`): the session's shape, the refusal order (`judgePeek`), the banner's time, a clip's name and ownership (its tag AND its name), the retention plan (old clips of ours only, bounded, and it fails toward keeping), the Drive queries and the folder choice, the playback type read from the bytes, and the one list of end reasons |
 | `remote-wiring.test.mjs` | the DOM/app wiring node cannot run, pinned at source level (35 guards): the website lock (the tablet's refusals in their order and the whole-site grain, the tile and approval redirects, the owed landing, the phone's picker by id with no address field, the version gate), the handlers, the gates, the foreground rule, the release-on-device promise, the cards (fullscreen left, the website viewer closed and returned, the siren's level put back exactly once — also when the app is closed from the phone mid-siren, and at the next launch when it died under one; **every** card pauses the video, the count to the next video and the play nudge wait under one, a video that ended is not held, nothing plays under the siren, a written message ends the voice of the one before it), the three cards' ONE stacking order and what the TV remote, BACK and the focus do with it, the lock (drawn over nothing, re-asserted after a launch, stamped as a rest where it is written), the parent tab's texts, the recorded message from end to end (the tablet only PLAYS a file the family's own Drive vouches for; ONE Drive door, never a consent screen on a child's tablet, only the phone uploads or deletes; the picker opened by a person's press, the send refused BEFORE anything is uploaded, the sweep only after the upload arrived, a download given up with its card), the tab's two fields for the family's ONE database address (one `saveUrl`, one answer on screen; the advanced forms read again once per visit and the address form with every engine the host builds — never over text being typed, and a field that was only tapped is not one; answers gone with the tab, with a section that left the screen and with the address they were given for) — **and that nothing under `www/js` but `peek.js` can capture a camera, a microphone, a location or the screen**: the page's single `capture` input (the door to the phone's own camera app) is pinned whole, and so is the list of the page's four file pickers |
 | `page-lock.test.mjs` | the page lock (v1.3.0): a `page` grain is read, any other grain is refused, and a whole-site want is unchanged; a whole-site plan carries no grain key; `PAGE_LOCK_FROM` (unknown and junk versions refused); the `no-page` answer is in the catalog and never reported as done; the platform's read of the viewer's page (`siteViewerCurrentUrl`: "" with no viewer, a failing bridge, or a URL that is not text); the native `currentUrl` (answers the page only while the viewer is visible; both java copies byte-identical) |
 | `remote-native.test.mjs`, `platform.test.mjs` | the native half as text (both java copies) and the `platform.js` wrappers |
+
+**The v1.3.2 review fixes** (E1–E7, A1, A2, A5, C1, N3–N7 and the native pair): 19 planted regressions, each red on the test that guards it, against a baseline of the 13 test files they use, which was green. Two were GREEN on the first pass and turned their tests into real guards: the awaited join accept (C1), whose test counted rings that the earlier 1:1 call had already counted, so it proved nothing (it now waits for the join's own ring from the joiner); and the `diagnoseLine` denied branch (E2), which had no assertion (it has one now). Every file was restored and hash-checked. The script that planted them is not committed.
+
+**The call-effects switch (v1.3.2)**: 49 planted regressions, each red on the test it targets — in the app (the boot read, the request's handler and its order, the look refusal, release-all, the room's push at boot), the room, the call panel's tray, the phone's card, the catalog and the rules, the two-engine loop and the pure rules. Every file was restored and hash-checked after each one. The script that planted them is not committed.
+
+**The line the call screen shows while OFF (v1.3.2, added after the switch was complete)**: 12 planted regressions, each red on the test it targets — the pure rule (`call-effects.test.mjs`: the words, the totality, the agreement with the look), the panel's own rule and its markup (`call-effects-wiring.test.mjs`), and the ids of the call's markup (`callgroup-wiring.test.mjs`). The baseline was the three files, green. The mutant that makes the panel ignore the snapshot (L4) is caught by the "HIDES" test, which pins the call to `effectsOffLine(s.effects)`; the "says WHY" test does not look at that argument. Every file was restored and hash-checked after each one. The script that planted them is not committed.
+
+**The call-quality policy (v1.3.2)**: 61 planted regressions in `callquality.js`, each run against both of its test files. 57 went red: the original file killed 36, and the boundary file killed the 21 the original let through. The other four are EQUIVALENT (no test can tell them from the original), so they are not pinned: dropping `!cpu` or `!bw` from the good rule (a CPU or bandwidth sample is already bad before the good rule runs), and dropping the `null` clauses of the round-trip and loss tests (in JavaScript `null <= 250` and `null <= 2` are true). Every file was restored and hash-checked after each one. The script that planted them is not committed.
+
+**The planting sweeps of the v1.3.2 review, final numbers.** The review spec plants 24 mutants of the call and the switch: 24 red. Its first run had one green, R-B7c, the gate of the roster dial in `app.js`, which no test named; `test/call-app-wiring.test.mjs` now pins it. The call-ring and wake spec plants 36: 36 red. Its first run left 13 green for two reasons. Ten mutants of `judgeRing` and one of `wakeScreen` were green in the spec's test list and red only in a file that list did not name (`test/calllogic.test.mjs`, `test/remote-wiring.test.mjs`); the list was corrected, and the same mutants are now red there. Two were real gaps: the last note of a ring that starts exactly at the ring's end (`test/call-ring-rules.test.mjs` now checks every whole length up to two seconds), and a parent's call that waited for the relay's answer (`test/remotehost-wake.test.mjs` now holds the relay's answer and requires the ring to be written at once, with an 8-second bound, not a tick). The self-check spec plants 13: 13 red. Its first run had S7 green, a real gap (`test/selfcheck-wiring.test.mjs` now pins both share toasts by their words), and S3 not applied: its new text contained its old text, so the runner refused it, and S3 was planted again as a different mutation of the same device row. The scripts that planted them are not committed.
+
+**The sentence for an OFF that no parent chose (v1.3.2)**: 16 planted regressions, each red on the test it targets, against a baseline of the call-effects test files, which was green (U1–U13 on the boot read and the line, F1–F3 on the refusal). The boot's flag (U1, U12), the request's clearing (U2), the release-all and what it tells the phone (U3, U4, U13), the tablet's own list (U5), the panel's rule (U6), the room's snapshot (U7) and its setter (U8), the pure rule (U9, U10) and the boot rule's totality (U11). The refusal of a look under the unread OFF: the look command's choice (F1), the helper `fxOffRefusalCode` (F2), and the sentence the phone shows for `fx-unread` (F3). The room's snapshot is pinned object by object, because the first version of its guard matched the idle snapshot's text and would have let the call's own snapshot lose the flag without a red test. Every file was restored and hash-checked after each one. The script that planted them is not committed.
+
+**The second review of the call ring (28.12.2026: B1–B10, A2, B2)**: 10 planted regressions, each red on the test that owns it, against a baseline that was green (291 tests in the seven files they use). The in-flight key ignoring the kind (A2: 2 tests red); a child's ring woken (B2: 1 test); the native gate of a parent's call removed (B2: `call-ring` and `remote-native`); the lock sources read for the active profile only (B1); the ticker not resending the native switch (B10), a failed boot read taken as ON (B3) and the native switch pushed unchained (B10), all three on the calls-switch test; a lock source read as one window instead of a list (B1); an offline send no longer saying it waits (B5: 2 tests); and a child's wake labelled as a call in `wakeFirst` (B2: 3 tests). Every file was restored and hash-checked after each one. The script that planted them is not committed.
+
+**The screen word in the status (v1.3.2, review B6, the fix of 28.12.2026)**: 3 planted regressions, each red on the test it targets — the tablet's publish (`remote.js`: the two-engine test "after 15 s with the screen dark"), the reader (`remotelogic.js`: the status test in `call-effects.test.mjs`, and the same engine test), and the phone's line (`remote.js`'s `screenWait`: `call-effects-wiring.test.mjs`, which pins it, and the engine test). The baseline was green: 1995 of 1995. The script that planted them is not committed.
 
 **Every guard was proven red on a planted regression** — 2010 plants on the JS side:
 681 for the wiring guards, 189 for the rest, and eight MUTATION SWEEPS — 74 mutants of the
@@ -1431,6 +1460,7 @@ Nothing here is ticked by a build. Each item says what to do and what to write d
 - [ ] **Camera and microphone prompts**: the first call (or the calls switch turned on) asks for both. A refusal leaves the calls switch off (the first turn-on); a call to a device without the grants is refused with its own sentence. The remote tab's button "בקשת הרשאות מצלמה ומיקרופון" asks again.
 - [ ] **Nothing recorded**: while a call is live, the "הצצות KidsPlayer" folder in the family's Drive gains no file (compare before and after).
 - [ ] **Another Google account**: a tablet signed in to a different account must not use the family's key. The remote tab shows no reason (a known gap, REMOTE_CONTROL.md §4.1). Switching it off there ("⏻ כיבוי השליטה מרחוק", then "כיבוי") should answer: "השליטה מרחוק במכשיר הזה קשורה לחשבון Google אחר, ולכן לא כובתה מכאן. שום דבר לא השתנה במכשירי המשפחה הנוכחית." Write down what the screen really shows. The family's own devices are unaffected.
+- [ ] **Switching ON from another Google account** (v1.3.2, REMOTE_CONTROL.md §4.1): on a tablet signed in to a different account, "הפעלת שליטה מרחוק" should answer "השליטה מרחוק במכשיר הזה קשורה לחשבון Google אחר, ולכן לא הופעלה מכאן. שום דבר לא השתנה במכשירי המשפחה הנוכחית." Nothing on the family's devices changes: their remote tab keeps working, and the family key in the Drive document is the same before and after. Write down what the screen really shows.
 - [ ] **An existing key after the update**: the first start of 1.3.0 on a device that already has the key claims it (the `remoteOwner` setting appears in the Drive document); a second device on the same account adopts it and keeps working. A device still on 1.2.x keeps working, because the key did not change.
 - [ ] **PIN**: set a new PIN on an updated device, close and reopen the parent gate → it accepts the PIN, and the synced setting holds a `p2:` record. A legacy (unsalted) PIN from an older build is accepted once and rewritten as `p2:`. A device on an older build cannot check a `p2:` record: update every device before a PIN is set.
 - [ ] **PIN timing**: the first check on the family's oldest tablet takes about one second or less (`PIN_ITERATIONS` = 200 000 in `pin.js`). If it is slower, write down the time. Each record stores its own iteration count, so a lower default would apply to new records only.
@@ -1452,3 +1482,236 @@ Nothing here is ticked by a build. Each item says what to do and what to write d
 - [ ] **Stream close (item 13)**: not reproducible on demand on a device; the node test covers it. Write a note only if a command is seen to wait for a stream's backoff.
 - [ ] **PiP buttons (item 13c)**: the three buttons now name a non-exported receiver of this app. On a phone below Android 13 and on one at or above it, check that ⏮ ⏯ ⏭ in the PiP window still change the track or pause, and that the window still closes and reopens as before. Whether another app can reach the buttons is not checkable without adb: write down "not run" if that was not done.
 - [ ] **PiP X (item 11)**: unchanged in code; the v1.3.0 checklist above covers it.
+
+### Call ring while the app is closed (v1.3.2) — device items (not run yet)
+
+Most items need the relay redeployed first (REMOTE_SETUP.md, "Updating an existing relay (v1.3.2)"). Write down
+what each one showed; a failure is written here, not fixed on the spot.
+
+- [ ] **Relay not redeployed**: with the old `wake-relay.gs`, call a closed tablet from a parent's phone. The phone
+  shows the plain line ("נשלחה השכמה רגילה, בלי צליל שיחה…", which asks for the relay to be redeployed); the tablet
+  shows its ordinary notification and no tune; the call is judged when the app opens, as before.
+- [ ] **Closed app, screen off**: swipe the app away (or lock the screen with the app closed) and call from a parent's
+  phone. The tablet rings with the tune within a few seconds, the notification "שיחה נכנסת" appears, and the sound
+  stops by itself after 40 seconds.
+- [ ] **Notifications refused (N1)**: on the tablet, switch the app's notifications off (Settings → Apps → KidsPlayer →
+  Notifications), then call while the app is closed. The tune still plays under the ceiling (the ring does not check the
+  permission), but no "שיחה נכנסת" notification and no full-screen call screen should appear. Write down what showed
+  (REMOTE_CONTROL.md §14.5).
+- [ ] **Hang-up while closed (N2, a known bound)**: call a closed tablet and hang up on the phone before the tablet's 40
+  seconds are over. The wake carries no call id, so the tablet cannot know the call ended and the tune keeps sounding
+  until its 40 seconds run out. Write down how long it sounded (REMOTE_CONTROL.md §14.5, "Known bound").
+- [ ] **The ceiling**: set the tablet's volume ceiling to 30%, then call while it is closed. The ring is quieter than
+  at 100%, and the tablet's own media volume is not changed afterwards.
+- [ ] **Full-screen launch**: on Android 14 and later, with "Full screen notifications" allowed, the call opens the
+  app over the lock screen. Without it, the notification appears as a heads-up notification and tapping it opens the
+  app. Write down which one happened.
+- [ ] **The app on the screen**: call while the app is open on the tablet. Only the app's own ring plays: no second,
+  native melody.
+- [ ] **The app takes the call**: while the native ring plays, the child taps the app's answer. The native ring stops
+  at once, and the in-app ring does not double it.
+- [ ] **Cancel**: the parent cancels while the tablet rings. Both melodies stop and the notification goes away.
+- [ ] **Swipe during a ring**: swipe the app away during a ring. The melody stops and the notification goes away.
+- [ ] **Calls switched off**: on the tablet, switch calls off (its remote tab, behind the parent code), then close the
+  app and call the tablet from a parent's phone. Expected: no ring and no notification; the phone sends no wake (its
+  last status said off); the call waits in the mailbox and ends without an answer. Write down what each side showed.
+- [ ] **Lock, called from a device that is not a parent's (REMOTE_CONTROL.md §14.5, the lock windows)**: set a rest lock
+  on the tablet (a short break is enough: the app enters it), swipe the app away while it is locked, and call the tablet
+  from a second family device that is not ticked as a parent. Expected: nothing rings and no notification appears; the
+  caller hears the `no-ack` line about 12 seconds after dialling (`background` when the caller's own app is hidden), and the call does not start. Write down what each side showed, and whether the tablet
+  made any sound at all.
+- [ ] **Lock, called from a parent's device**: the same lock, and this time the parent's phone calls. Expected: the
+  tablet rings with the tune, under the lock, and the child can answer. Write down what the child saw.
+- [ ] **A rest break that matures while the app is closed**: a rest break armed by a first video, the app closed before
+  its deadline, then a call from a non-parent device after the deadline. Expected: the call is refused during the break's
+  window (its deadline for its length) and rings once that window is over. Write down the times, and whether the app
+  had pushed the break's window before it closed.
+- [ ] **A folder or site lock set from the phone, app closed**: a lock until released, then a call from a non-parent
+  device. Expected: refused until the parent releases the lock on the tablet. Write down when the call rang, if it did.
+- [ ] **A parent's device**: call a closed parent's phone (or a second device marked as a parent). The phone is woken,
+  and the call rings there. Write down what the phone showed.
+- [ ] **A child's call to a closed tablet, with no lock (REMOTE_CONTROL.md §14.5, review B2)**: swipe the app away, make
+  sure no lock is set, and call the tablet from a second family device that is not ticked as a parent. Expected: nothing
+  rings, no notification appears, and no wake reaches the tablet. The caller hears the `no-ack` line about 12 seconds after
+  dialling (the receipt wait; `background` when the caller's own app is hidden), and the call does not start. Write down what each side showed and how long the caller waited.
+- [ ] **A child's call to a parent's phone (REMOTE_CONTROL.md §14.5, review B2)**: with the phone's app closed, call the
+  ticked parent's phone from a second family device that is not ticked as a parent. Expected: the phone gets an ordinary
+  notification, and no call tune plays on it. Write down what the phone showed.
+- [ ] **Mute**: at media volume 0 the tablet is silent. This is a stated bound (REMOTE_CONTROL.md §14.5), not a
+  defect; write down what the child saw.
+
+- [ ] **A locked tablet places no call (REMOTE_CONTROL.md §14.5, the dial lock)**: with a rest break entered on the tablet
+  (or a folder lock set), press a sibling's name in the call picker, if the call button can be reached under the lock (if it cannot, write that down: the rule is then checked by the test alone). Expected: a toast "לא בוצע — המכשיר נעול כרגע", and nothing
+  rings on the sibling. Release the lock and call again: the call rings. Write down what each side showed.
+- [ ] **The rest edge while a countdown runs (REMOTE_CONTROL.md §14.5, the rest edge)**: a call up before a rest break is
+  armed stays up at the arming; a call started during the countdown stays up while it counts down, and the tablet leaves it at the
+  break's own start (within about 5 seconds, the lock ticker's interval), and the other device sees the tablet leave. Write down the times and what each side showed; the sentence the tablet should show, if it shows one, is "השיחה נסגרה — המכשיר במנוחה".
+
+### Per-profile video-calls switch (v1.3.2) — device items (not run yet)
+
+REMOTE_CONTROL.md §14.4 ("The profile's own switch"). Write down what each side showed; a failure is written here, not
+fixed on the spot.
+
+- [ ] **The switch on the parent screen**: open the parent screen on a profile that existed before v1.3.2. The row
+  "לאפשר שיחות וידאו" is ON, the owner line names the profile, and the hint names "שיחות וידאו במכשיר הזה".
+- [ ] **OFF hides the button**: switch the profile OFF, then leave and enter its home screen. The call button is gone.
+  Switch it ON again: the button returns.
+- [ ] **A ring to an OFF profile**: the tablet's profile OFF, the app on the screen with that profile, a call from a
+  parent's phone. Expected: the tablet does not ring; the caller reads "השיחה נדחתה".
+- [ ] **A call that is up when the switch goes OFF**: call between the tablet and a parent's phone, and while the call is
+  live switch the tablet's profile OFF (parent code). Expected: the tablet's call ends at once with "השיחות כבויות לפרופיל
+  הזה כרגע"; the phone reads the end as "הצד השני יצא מהשיחה".
+- [ ] **The picker**: two profiles on the tablet, one OFF, no profile open (the picker on the screen). A call from a
+  parent's phone is refused ("השיחה נדחתה") although the other profile is ON. Open the ON profile: the call is accepted.
+- [ ] **The closed app**: one profile OFF, the app closed, a call from a parent's phone. Expected: no tune and no
+  notification (the switch was pushed as OFF). Switch every profile ON (open the app once) and call again: it rings.
+- [ ] **Sync**: switch the profile OFF on a parent's phone. The tablet follows after a Drive sync: its row shows OFF and
+  its home button goes. Write down how long that took.
+- [ ] **A deleted profile**: delete the OFF profile on the tablet. The other profile's calls work again at once, and a
+  closed app rings again after its next start.
+- [ ] **Not a device item**: an unreadable settings store, which reads as OFF (the code path is pinned by
+  `call-app-wiring.test.mjs`; no device can show it without a broken store). A write that the store refuses (the box goes back and the line says so, B6)
+  needs the same kind of failure and is pinned the same way.
+- [ ] **The switch follows a change from another device (B5)**: the parent screen of a profile is open on the tablet, and
+  the same profile's switch is turned OFF on a parent's phone. After the next Drive sync the open box goes OFF by itself,
+  without leaving and entering the screen (REMOTE_CONTROL.md §14.4). Write down how long that took.
+
+### Group call, the tray and the look (v1.3.2) — device items (not run yet)
+
+Needs three or four devices with the app installed and the call switch on (REMOTE_CONTROL.md §14.4a).
+
+- [ ] **Three devices**: A calls B (the 1:1 call as before). Inside the call, "הוספת מכשיר" opens the picker without the
+  two members; pick C. C rings and C's child taps the answer; then C rings B (the roster) and B's child taps too; A and B see C's picture after the taps. Each
+  picture shows its device name, and the layout is a side-by-side pair with two pictures and a 2×2 grid with three.
+- [ ] **Four devices**: with four in the call the "הוספת מכשיר" button is gone from the tray; a fifth device's dial, if it
+  is made from another device, says "החדר מלא — בשיחה יכולים להיות עד 4 מכשירים".
+- [ ] **A parent mutes a member**: on the parent's device, the picture of member B shows "השתקה" on a live, unmuted
+  tile only. Tap it: B's tray reads "מושתק", B's tile carries "מושתק" for everyone, and B's microphone is off.
+  The parent cannot unmute B from the parent's side: the tile has no unmute button, and nothing is sent.
+- [ ] **A muted child asks**: on B, "לבקש לדבר" shows only while muted. Tap it: the word "מבקש לדבר" shows on B's tile for
+  every member; it clears by itself after about a minute or when B unmutes with its own tap.
+- [ ] **Only the device's own tap unmutes**: B taps the microphone button and its microphone is back on for everyone.
+- [ ] **The tray**: it is up when the call's screen opens and hides about 5 seconds after the last touch; a tap on a
+  picture brings it back. It never shrinks the pictures.
+- [ ] **The look sheet**: "מראה" opens "המראה בשיחה" with the tint, the corner emoji and the avatar groups (none, boys,
+  girls). A symbol avatar replaces the camera picture on every member's screen; "אישה צנועה" is a drawing with no face.
+  The look survives a restart of the app on that device.
+- [ ] **BACK on the sheets**: with the look sheet or the add-a-device picker open, BACK closes the sheet and the call
+  stays up; a second BACK hangs up.
+- [ ] **A parent changes a child's look**: on the parent's phone, the child's card shows "המראה בשיחה". A filter or a symbol
+  sent from it changes the child's picture at once, also inside a call that is up. Under a lock the phone says
+  "המכשיר נעול כרגע" and the picture does not change. On a tablet older than 1.3.2 the card says "הגרסה במכשיר לא מכירה את הפקודה" (the answer `unsupported`, REMOTE_CONTROL.md §14.4a).
+- [ ] **A rest break in a group call**: when one tablet's rest begins, only that tablet leaves; the others keep talking.
+- [ ] **The quality sentence**: on a throttled line the child's bubble shows "הפיצ'ר לא זמין עכשיו, כי השיחה ירדה באיכות.
+  כשהיא תתייצב, הוא יחזור." and the feature comes back when the line steadies. Write down what was shed first.
+- [ ] **Not a device item (B7)**: the roster dial's gate answers only in the short moment between a ring and the roster it
+  carries. It is covered by `callroom.test.mjs` (REMOTE_CONTROL.md §14.4a); no device check holds a switch in that moment
+  on demand.
+- [ ] **A parent's phone joins a call** (V5, REMOTE_CONTROL.md §14.4a): with a tablet and a child's second device in a call, add the parent's phone from the tray. Nothing opens on the tablet until its child taps the answer button: the card comes up first, and the camera and microphone open only after that tap. Write down whether the card came up before any picture, and the seconds from the child's tap to the first picture.
+- [ ] **A child's device joins a call**: the joining device's child taps the answer button, and each member's child taps too (a child's ring is never accepted automatically). A parent's ring to a tablet that is not in the call also waits for its child's tap. Write down any member that showed no card.
+- [ ] **A parent's ring into a full room** (four devices in the call): the dialing phone says "החדר מלא — בשיחה יכולים להיות עד 4 מכשירים", and no card or tap appears on the tablets.
+- [ ] **Measure**: the CPU and battery of a four-device call for ten minutes on the weakest tablet (the encoders grow with
+  the members; §14.4a's known bounds). Not measured: the face stickers and background blur are not built.
+
+### Call quality (v1.3.2) — device items (not run yet)
+
+The picture's quality policy (`callquality.js`, REMOTE_CONTROL.md §14.4a) was written from estimates: every threshold is
+marked TUNE, and nothing has run on a device. Needs two devices on a call, and a way to make one line worse (a hotspot
+moved away from the router, or a throttled connection).
+
+- [ ] **The thresholds**: during a call on a home line, note the round-trip time and the packet loss the call reports
+  (about every 2 seconds). A line at or below 250 ms and 2 % must hold full quality; one above 400 ms or 5 % must step
+  down; one between the two holds its level. Change a TUNE constant only from these numbers, and name them in the change.
+- [ ] **The steps on a real line**: a bad line steps the picture down one level after about 4 seconds (two bad samples),
+  and up one level only after about 20 seconds of good ones (ten samples). A line that alternates between the bands must
+  not make the picture flicker.
+- [ ] **The shed order and the voice**: on a line made bad, the stickers go first, then the filter's drawing (the raw
+  camera is sent), then the resolution and frame rate, then the bitrate. The voice is never shed: at the most shed level
+  it is as clear as at full quality.
+- [ ] **Not a device item**: the table of levels is a frozen product decision, pinned by `callquality.test.mjs` and
+  `callquality-bounds.test.mjs`; no device check is needed for it.
+
+### Call-effects switch (v1.3.2) — browser run (28.12.2026), then the device items (not run yet)
+
+Needs the parent's phone and the child's tablet on the same family, the tablet on app 1.3.2 (a 1.3.1 tablet shows no
+switch: REMOTE_CONTROL.md §14.4b), and the NEW database rules deployed (REMOTE_SETUP.md). Without the rules the phone's
+write is refused and the card says so. A call is needed for the first items (REMOTE_CONTROL.md §14.4b).
+
+**Browser run, 28.12.2026** — the two-origin rig on the dev server: a keyless copy of `www` taken before the B6 fix (below), the emulator under `/__rtdb`, a stubbed native bridge and a stubbed Drive. The family key was written into both devices' stores, so the backup's pairing was not run. What it showed:
+
+- **Release on the tablet**: the stored value went from `'1'` to `'0'`, the phone's switch came back on, and a reload did not apply the released request again.
+- **An OFF from the phone**: applied on the tablet (`want:fx`, `applied`), and the phone's receipt read "בוצע ✓✓".
+- **A look while OFF**: refused on the tablet with `fx-off`; the phone's receipt read "מראה השיחה — לא בוצע — האפקטים כבויים במכשיר הזה לפי בחירת ההורה".
+- **The screen dark** (simulated through the engine's screen flag, not a real screen): the request was held and not applied. The phone showed "נשלח ✓" with its switch disabled, and after 15 seconds "נשלח, אבל המכשיר לא אישר — שלחו שוב". Once the screen was back the request was applied once. The card should have said that the tablet waits for its screen, but it could not: the status carried no screen word. This is defect B6. It is fixed on the same day (REMOTE_CONTROL.md §14.4b) and pinned by the node test "after 15 s with the screen dark".
+- **The line on the child's call screen**: `ui/callpanel.js` with the switch off shows "האפקטים כבויים לפי בחירת ההורה" in place of the effects, hides the chips, the reactions and the look button, and keeps the mute. With the switch on, the line is gone. The unread sentence renders too. This was a module-level render with a stub call, not a real call.
+
+Not run in the browser: the self-check press, the group call's tray and look, a real call, any device, the live database, the native service.
+
+- [ ] **The switch shows on a 1.3.2 tablet only**: the child's card, in the section "✨ המראה בשיחה", shows "אפקטים בשיחות"
+  with the TABLET's state. On a 1.3.1 tablet the row is absent, and the note under the section says the tablet must be
+  updated to 1.3.2 before it can be switched from here.
+- [ ] **Off hides the tray, it does not grey it**: during a call on the tablet, the parent turns the switch off. Once the
+  tablet reports it, the filter chips, the reactions, "מראה" and "בלי פילטר" are gone; an open look sheet closes; the
+  microphone and "הוספת מכשיר" stay. The picture goes plain, and the call goes on.
+- [ ] **No reaction is sent or shown while OFF**: a reaction tapped on the tablet does nothing, and nothing shows on the
+  other device. A reaction tapped on the other device still shows on the tablet.
+- [ ] **No quality line while OFF**: on a throttled line the tablet's bubble stays empty. No feature sentence appears on the child's tablet, and the switch speaks on its screen only in the line of the next item.
+  Write down what the bubble showed if it did.
+- [ ] **The line says why, while OFF**: during a call with the switch OFF, the child's screen shows "האפקטים כבויים לפי בחירת ההורה"
+  in one line, where the filter chips and the reactions were. It stays up while the tray hides itself, reads well over the
+  picture, and wraps rather than gets cut off on a narrow landscape tablet. With the switch ON the line is gone and the
+  controls are back. The sentence for an OFF that no parent chose ("האפקטים כבויים כרגע, כי לא הצלחנו לקרוא את ההגדרה במכשיר") is
+  longer and is not a device item: it appears only when the boot read of the switch fails, which cannot be caused on demand, and
+  its rule is covered by the unit and wiring tests. If it is ever seen on the child's screen, check that it wraps like the other. The phone's refusal of a look under that OFF (`fx-unread`) needs the same failed read, so it is not a device item either.
+- [ ] **A look sent while OFF is refused**: a filter sent from the phone answers "לא בוצע — האפקטים כבויים במכשיר הזה לפי
+  בחירת ההורה", and the picture does not change. When the switch is on again the child's own look is back.
+- [ ] **The phone shows the tablet's state, never its own request**: press the switch. The box stays where it was and the
+  line reads "שולח…" until the tablet reports. Then the box shows the state the tablet reports, which may differ from what
+  was pressed.
+- [ ] **A tablet that is offline**: the switch is disabled, with "המכשיר לא מחובר — אי אפשר לשנות את האפקטים כרגע."
+- [ ] **Survives a restart**: with the switch OFF, restart the tablet's app. The effects stay off, and the phone still
+  shows OFF.
+- [ ] **Screen off**: with the tablet's screen off (the permanent service on), a request waits and the tablet is woken
+  once. After the screen comes on the switch changes and the phone shows the new state. Write down how long it took.
+- [ ] **Release on the tablet**: in the tablet's parent tab, behind the code, press "שחרור כל ההגבלות במכשיר הזה". The
+  effects are back on, the phone's line reads "שוחרר במכשיר עצמו, עם קוד ההורים", and after an app restart the released
+  request is not applied again (the switch stays on). A release whose stored value cannot be written (B4,
+  REMOTE_CONTROL.md §14.4b) is not a device item: no device check makes a write fail on demand, and its rule is covered by
+  the unit and wiring tests.
+- [ ] **A new request after a release**: the parent turns the switch off again from the phone. It is applied.
+- [ ] **The 15-second line**: when the tablet is online but does not act on a request for more than 15 seconds, the card
+  shows "נשלח, אבל המכשיר לא אישר — שלחו שוב". This is hard to produce on purpose; write down what the tablet did
+  instead if the line never appears.
+- [ ] **The line for a request held by a dark screen (B6)**: with the tablet's screen off (the permanent service on), send
+  the switch's request from the phone and wait more than 15 seconds without waking the tablet. The card says "נשלח — המכשיר
+  ימתין להדלקת המסך", not "נשלח, אבל המכשיר לא אישר — שלחו שוב". When the screen comes on, the switch changes. Write down
+  what the card showed. Before 28.12.2026 the card said "send again" here (the browser run above): the status carried no screen word.
+- [ ] **Calls are not affected**: with the switch OFF a call from the phone still rings, connects, and the mute still works.
+
+### Self-check: sound, links and the copied report (v1.3.2) — device items (not run yet)
+
+The remote tab's self-check (REMOTE_CONTROL.md §10.1) has one press for the database, device and link checks, which makes no sound and no wake, and two sound buttons behind a warning.
+Write down what each one showed; a failure is written here, not fixed on the spot.
+
+- [ ] **The press makes no sound**: with the volume audible, press "🔍 הרצת הבדיקה" on the tablet. Expected: no
+  tune and no wake; the rows come in three groups, "מסד הנתונים", "המכשיר", "חיבורים", in that order, and the sound
+  group is not run by this press.
+- [ ] **The device rows match the tablet**: notifications, camera and microphone, device admin (off is ⚠️, not ❌),
+  location (off is ➖ "אופציונלי"), the wake token, the battery (⚠️ below 15% and not charging), the app version.
+- [ ] **The device check applies the volume limits**: set the parent's ceiling below the tablet's current media volume (the
+  remote tab, behind the code), press the press, and the media volume comes down to the ceiling. Then lock the buttons at a
+  level, move the volume with the system's own slider, and press again: the level is put back, which can also raise the
+  volume. Write down both volumes.
+- [ ] **The link rows**: Google Drive is ✅ when signed in and ⚠️ when not, with no sign-in prompt; the YouTube key is
+  ✅ (➖ "אין מפתח" is normal in a build without one); the relay is ✅ "מוגדר" when its address and secret are saved.
+  The YouTube line costs one unit per press, and a 403 is recorded in the app's key state as a real call would be.
+- [ ] **Test ring**: press "🔔 צלצול ניסיון". Expected: the app's call tune for about four seconds, at the parent's volume
+  ceiling, and the row "הצליל הופעל, האם נשמע?". Write down whether the child heard it.
+- [ ] **Self-wake**: press "📳 העירה למכשיר עצמו", then leave the app with the home button. Expected: a notification appears
+  within seconds. The row says "נשלחה, האם הופיעה התראה?" once the relay and Google accepted the request, so an accepted
+  wake with no notification is a finding, not a pass. Write down when the notification came, if it did.
+- [ ] **A refused wake names its reason**: when the relay refuses (the address or secret is wrong, or the wakes are too
+  many), the row carries its own line, never the generic one. Write down which line was shown.
+- [ ] **Copy and share**: before any press, "📋 העתקת הדוח" says "עדיין אין דוח" and sends nothing. After a press, copy the
+  report and paste it into a note: it starts "KidsPlayer — בדיקה עצמית", has the time and the groups in order, and carries
+  no address, secret, key, token or other address-like text. "📤 שיתוף הדוח" opens the share sheet with the same text.

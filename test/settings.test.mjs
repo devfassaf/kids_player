@@ -250,6 +250,10 @@ test('an exact tie resolves the SAFE way, and never by argument order', () => {
   // answer true ('t' > 'f'), so these two assertions genuinely require it.
   assert.equal(mergeSettingEntry('bootResume', e(true, 7), e(false, 7)).v, false, 'no sound on a tie');
   assert.equal(mergeSettingEntry('bootResume', e(false, 7), e(true, 7)).v, false);
+  // v1.3.2: "לאפשר שיחות וידאו" is ON unless written, so the generic string fallback ('t' > 'f') would answer ON on a tie.
+  // The SAFE_ON_TIE entry answers OFF, in both orders: a profile the parent switched off must not ring or dial on a tie.
+  assert.equal(mergeSettingEntry('videoCalls', e(true, 7), e(false, 7)).v, false, 'no video calls on a tie');
+  assert.equal(mergeSettingEntry('videoCalls', e(false, 7), e(true, 7)).v, false);
   // v1.0.86: open-in-fullscreen — no safety asymmetry either way, so the tie keeps the
   // shipped behaviour (fullscreen, the default) instead of surprising a family windowed.
   // ⚠️ These two assertions pin the BEHAVIOUR, not the SAFE_ON_TIE entry: the generic

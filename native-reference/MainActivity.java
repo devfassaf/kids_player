@@ -97,6 +97,7 @@ public class MainActivity extends BridgeActivity {
      */
     @Override
     public void onPause() {
+        CallRingService.noteAppVisible(false); // v1.3.2: off the screen, a call's ring is the native one
         KidsWebPlugin.onActivityPause();
         super.onPause();
     }
@@ -104,6 +105,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        CallRingService.noteAppVisible(true); // v1.3.2: on the screen, the app's own ring rings instead
         KidsWebPlugin.onActivityResume();
         KidsNativePlugin.onPipActivityResumed(); // v1.0.76: an EXPAND is not a dismissal
         // v1.2.0 — the parent's volume policy is re-asserted on the way back in: the level

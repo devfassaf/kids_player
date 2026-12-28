@@ -845,7 +845,7 @@ test('every path the client can produce is one the rules admit — and only with
   const { net, P } = setup();
   const S = 'ssession000000000001';
   const envelopeNodes = [P.dev(TAB), P.stat(TAB), P.ack(TAB, CMD), P.cmd(TAB, CMD), P.want(TAB, 'lock'),
-    P.want(TAB, 'contain'), P.want(TAB, 'volmax'), P.want(TAB, 'dim'), P.watch(TAB), P.sig(S, 'offer001')];
+    P.want(TAB, 'contain'), P.want(TAB, 'volmax'), P.want(TAB, 'dim'), P.want(TAB, 'fx'), P.watch(TAB), P.sig(S, 'offer001')];
   for (const path of envelopeNodes) {
     assert.equal((await net.put(path, ENV())).ok, true, path);
     assert.equal((await net.put(path, 1)).status, 401, path + ' refuses a non-envelope');

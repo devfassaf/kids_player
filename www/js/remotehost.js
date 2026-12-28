@@ -17,7 +17,7 @@
 import { createRemote } from './remote.js';
 import { createRtdb, normalizeDbUrl, typedDbUrl } from './rtdb.js';
 import { newFamilyKey, isFamilyKey, cryptoAvailable, ownerBinding, keyOwnerBinding } from './remotecrypto.js';
-import { readDedupConfig, writeDedupConfig, enablePlan, ownerVerdict, familyKeyPushPlan, servicePlan } from './remotelogic.js';
+import { readDedupConfig, writeDedupConfig, enablePlan, ownerVerdict, familyKeyPushPlan, servicePlan, callWakeKind } from './remotelogic.js';
 import { getSetting, getSettingStrict, putSetting, onSettingsWritten, ACCOUNT } from './settings.js';
 import { prefGet, prefSet, deviceStatus, isTv, fcmToken,
   startRemoteService, stopRemoteService, remoteWakeApp, onRemoteBeat } from './platform.js';
@@ -292,7 +292,9 @@ function build() {
       appStatus: (ctx) => callHook('appStatus', {}, ctx),
       inUse: () => syncHook('inUse', true),
       runCommand: (cmd, judged) => callHook('runCommand', { ok: false, code: 'unsupported' }, cmd, judged),
-      wakeScreen: () => remoteWakeApp(),
+      // the kind of the wake a waiting command asked for: a waiting ring rings with the call's sound (v1.3.2), and it
+      // names its SENDER when that is a parent's: the native side lets a parent's ring past a tablet's lock on that label
+      wakeScreen: (key, kind, parent) => remoteWakeApp(kind === 'call' ? 'call' : null, parent === true),
       applyWant: (name, plan, ctx) => callHook('applyWant', { ok: false, code: 'unsupported' }, name, plan, ctx),
       onChange: (kind) => {
         try { syncService(); } catch { /* the service follows the engine, never the other way round */ }
@@ -323,6 +325,9 @@ function build() {
 
 const lastWakes = new Map(); // target id → when this phone last asked for its wake
 const inFlight = new Map();  // target id → the command gate in progress (a Promise<boolean>)
+/** The wake stamps and the in-flight gates are kept per target AND per kind (v1.3.2, review A2): the call's wake (which rings
+ *  a closed tablet) and the plain wake (which only posts a notification) never share a gate or a gap. */
+function wakeKey(to, kind) { return to + '|' + (kind === 'call' ? 'call' : 'plain'); }
 
 function wakeDeps(e) {
   const w = hooks.wake && typeof hooks.wake === 'object' ? hooks.wake : {};
@@ -341,6 +346,8 @@ function wakeDeps(e) {
     randomBytes: fn('randomBytes', () => globalThis.crypto.getRandomValues(new Uint8Array(16))),
     // a device this phone does not know is NOT "offline": no wake for it (null ⇒ skip)
     online: fn('online', (id) => { const d = device(id); return d ? d.online === true : null; }),
+    // the device's last status (its `call` word says whether the parent switched calls off here); null when unknown
+    status: fn('status', (id) => { const d = device(id); return d && d.stat ? d.stat : null; }),
     card: fn('card', (id) => { const d = device(id); return d ? d.rec : null; }),
     lastWakeAt: fn('lastWakeAt', (id) => lastWakes.get(id)),
     noteWake: fn('noteWake', (id, at) => { lastWakes.set(id, at); }),
@@ -368,28 +375,49 @@ function signClock(e, deviceNow) {
  * for, or when an offline tablet could be woken but no relay is set up; null when none was due.
  * Never rejects. The secret goes to sendWake only: it is never part of a line the parent reads.
  */
-async function wakeFirst(e, to) {
+async function wakeFirst(e, to, opts = {}) {
   try {
     const d = wakeDeps(e);
     if (typeof d.post !== 'function') return null;
+    // kind 'call' (v1.3.2): the call's wake, which a PARENT's device gets too (a call is the one thing a parent's
+    // phone is woken for). force: the retry of a ring a tablet refused as not-foreground — the device is online, so
+    // the online check and the wake gap do not apply to it.
+    // the call's kinds (v1.3.2, review B2): `intentCall` is what the caller asked for — a ring. The WIRE kind is 'call' only for a
+    // PARENT's ring (a tablet rings a call wake only with the parent's label, §14.5). A child's ring goes as a plain wake: a
+    // notification the parent's app opens from, never a ring
+    const intentCall = opts.kind === 'call';
+    const kind = intentCall && isParentSelf(e) ? 'call' : null;
+    const force = opts.force === true;
     const s = await d.settings();
     const relay = readWakeSettings({ [WAKE_URL_KEY]: s && s.url, [WAKE_SECRET_KEY]: s && s.secret });
     const card = await d.card(to);
-    const token = card && card.role !== 'parent' ? cardFcm(card.fcm) : null;
+    // a parent's device is woken for a CALL only (intentCall): a child's ring reaches it as a plain wake, which opens the app there
+    const token = card && (card.role !== 'parent' || intentCall) ? cardFcm(card.fcm) : null;
+    // the call's SENDER (v1.3.2): this device names itself when it is a parent's, so a locked tablet can tell a parent's ring
+    // from any other. sendWake sends the label only beside a call, and the relay signs it under the MAC.
+    const parent = isParentSelf(e);
+    // a tablet whose calls the parent switched off is never woken for a ring (its status word says 'off')
+    if (intentCall) {
+      const stat = await d.status(to);
+      if (stat && stat.call === 'off') return null;
+    }
     const now = d.now();
-    const online = await d.online(to);
-    const plan = wakePlan({
-      lastWakeAt: await d.lastWakeAt(to),
-      now,
-      online,
-      configured: relay.url !== null,
-      hasToken: token !== null
-    });
+    // the gap is kept per WIRE kind (review A2): a plain wake never stands in for a call's, nor a call's for a plain one
+    const key = wakeKey(to, kind);
+    const plan = force
+      ? (relay.url !== null && token !== null ? 'wake' : 'skip')
+      : wakePlan({
+        lastWakeAt: await d.lastWakeAt(key),
+        now,
+        online: await d.online(to),
+        configured: relay.url !== null,
+        hasToken: token !== null
+      });
     if (plan !== 'wake') return null;
     // noted BEFORE the request: a second command pressed while this one waits is not a second wake
-    await d.noteWake(to, now);
+    await d.noteWake(key, now);
     const r = await sendWake({
-      url: relay.url, secret: relay.secret, token,
+      url: relay.url, secret: relay.secret, token, kind, parent,
       now: () => signClock(e, d.now), randomBytes: d.randomBytes, post: d.post, timeoutMs: WAKE_TIMEOUT_MS
     });
     return { ok: r.ok, code: r.code };
@@ -412,32 +440,92 @@ function say(d, line, ok) {
  * pressed meanwhile join the same wake and wait. A failed wake lets its command go, as before.
  * → true to send now, false to send nothing. Never rejects.
  */
-async function commandMayGo(e, to) {
-  if (inFlight.has(to)) return inFlight.get(to);
+async function commandMayGo(e, to, kind = null) {
+  // the gate is kept per WIRE kind (review A2): a plain command's gate never answers for a call's ring
+  const key = wakeKey(to, kind);
+  if (inFlight.has(key)) return inFlight.get(key);
   const d = wakeDeps(e);
   const gate = (async () => {
     let r = null;
-    try { r = await wakeFirst(e, to); } catch { r = null; }
+    try { r = await wakeFirst(e, to, { kind }); } catch { r = null; }
     if (r) say(d, wakeText(r.code), r.ok === true);
     if (!r || r.ok !== true) return true;
     const up = await waitForOnline({ online: async () => (await d.online(to)) === true, sleep: d.sleep });
     if (!up) say(d, WAKE_NOT_ONLINE_TEXT, false);
     return up;
   })().catch(() => true);
-  inFlight.set(to, gate);
-  try { return await gate; } finally { if (inFlight.get(to) === gate) inFlight.delete(to); }
+  inFlight.set(key, gate);
+  try { return await gate; } finally { if (inFlight.get(key) === gate) inFlight.delete(key); }
 }
 
 /** Wrap the engine's outbound command: the gate first, then the send — unless the gate refuses. */
 function withWake(e) {
   const send = e.send;
   e.send = async (to, type, value) => {
+    // a call's CANCEL needs no wake: the ring it withdraws is over, and a wake would ring a closed tablet for nothing
+    if (type === 'call' && value && typeof value === 'object' && value.action === 'cancel') return send(to, type, value);
+    const kind = callWakeKind(type, value);
+    // review B2 (v1.3.2): a CHILD's ring never wakes a CLOSED tablet: not as a call (only a parent's ring does, REMOTE_CONTROL.md
+    // §14.5) and not as a plain wake (that would bring a closed tablet up to take a child's ring). It is written as it is: a tablet that
+    // is closed never reads it, and the caller hears "no-ack" about 12 s after dialling (the receipt wait in app.js callSend).
+    // The presence is no reason to refuse here: "not on the
+    // screen" is not "closed" (a backgrounded app is alive and takes the ring through its own retry), and an unknown one is not closed
+    const childRing = kind === 'call' && !isParentSelf(e);
     let go = true;
-    try { go = await commandMayGo(e, to); } catch { go = true; }
+    try {
+      if (kind === 'call' && await isParentDevice(e, to)) callWakeAtOnce(e, to);
+      else if (!childRing) go = await commandMayGo(e, to, kind === 'call' ? 'call' : null);
+    } catch { go = true; }
     if (!go) return { ok: false, error: 'offline' };
     return send(to, type, value);
   };
   return e;
+}
+
+/** Whether THIS device is a parent's: the sender of a call's wake names it (v1.3.2). Unknown → false. */
+function isParentSelf(e) {
+  try { return !!e && typeof e.state === 'function' && e.state().role === 'parent'; } catch { return false; }
+}
+
+/** Whether the device is a parent's (by its card's role). Unknown → false: the ordinary gate decides. */
+async function isParentDevice(e, to) {
+  try {
+    const card = await wakeDeps(e).card(to);
+    return !!card && card.role === 'parent';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The call's wake for a PARENT's device, sent without waiting: a parent's phone never publishes a status, so it
+ * cannot be seen online, and waiting for it would hold the ring for nothing. The ring is written at once — a phone
+ * that is up takes it straight away, and one that is closed takes it when the wake brings it up (the command's
+ * own life is the bound). The outcome is said to the parent like a gate's.
+ */
+function callWakeAtOnce(e, to) {
+  const d = wakeDeps(e);
+  wakeFirst(e, to, { kind: 'call' })
+    .then((r) => { if (r) say(d, wakeText(r.code), r.ok === true); })
+    .catch(() => {});
+}
+
+/**
+ * The call's wake, asked AGAIN for a tablet that answered 'not-foreground': it is online, but its app is not on the
+ * screen, so one wake brings the app up (callsession's retry, v1.3.2). Forced: the online check and the wake gap do
+ * not apply. → { ok, code }; never rejects.
+ */
+export async function remoteWakeFor(deviceId) {
+  try {
+    const e = await build();
+    if (!e) return { ok: false, code: 'error' };
+    const r = await wakeFirst(e, deviceId, { kind: 'call', force: true });
+    const out = r || { ok: false, code: 'skip' };
+    say(wakeDeps(e), wakeText(out.code), out.ok === true);
+    return out;
+  } catch {
+    return { ok: false, code: 'error' };
+  }
 }
 
 /** The engine, built on first use. Never rejects; null only if construction itself failed. */
@@ -445,6 +533,9 @@ export function remote() { return build(); }
 
 /** The engine if it already exists (for synchronous callers: status hooks, the pause edge). */
 export function remoteNow() { return engine; }
+
+/** The clock a wake is stamped with (§14.3): the server's, once this device has measured it — the same clock the phone's wake uses. */
+export function remoteWakeNow() { return signClock(engine, () => Date.now()); }
 
 /**
  * The app came to the screen / left it. The SCREEN changes at once. The CONNECTION stays while
@@ -600,6 +691,12 @@ export async function enableRemote() {
   // family without a key, and minting over it would split the family into two mailboxes.
   let kv;
   try { kv = await keyVerdict(); } catch { return { ok: false, reason: 'retry' }; }
+  // "unknown" is not "none" (pre-release review): a key IS here, and this device cannot say whose it is — the account could not be named
+  // this time. Minting now would replace the family's key with one nobody else holds: the split this function exists to prevent.
+  if (kv.verdict === 'unknown') return { ok: false, reason: 'retry' };
+  // a key that belongs to ANOTHER account is not enabled over (v1.3.2, decision 2026-12-28): refused as switching it off is
+  // (disableRemote). Minting over it would write this account's binding over a key that is not this account's.
+  if (kv.verdict === 'foreign') return { ok: false, reason: 'account' };
   // An UNCLAIMED key (minted before owners existed) is adopted, never minted over: a second key beside
   // the family's own would split the family. Its claim is proven by the push that follows.
   const hasKey = (kv.verdict === 'mine' || kv.verdict === 'unclaimed') && isFamilyKey(kv.key);
@@ -645,8 +742,17 @@ export async function rotateRemoteKey() {
   const { mine } = await accountBindings(key);
   if (!mine) return { ok: false, reason: 'retry' };
   const e = await build();
-  // the key being REPLACED: its mailbox is the one to empty, named before the key setting changes
-  const previous = (await keyVerdict()).key;
+  // the key being REPLACED (pre-release review): its mailbox is emptied ONLY when it is provably this account's. A key bound to ANOTHER
+  // account is not ours to wipe, and one whose account cannot be named is not judged at all; an unclaimed key is proven by a push first,
+  // as disableRemote does — a reset must never wipe a mailbox that a copied settings document merely names.
+  let prev;
+  try { prev = await keyVerdict(); } catch { return { ok: false, reason: 'retry' }; }
+  if (prev.verdict === 'unclaimed') {
+    await callHook('pushBackup', false);
+    try { prev = await keyVerdict(); } catch { return { ok: false, reason: 'retry' }; }
+  }
+  if (prev.verdict === 'unknown') return { ok: false, reason: 'retry' };
+  const previous = prev.verdict === 'mine' ? prev.key : '';
   // the NEW key goes in FIRST (v1.3.1, review item 12): a failure after this leaves the family on the new key
   // with the old mailbox still there, unread — never on a wiped mailbox under the old key
   await putSetting(ACCOUNT, KEY_SETTING, key); // the key FIRST (see enableRemote)
@@ -699,8 +805,11 @@ export async function writeRemoteDedup(cfg) {
 
 /** → { own, builtin, effective } — `own` is what the family typed ('' = none). */
 export async function readRemoteDbUrl() {
+  // STRICT (pre-release review): an unreadable store REJECTS. getSetting answers "none" for a store it cannot read, and a form that
+  // showed "none" could be saved blank — which moves the whole family to the build's database.
+  const raw = await getSettingStrict(ACCOUNT, URL_SETTING, '');
   let own = '';
-  try { own = normalizeDbUrl(await getSetting(ACCOUNT, URL_SETTING, '')); } catch { own = ''; }
+  try { own = normalizeDbUrl(raw); } catch { own = ''; }
   let builtin = '';
   try { builtin = normalizeDbUrl(await remoteDbUrl()); } catch { builtin = ''; }
   return { own, builtin: !!builtin, effective: own || builtin };

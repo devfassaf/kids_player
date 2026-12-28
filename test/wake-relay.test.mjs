@@ -106,6 +106,74 @@ test('a valid signed request sends one content-free wake and answers ok', async 
   assert.ok(crypto.verify('sha256', Buffer.from(h + '.' + c), publicKey, Buffer.from(s, 'base64url')));
 });
 
+test("a call's wake is signed with its kind, and its FCM data message carries c:'call' beside k:'wake' (v1.3.2)", async () => {
+  const r = makeRelay();
+  const ts = Date.now();
+  const nonce = freshNonce();
+  const m = await signWake({ secret: SECRET, token: TOKEN, ts, nonce, kind: 'call' });
+  assert.ok(m);
+  assert.deepEqual(r.post({ t: TOKEN, ts, n: nonce, m, c: 'call' }).json, { ok: true, status: 200 });
+  const fcm = r.calls.filter((c) => c.url.startsWith('https://fcm.googleapis.com/'));
+  assert.equal(fcm.length, 1);
+  assert.deepEqual(JSON.parse(fcm[0].opts.payload),
+    { message: { token: TOKEN, data: { k: 'wake', c: 'call' }, android: { priority: 'HIGH', ttl: '60s' } } });
+});
+
+test("a call's signature cannot be sent as a plain wake, nor a plain one as a call's: the kind is under the MAC (v1.3.2)", async () => {
+  const r = makeRelay();
+  const ts = Date.now();
+  const nonce1 = freshNonce();
+  const callMac = await signWake({ secret: SECRET, token: TOKEN, ts, nonce: nonce1, kind: 'call' });
+  assert.deepEqual(r.post({ t: TOKEN, ts, n: nonce1, m: callMac }).json, { ok: false, code: 'auth', status: 401 });
+  const nonce2 = freshNonce();
+  const plainMac = await signWake({ secret: SECRET, token: TOKEN, ts, nonce: nonce2 });
+  assert.deepEqual(r.post({ t: TOKEN, ts, n: nonce2, m: plainMac, c: 'call' }).json, { ok: false, code: 'auth', status: 401 });
+  assert.equal(r.calls.length, 0, 'nothing is sent for either');
+});
+
+test("a kind other than 'call' is refused as bad before anything is judged (v1.3.2)", async () => {
+  const r = makeRelay();
+  const body = await signedBody();
+  assert.deepEqual(r.post({ ...body, c: 'ring' }).json, { ok: false, code: 'bad', status: 400 });
+  assert.equal(r.calls.length, 0);
+});
+
+test("a parent's call is signed over its label, and its FCM data carries p:'parent' beside c:'call' (v1.3.2)", async () => {
+  const r = makeRelay();
+  const ts = Date.now();
+  const nonce = freshNonce();
+  const m = await signWake({ secret: SECRET, token: TOKEN, ts, nonce, kind: 'call', parent: true });
+  assert.ok(m);
+  assert.deepEqual(r.post({ t: TOKEN, ts, n: nonce, m, c: 'call', p: 'parent' }).json, { ok: true, status: 200 });
+  const fcm = r.calls.filter((c) => c.url.startsWith('https://fcm.googleapis.com/'));
+  assert.equal(fcm.length, 1);
+  assert.deepEqual(JSON.parse(fcm[0].opts.payload),
+    { message: { token: TOKEN, data: { k: 'wake', c: 'call', p: 'parent' }, android: { priority: 'HIGH', ttl: '60s' } } });
+});
+
+test("the parent label is under the MAC: a call's MAC is refused once the label is added, and a parent's MAC once it is taken away (v1.3.2)", async () => {
+  const r = makeRelay();
+  const ts = Date.now();
+  const nonce1 = freshNonce();
+  const callMac = await signWake({ secret: SECRET, token: TOKEN, ts, nonce: nonce1, kind: 'call' });
+  assert.deepEqual(r.post({ t: TOKEN, ts, n: nonce1, m: callMac, c: 'call', p: 'parent' }).json, { ok: false, code: 'auth', status: 401 });
+  const nonce2 = freshNonce();
+  const parentMac = await signWake({ secret: SECRET, token: TOKEN, ts, nonce: nonce2, kind: 'call', parent: true });
+  assert.deepEqual(r.post({ t: TOKEN, ts, n: nonce2, m: parentMac, c: 'call' }).json, { ok: false, code: 'auth', status: 401 });
+  assert.equal(r.calls.length, 0, 'nothing is sent for either');
+});
+
+test("p is read only as 'parent' beside c:'call': a label without a call, or any other label, is refused as bad (v1.3.2)", async () => {
+  const r = makeRelay();
+  const body = await signedBody();
+  assert.deepEqual(r.post({ ...body, p: 'parent' }).json, { ok: false, code: 'bad', status: 400 });
+  const ts = Date.now();
+  const nonce = freshNonce();
+  const m = await signWake({ secret: SECRET, token: TOKEN, ts, nonce, kind: 'call', parent: true });
+  assert.deepEqual(r.post({ t: TOKEN, ts, n: nonce, m, c: 'call', p: 'controller' }).json, { ok: false, code: 'bad', status: 400 });
+  assert.equal(r.calls.length, 0, 'nothing is judged or sent for a body that is not a wake');
+});
+
 test('the FCM call carries the cached access token as a Bearer header', async () => {
   const r = makeRelay();
   r.post(await signedBody());

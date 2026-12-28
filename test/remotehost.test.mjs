@@ -55,6 +55,11 @@ const { getSetting, putAllSettings, getAllSettingsStrict, ACCOUNT } = await impo
 const { isFamilyKey, deriveFamily, newFamilyKey, keyOwnerBinding } = await import('../www/js/remotecrypto.js');
 // the Drive permission id of the account this device is signed into (app.js hands it over as accountId)
 const ACCOUNT_ID = 'permission-id-of-the-family-account';
+// the account cannot be NAMED for the next N reads (a token that is not there yet, no network), then it is named again.
+// Counted, so a test can tell that its read was the one that failed (accountHidden counts the reads answered with no name)
+let accountHideNext = 0;
+let accountHidden = 0;
+const accountId = async () => { if (accountHideNext > 0) { accountHideNext -= 1; accountHidden += 1; return ''; } return ACCOUNT_ID; };
 
 /* ---- what app.js hands over: the backup, and what a command does ---- */
 const calls = { pull: 0, push: 0 };
@@ -64,7 +69,7 @@ const changes = [];
 host.configureRemote({
   pullBackup: async () => { calls.pull += 1; return backup; },
   pushBackup: async () => { calls.push += 1; return pushOk; },
-  accountId: async () => ACCOUNT_ID,
+  accountId,
   appStatus: async () => ({ view: 'home' }),
   runCommand: async () => ({ ok: true }),
   applyWant: async () => ({ ok: true }),
@@ -129,6 +134,16 @@ test('a CHANGED address is a NEW engine — in place when the write answers — 
   await until(() => engine().state().phase === 'off', 'that engine to come up — OFF: an address is not a key');
 });
 
+test('the address form reads the store STRICTLY: a store that cannot be read REJECTS — it is never "no database defined" (pre-release review)', async () => {
+  // (the address the test before left stored: the family's own one)
+  assert.equal((await host.readRemoteDbUrl()).own, BASE, 'the address the family has');
+  failReads = true;
+  try {
+    await assert.rejects(host.readRemoteDbUrl(), /bridge gone/, 'an unreadable store was answered as "no database defined"');
+  } finally { failReads = false; }
+  assert.equal(await getSetting(ACCOUNT, host.URL_SETTING, ''), BASE, 'the stored address was touched by a read');
+});
+
 test('enable: a key is NEVER minted without a backup that was read — and never over a store that could not be', async () => {
   const pushes = calls.push;
   // no backup on this device: a key that cannot travel pairs nothing
@@ -143,7 +158,7 @@ test('enable: a key is NEVER minted without a backup that was read — and never
   host.configureRemote({
     pullBackup: async () => { calls.pull += 1; return backup; },
     pushBackup: async () => { calls.push += 1; return pushOk; },
-    accountId: async () => ACCOUNT_ID,
+    accountId,
     appStatus: async () => ({ view: 'home' }),
     runCommand: async () => ({ ok: true }),
     applyWant: async () => ({ ok: true }),
@@ -199,6 +214,21 @@ test('enable again ADOPTS the key that is there: no second key, no push — even
   assert.equal(await heldKey(), firstKey);
   assert.equal(calls.push, pushes, 'adopting pushes nothing: there is nothing new to send');
   backup = { on: true, ok: true };
+});
+
+test('enable: an account that cannot be NAMED is "retry" — the key that is there is KEPT, never minted over (pre-release review)', async () => {
+  const pushes = calls.push;
+  // the FIRST read of the account fails and every later one names it: the window in which an enable that judged "no key" would mint
+  // over the key it failed to see (the mint asks the account a second time). The gate must answer before that second read.
+  await sleep(20); // nothing left over from an earlier test may still be reading the account
+  const hiddenBefore = accountHidden;
+  accountHideNext = 1;
+  let res;
+  try { res = await host.enableRemote(); } finally { accountHideNext = 0; }
+  assert.equal(accountHidden - hiddenBefore, 1, 'the account was not read on the path this test is about');
+  assert.deepEqual(res, { ok: false, reason: 'retry' }, 'a key that is there was replaced while its account could not be named');
+  assert.equal(await heldKey(), firstKey, 'the family key was replaced by one nobody else holds');
+  assert.equal(calls.push, pushes, 'something was pushed on a refusal');
 });
 
 test('the parent\'s tab: opened and closed in one breath is CLOSED; opened, it reads the family\'s shared half', async () => {
@@ -291,6 +321,25 @@ test('reset the pairing: a NEW key and the old mailbox emptied — never without
   await until(() => { const m = mailbox(newFid); return !!(m && m.pub && m.pub.dev && m.pub.dev[me]); }, 'this device says hello under the new key');
   assert.equal(mailbox(oldFid), null, 'the mailbox the family is leaving was not emptied — a device left behind still finds it');
   firstKey = next;
+});
+
+test('reset: a key bound to ANOTHER account is replaced, and its mailbox is NOT emptied — only this account\'s own mailbox is ever wiped (pre-release review)', async () => {
+  const held = await heldKey();
+  const oldFid = await fidOf(held);
+  // a node the mailbox keeps while it is not wiped: another device's card, left behind
+  db.dump().f[oldFid].pub.dev.d0000000000000000000 = { n: '0'.repeat(16), c: 'left behind by a device of another account' };
+  // the same key, but its binding names ANOTHER account (what a copied settings document would carry)
+  const doc = await getAllSettingsStrict();
+  doc.account[host.OWNER_SETTING] = {
+    v: await keyOwnerBinding('another-account', held),
+    at: ((doc.account[host.OWNER_SETTING] || {}).at || 0) + 1000
+  };
+  await putAllSettings(doc);
+  backup = { on: true, ok: true };
+  assert.equal((await host.rotateRemoteKey()).ok, true, 'a reset that is allowed was refused');
+  assert.ok(db.dump().f[oldFid] && db.dump().f[oldFid].pub.dev.d0000000000000000000, 'a reset wiped the mailbox of a key bound to ANOTHER account');
+  assert.notEqual(await heldKey(), held, 'the key did not change');
+  firstKey = await heldKey();
 });
 
 test('the "same press" windows: stored as ONE string, clamped, and what is read back is what the engine uses', async () => {

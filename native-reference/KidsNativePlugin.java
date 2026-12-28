@@ -880,11 +880,52 @@ public class KidsNativePlugin extends Plugin {
         call.resolve();
     }
 
-    /** Put the app on the screen for a command that waits for it: one full-screen wake notification. */
+    /**
+     * Put the app on the screen for a command that waits for it: one full-screen wake notification. {kind: 'call'}
+     * (v1.3.2) is a waiting RING: the tablet rings it with the call's own melody (CallRingService), as the relay's
+     * call wake does. Any other kind is the plain wake.
+     */
     @PluginMethod
     public void remoteWake(PluginCall call) {
-        try { RemoteControlService.postWake(getContext()); } catch (Throwable ignored) {}
+        try {
+            Context c = getContext();
+            if ("call".equals(call.getString("kind"))) CallRingService.start(c, call.getBoolean("parent", false));
+            else RemoteControlService.postWake(c);
+        } catch (Throwable ignored) {}
         call.resolve();
+    }
+
+    /** Stop a call's ring: the app has taken the ring over, or the call is over (v1.3.2). Always permitted. */
+    @PluginMethod
+    public void callRingStop(PluginCall call) {
+        try { CallRingService.stop(getContext()); } catch (Throwable ignored) {}
+        call.resolve();
+    }
+
+    /** The calls switch, pushed by the app at boot and whenever a parent changes it. While it is off a call's wake rings nothing, and turning it off silences a ring that is sounding (v1.3.2). */
+    @PluginMethod
+    public void setCallRinging(PluginCall call) {
+        try {
+            boolean on = call.getBoolean("on", true);
+            CallRingService.setCallsOn(getContext(), on);
+            if (!on) CallRingService.stop(getContext());
+        } catch (Throwable ignored) {}
+        call.resolve();
+    }
+
+    /**
+     * The call lock windows the app pushes (v1.3.2, docs/REMOTE_CONTROL.md §14.5): CallRingService keeps them, so a call from
+     * a device that is not a parent's is refused under a lock while the app is CLOSED too. A value the store cannot keep is
+     * rejected; the app then sends the windows again on its next push, and keeps none of them as sent.
+     */
+    @PluginMethod
+    public void setCallLock(PluginCall call) {
+        try {
+            CallRingService.setLockWindows(getContext(), call.getString("windows", "[]"));
+            call.resolve();
+        } catch (Throwable bad) {
+            call.reject("the lock windows were not stored");
+        }
     }
 
     /** The service's heartbeat, delivered to JS as one plain event (no retained backlog: a late beat is stale). */
@@ -1642,6 +1683,13 @@ public class KidsNativePlugin extends Plugin {
         try {
             Integer max = call.getInt("max", 100);
             volumeMaxPct = (max == null || max < 0 || max > 100) ? 100 : max;
+            // The ceiling is also kept where a call's ring can read it while the app is closed (CallRingService, v1.3.2):
+            // the JS that pushes it is not running then. This is the only writer; CallRingService only reads it.
+            Context ceilingCtx = getContext();
+            if (ceilingCtx != null) {
+                ceilingCtx.getSharedPreferences(CallRingService.AUDIO_PREFS, Context.MODE_PRIVATE)
+                    .edit().putInt(CallRingService.KEY_CEILING, volumeMaxPct).apply();
+            }
             volumeKeysLocked = Boolean.TRUE.equals(call.getBoolean("lockKeys", false));
             // No lock = nothing held. A lock that is ALREADY holding keeps its level: JS
             // re-pushes the policy on every boot, and a re-push must not re-freeze whatever

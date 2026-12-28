@@ -161,7 +161,9 @@ test('every catalogued command builds, reads back identically, and carries its o
     media: { file: '1AbCdEfGhIjKlMnOpQrStUvWxYz012345', auto: true },
     peek: { action: 'start', session: 's0123456789abcdefghi' },
     call: { action: 'ring', session: 's0123456789abcdefghi', name: 'נועם' },
-    screen: { action: 'off' }, locate: null
+    screen: { action: 'off' }, locate: null,
+    // v1.3.2 — a parent changes the picture of a child's call on this device (docs/REMOTE_CONTROL.md §14.4)
+    look: { what: 'avatar', id: 'kippah' }
   };
   assert.deepEqual(Object.keys(samples).sort(), Object.keys(COMMANDS).sort(), 'a new command needs a sample here');
   for (const [t, x] of Object.entries(samples)) {
@@ -173,6 +175,14 @@ test('every catalogued command builds, reads back identically, and carries its o
     assert.equal('dw' in built, false, 'no window given, no window sent');
     assert.ok(COMMANDS[t].label, t + ' needs a Hebrew label');
     assert.equal(isCommandType(t), true);
+  }
+  // the second SHAPE of the two verbs that carry more than one kind of value (v1.3.2): a parent's mute of a call
+  // and a look of a filter must build and read back exactly like the first shape of their verb
+  for (const [t, x] of [['call', { action: 'mute', session: 's0123456789abcdefghi' }], ['look', { what: 'filter', id: 'sepia' }]]) {
+    const built = makeCommand(t, x, { at: T0, from: DEV });
+    assert.ok(built, t);
+    assert.deepEqual(built.x, x, t);
+    assert.deepEqual(readCommand(JSON.parse(JSON.stringify(built))).x, x, t);
   }
   // the log, the receipts and the list of windows tell two requests apart by these alone
   const labels = [...Object.values(COMMANDS), ...Object.values(WANTS)].map((c) => c.label);
@@ -412,7 +422,8 @@ test('wants build and read back; the name is checked against the node it was fou
     lock: { on: true, afterMs: 300000, durationMs: 1200000, tablet: true },
     contain: { mode: 'folder', folderId: 'cf:abc', durationMs: 600000 },
     volmax: { max: 40, lockKeys: true },
-    dim: { pct: 30 }
+    dim: { pct: 30 },
+    fx: { off: true }
   };
   assert.deepEqual(Object.keys(samples).sort(), Object.keys(WANTS).sort(), 'a new want needs a sample here');
   for (const [n, x] of Object.entries(samples)) {
@@ -449,7 +460,9 @@ test('want values: releases are explicit, and junk never LOCKS', () => {
   assert.equal(rd('lock', { on: true, durationMs: 9e15 }).durationMs, 24 * 3600 * 1000, 'capped at a day');
   assert.equal(rd('lock', { on: true, afterMs: -5 }).afterMs, 0);
   assert.equal(rd('lock', null), null);
-  assert.deepEqual(rd('contain', { mode: 'sites' }), { mode: 'off' }, 'an unknown mode is a release, not a lock');
+  assert.equal(rd('contain', { mode: 'sites' }), null, 'an unknown mode is REFUSED: neither a lock nor a release (v1.3.2)');
+  assert.equal(rd('contain', { mode: undefined }), null, 'a missing mode is refused too, never read as "off"');
+  assert.deepEqual(rd('contain', { mode: 'off' }), { mode: 'off' }, 'the phone\'s release is still the one release');
   assert.equal(rd('contain', { mode: 'folder' }), null, 'a folder lock with no folder is refused');
   assert.deepEqual(rd('contain', { mode: 'app', folderId: 'x' }), { mode: 'app', folderId: null, durationMs: 0 });
   assert.deepEqual(rd('volmax', {}), { max: 100, lockKeys: false }, 'empty = no policy');
@@ -534,6 +547,9 @@ test('lockPlan: durations, not wall-clock times — and a window that already pa
 test('containPlan mirrors it for the app/folder lock', () => {
   const want = (x) => readWant('contain', makeWant('contain', x, { at: T0, from: DEV }));
   assert.deepEqual(containPlan(want({ mode: 'off' }), T0), { kind: 'clear' });
+  // the pure rule refuses a mode it does not know on its own (the catalog read refuses it first, so this is the second layer)
+  assert.deepEqual(containPlan({ at: T0, x: { mode: 'sites' } }, T0), { kind: 'bad' }, 'an unknown mode is refused, never a release (v1.3.2)');
+  assert.deepEqual(containPlan({ at: T0, x: { mode: undefined } }, T0), { kind: 'bad' });
   assert.deepEqual(containPlan(want({ mode: 'app', durationMs: 600000 }), T0 + 60000),
     { kind: 'set', mode: 'app', folderId: null, remainingMs: 540000, forever: false });
   assert.deepEqual(containPlan(want({ mode: 'folder', folderId: 'cf:1' }), T0 + 60000),
@@ -619,7 +635,7 @@ test('registry + status are read totally and clipped — they are drawn on the p
   assert.deepEqual(bare, {
     at: T0, fg: false, mode: 'sse', app: '', profile: null, view: '', folder: null, play: null,
     vol: null, volMax: 100, keys: false, dim: 0, batt: null, chg: false, lock: null, contain: null, kiosk: false,
-    peek: 'off', peekWhy: null, call: 'off', admin: false, loc: 'off', want: {}
+    peek: 'off', peekWhy: null, call: 'off', fx: null, screen: null, admin: false, loc: 'off', want: {}
   });
   // v1.3.0 — the call, the admin right and the location switch read as their safe answers
   assert.equal(readStatus({ v: 1, at: T0, call: 'capturing', admin: 1, loc: 'on' }).call, 'off', 'an unknown call word is no call');
@@ -1013,7 +1029,7 @@ test('commandGate: what may act on the screen the tablet is showing', () => {
   for (const t of ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'call']) {
     assert.equal(L.commandGate(t, parent), 'parent-screen', t);
   }
-  for (const t of ['ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'screen', 'locate']) {
+  for (const t of ['ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'screen', 'locate', 'look']) {
     assert.equal(L.commandGate(t, parent), null, t + ' does not move the screen');
   }
 
@@ -1035,6 +1051,16 @@ test('commandGate: what may act on the screen the tablet is showing', () => {
   }
   // outside a lock the sender changes nothing
   assert.equal(L.commandGate('call', { callerParent: false }), null);
+  // v1.3.2 — a look (the filter and the symbol avatar of a call's picture) is refused under EVERY lock, a parent's
+  // device included: it changes what the child's picture shows, and no sender is an exception to "respect every lock"
+  for (const lock of [{ locked: true }, { callLocked: true }, { locked: true, callerParent: true }, { callLocked: true, callerParent: true }]) {
+    assert.equal(L.commandGate('look', lock), 'locked', JSON.stringify(lock));
+  }
+  // …and outside a lock it answers to nothing: a setting, like rename, that moves no screen and needs no profile
+  assert.equal(L.commandGate('look', {}), null);
+  assert.equal(L.commandGate('look', { parentScreen: true }), null);
+  assert.equal(L.commandGate('look', { busy: true }), null);
+  assert.equal(L.commandGate('look', { hasProfile: false }), null);
   // …but silence, a message, finding the tablet and leaving the app are not an escape — nor is
   // a screen-off (it only darkens) or a location read (it changes nothing the child sees)
   for (const t of ['pause', 'stop', 'exit', 'say', 'media', 'ring', 'volume', 'refresh', 'ping', 'screen', 'locate']) {
@@ -1059,7 +1085,7 @@ test('commandGate: what may act on the screen the tablet is showing', () => {
   // own judgement (peeklogic.judgePeek) decides it. `call` (v1.3.0) IS behind the parent screen
   // and behind a lock (unless a parent's device sends it) or a busy card (calllogic.judgeRing decides the rest on the tablet), while
   // `screen` and `locate` answer to nothing on the screen: the tablet's own rules judge them.
-  const judged = { parent: ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'peek', 'call', 'screen', 'locate'] };
+  const judged = { parent: ['play', 'next', 'stop', 'home', 'profile', 'exit', 'resume', 'ping', 'pause', 'volume', 'ring', 'say', 'media', 'refresh', 'rename', 'peek', 'call', 'screen', 'locate', 'look'] };
   assert.deepEqual([...judged.parent].sort(), Object.keys(L.COMMANDS).sort(), 'a new command must be judged against a parent holding the tablet');
 
   // the answer a parent can act on first
@@ -1182,14 +1208,19 @@ test('wantText: a CONNECTED tablet that never acted on a request is said — "se
   const late = T0 + L.WANT_UNCONFIRMED_MS + 1;
   const NOT_CONFIRMED = { text: 'נשלח, אבל המכשיר לא אישר — שלחו שוב', kind: 'warn' };
   const SENT = { text: 'נשלח ✓', kind: 'ok' };
+  // v1.3.2 (review B5): a tablet that is away has not seen the request yet — the line says it waits for the tablet, not "sent ✓"
+  const AWAY = { text: 'נשלח — ימתין לחיבור המכשיר', kind: 'warn' };
   // its status was written well after our request, and names no answer to it
   assert.deepEqual(L.wantText({ sent, ack: null, online: true, statAt: late }), NOT_CONFIRMED);
   // …or names an answer to an OLDER request (somebody put an earlier one back over ours)
   assert.deepEqual(L.wantText({ sent, ack: { at: T0 - 5, st: 'applied' }, online: true, statAt: late }), NOT_CONFIRMED);
   // not yet late: the boundary itself still reads "sent"
   assert.deepEqual(L.wantText({ sent, ack: null, online: true, statAt: late - 1 }), SENT);
-  // a tablet that is away has simply not seen it yet — that is what a standing request is for
-  assert.deepEqual(L.wantText({ sent, ack: null, online: false, statAt: late }), SENT);
+  // a tablet that is away has simply not seen it yet: the line says it waits for the tablet, whether or not its status is old
+  assert.deepEqual(L.wantText({ sent, ack: null, online: false, statAt: late }), AWAY);
+  assert.deepEqual(L.wantText({ sent, ack: null, online: false, statAt: null }), AWAY);
+  // a tablet in the BACKGROUND keeps a fresh status (online is false because the app is not on the screen): still away
+  assert.deepEqual(L.wantText({ sent, ack: null, online: false, statAt: T0 + 1 }), AWAY);
   // an answer to OURS wins over all of it
   assert.deepEqual(L.wantText({ sent, ack: { at: T0, st: 'applied' }, online: true, statAt: late }), { text: 'בוצע ✓✓', kind: 'ok' });
   // only a literal true is "connected", and only a number is a time
@@ -1407,6 +1438,15 @@ test('statusChips: a playing video moves on between two reports, a paused one st
   assert.deepEqual(L.statusChips(playing, T0 - 5000), ['1:05 / 3:20']);
 });
 
+test('diagnoseLine (E2): a database that refuses the standing request names the rules, in words a parent can act on', () => {
+  // the denied answer has its own sentence (the rules must be pasted again); a generic label would not say what to do
+  const denied = L.diagnoseLine({ id: 'rules-fx', level: 'fail', detail: 'denied' });
+  assert.equal(denied.kind, 'err');
+  assert.ok(denied.text.includes('חוקי האבטחה לא מעודכנים'), 'the line does not name the outdated rules: ' + denied.text);
+  assert.ok(denied.text.includes('firebase/database.rules.json'), 'the line does not name the file to paste');
+  assert.equal(L.diagnoseLine({ id: 'rules-fx', level: 'warn', detail: 'denied' }).kind, 'warn', 'a denied warning is a warning');
+});
+
 test('diagnoseLine: an OPEN database is said as the emergency it is', () => {
   assert.equal(L.diagnoseLine({ id: 'config', level: 'ok', detail: '' }).kind, 'ok');
   assert.ok(L.diagnoseLine({ id: 'route', level: 'ok', detail: 'override' }).text.includes('מסלול חלופי'));
@@ -1428,6 +1468,27 @@ test('diagnoseLine: an OPEN database is said as the emergency it is', () => {
   // an id this build does not know is shown as it is (clipped), never dropped silently
   assert.ok(L.diagnoseLine({ id: 'new-check', level: 'warn', detail: '' }).text.includes('new-check'));
   for (const junk of [null, undefined, {}, { id: 7 }, 'x']) assert.deepEqual(L.diagnoseLine(junk), { text: '', kind: '' });
+});
+
+test('diagnoseLine (S1b/S6/S9): a skipped rules group says why; the route is information; no detail that is not a fixed code reaches the line', () => {
+  // S1b: the rules group after a clock that could not be measured
+  const skipped = L.diagnoseLine({ id: 'rules', level: 'skip', detail: 'clock' });
+  assert.equal(skipped.text, '➖ חוקי האבטחה — לא נבדקו: מדידת השעון נכשלה');
+  assert.equal(skipped.kind, '');
+  // S9: the route row is how writes travel, not a check: never a tick, never "not checked"
+  assert.equal(L.diagnoseLine({ id: 'route', level: 'skip', detail: 'native' }).text, 'ℹ️ אופן הכתיבה');
+  assert.equal(L.diagnoseLine({ id: 'route', level: 'skip', detail: 'override' }).text, 'ℹ️ אופן הכתיבה (מסלול חלופי)');
+  // S6: a free-text detail (here a URL with a token in it) is left out; the label and the level stay
+  const leak = L.diagnoseLine({ id: 'clock', level: 'fail', detail: 'https://db.example/secret?token=abc123' });
+  assert.equal(leak.text, '❌ שעון השרת');
+  assert.equal(leak.kind, 'err');
+  assert.equal(L.diagnoseLine({ id: 'roundtrip', level: 'fail', detail: 'a raw network message' }).text, '❌ כתיבה וקריאה מוצפנות');
+  // the fixed codes keep their reason; an HTTP status keeps its own shape, and only a plausible one
+  assert.equal(L.diagnoseLine({ id: 'clock', level: 'fail', detail: 'timeout' }).text, '❌ שעון השרת — פסק הזמן');
+  assert.equal(L.diagnoseLine({ id: 'clock', level: 'fail', detail: 'denied' }).text, '❌ שעון השרת — אין הרשאה');
+  assert.equal(L.diagnoseLine({ id: 'clock', level: 'fail', detail: 'HTTP 503' }).text, '❌ שעון השרת — HTTP 503');
+  assert.equal(L.diagnoseLine({ id: 'clock', level: 'fail', detail: 'HTTP 999x' }).text, '❌ שעון השרת');
+  assert.equal(L.diagnoseLine({ id: 'clock', level: 'warn', detail: 'network' }).kind, 'warn');
 });
 
 test('auditLine: who asked what of whom, and how it ended', () => {
@@ -1477,6 +1538,11 @@ test('rotate / disable / url results: a change that has not reached the backup i
   assert.equal(foreign.kind, 'warn');
   assert.match(foreign.text, /חשבון Google אחר/, 'the account, not the switch, is why nothing was turned off');
   assert.notEqual(foreign.text, L.disableResultText({ ok: false }).text, 'the cause is not the generic refusal');
+  // v1.3.2: switching ON over the same key says the same cause, and not the generic "try again" (remotehost.enableRemote)
+  const foreignOn = L.enableResultText({ ok: false, reason: 'account' });
+  assert.equal(foreignOn.kind, 'warn');
+  assert.match(foreignOn.text, /חשבון Google אחר/);
+  assert.notEqual(foreignOn.text, L.enableResultText({ ok: false }).text);
   // …and an account that cannot be named asks for the connection, the same remedy as switching on
   const unnamed = L.disableResultText({ ok: false, reason: 'retry' });
   assert.equal(unnamed.kind, 'err');
@@ -1499,11 +1565,28 @@ test('rotate / disable / url results: a change that has not reached the backup i
   assert.equal(L.urlResultText('x').kind, 'err');
 });
 
+test('B6: a standing request the tablet holds for its screen is said so, never "send again"; every other line is unchanged', () => {
+  const sent = { at: 1000, state: 'sent' };
+  const late = 1000 + 16000; // past the 15 s window the tablet has to confirm in
+  assert.deepEqual(L.wantText({ sent, ack: null, online: true, statAt: late, screenWait: true }), { text: 'נשלח — המכשיר ימתין להדלקת המסך', kind: 'warn' });
+  assert.deepEqual(L.wantText({ sent, ack: null, online: true, statAt: late, screenWait: false }), { text: 'נשלח, אבל המכשיר לא אישר — שלחו שוב', kind: 'warn' });
+  assert.deepEqual(L.wantText({ sent, ack: null, online: true, statAt: late }), { text: 'נשלח, אבל המכשיר לא אישר — שלחו שוב', kind: 'warn' }, 'a tablet with no screen word keeps the old line');
+  assert.deepEqual(L.wantText({ sent, ack: null, online: true, statAt: 1500, screenWait: true }), { text: 'נשלח ✓', kind: 'ok' }, 'inside the window it is simply sent');
+});
+
+test('B5: an OFF that no phone set (the boot read of the switch failed) gets its own sentence, never the "sent from afar" one', () => {
+  assert.equal(L.localHeldText(['fx-unread']), 'האפקטים בשיחות כבויים כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו');
+  assert.equal(L.localHeldText(['fx']), 'הופעלו מרחוק במכשיר הזה: כיבוי האפקטים בשיחות', 'a phone\'s OFF keeps its own words');
+  assert.equal(L.localHeldText(['lock', 'fx-unread']), 'הופעלו מרחוק במכשיר הזה: נעילת מנוחה. האפקטים בשיחות כבויים כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו');
+  assert.ok(!L.localHeldText(['fx-unread']).includes('הופעלו מרחוק'), 'nobody sent it: the sentence never says it was');
+});
+
 test('localHeldText: names what a phone left on here, and is silent when nothing is', () => {
   assert.equal(L.localHeldText([]), '');
   assert.equal(L.localHeldText(null), '');
   assert.equal(L.localHeldText('lock'), '');
   assert.equal(L.localHeldText(['lock']), 'הופעלו מרחוק במכשיר הזה: נעילת מנוחה');
+  assert.equal(L.localHeldText(['fx']), 'הופעלו מרחוק במכשיר הזה: כיבוי האפקטים בשיחות', 'A1: the call-effects switch is released from this device too');
   assert.equal(L.localHeldText(['lock', 'volume', 'dim']), 'הופעלו מרחוק במכשיר הזה: נעילת מנוחה · הגבלת עוצמת שמע · עמעום מסך');
   // junk and repeats never grow the sentence
   assert.equal(L.localHeldText(['dim', 'nope', 7, 'dim', 'constructor']), 'הופעלו מרחוק במכשיר הזה: עמעום מסך');

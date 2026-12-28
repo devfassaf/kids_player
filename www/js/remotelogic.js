@@ -345,6 +345,9 @@ export const COMMANDS = Object.freeze({
   // ring nobody answered. The media never travels as a command: it is negotiated in sealed
   // sig/<session> nodes, and a lens opens only after a tap on EACH side. dedup 0: every ring is
   // its own call — a second press is never joined to the first.
+  // v1.3.2 (docs/REMOTE_CONTROL.md §14.4): `mute` is a PARENT's mute of a device in the call (there is no unmute
+  // on the wire: a child unmutes by a tap on the device itself). A `ring` may carry `room`, the session of the
+  // group's first call (a ring without one is a call of its own: room = session). Agrees with calllogic.readCallValue.
   call: {
     ttl: 30000, dedup: 0, label: 'שיחת וידאו',
     read: (x) => {
@@ -352,8 +355,25 @@ export const COMMANDS = Object.freeze({
       const session = isObj(x) && typeof x.session === 'string' ? x.session : '';
       if (!/^s[0-9a-z]{19}$/.test(session)) return { ok: false };
       if (action === 'cancel') return { ok: true, value: { action: 'cancel', session } };
-      if (action === 'ring') return { ok: true, value: { action: 'ring', session, name: clipText(x.name, 40) } };
+      if (action === 'mute') return { ok: true, value: { action: 'mute', session } };
+      if (action === 'ring') {
+        const room = isObj(x) && x.room !== undefined ? x.room : null;
+        if (room !== null && (typeof room !== 'string' || !/^s[0-9a-z]{19}$/.test(room))) return { ok: false };
+        return { ok: true, value: { action: 'ring', session, name: clipText(x.name, 40), room: room === null ? session : room } };
+      }
       return { ok: false };
+    }
+  },
+  // v1.3.2: a parent changes the picture of a child's call on THIS device — its filter or its symbol avatar. The
+  // value's names are checked by callfx.readLookValue (the tables are there); this entry checks the shape only,
+  // since this file imports nothing. Refused under ANY lock (commandGate). Persisted on the device.
+  look: {
+    ttl: 30000, dedup: 0, label: 'מראה השיחה',
+    read: (x) => {
+      const what = isObj(x) ? x.what : null;
+      const id = isObj(x) && typeof x.id === 'string' ? x.id : '';
+      if ((what !== 'filter' && what !== 'avatar') || !/^[a-z]{2,12}$/.test(id)) return { ok: false };
+      return { ok: true, value: { what, id } };
     }
   },
   // The parent's remote SCREEN-OFF (§14.3): the tablet's device-admin right, which a person must
@@ -387,13 +407,22 @@ export function isCommandType(t) {
 export const SILENT_VERBS = Object.freeze(['volume', 'screen', 'volmax', 'dim']);
 
 /**
+ * A call's CANCEL is silent too (v1.3.2, REMOTE_CONTROL.md §14.5): it names no verb of its own and only ends a ring that is
+ * already sounding, and a cancel that woke the tablet would contradict "a cancel never wakes anyone". Only the shape
+ * `{ action: 'cancel' }` of the `call` verb is silent: a ring, a mute, or junk is not.
+ */
+export function isSilentCallCancel(type, value) {
+  return type === 'call' && isObj(value) && value.action === 'cancel';
+}
+
+/**
  * → 'run' (now) | 'wait' (the app must come to the screen first; the command stays in the
  * mailbox until then). Total: only an explicit `screenOn: false` makes anything wait — an
  * unknown screen state is "on", the fail direction that keeps a parent's button live.
  */
-export function screenPlan({ type, screenOn } = {}) {
+export function screenPlan({ type, value, screenOn } = {}) {
   if (screenOn !== false) return 'run';
-  return SILENT_VERBS.includes(type) ? 'run' : 'wait';
+  return SILENT_VERBS.includes(type) || isSilentCallCancel(type, value) ? 'run' : 'wait';
 }
 
 /**
@@ -446,7 +475,10 @@ export const WANTS = Object.freeze({
     label: 'נעילה לאפליקציה, לתיקייה או לאתר',
     read: (x) => {
       if (!isObj(x)) return { ok: false };
-      if (x.mode !== 'app' && x.mode !== 'folder' && x.mode !== 'site') return { ok: true, value: { mode: 'off' } };
+      // the ONE release is {mode:'off'} (the phone's 🔓). Any other mode this build cannot read is REFUSED, never read as "off":
+      // a request it cannot read must not take a lock away (v1.3.2 — what could not be read is never taken for empty)
+      if (x.mode === 'off') return { ok: true, value: { mode: 'off' } };
+      if (x.mode !== 'app' && x.mode !== 'folder' && x.mode !== 'site') return { ok: false };
       const folderId = typeof x.folderId === 'string' ? x.folderId.trim() : '';
       // a folder lock with no folder is not a lock (the evalContainment rule) — refuse it
       // here rather than hand the tablet something it would read as "off"
@@ -483,6 +515,16 @@ export const WANTS = Object.freeze({
     // 0 = off (follow the system). DIM_MIN_PCT..100 = the app window's brightness — a
     // request below the floor is RAISED to it here, before any app code sees it
     read: (x) => (isObj(x) ? { ok: true, value: { pct: dimLevel(x.pct) } } : { ok: false })
+  },
+  // THE CALL-EFFECTS SWITCH of the device (v1.3.2, docs/REMOTE_CONTROL.md §14.4b): `{off: true}` turns every picture effect
+  // and every reaction of a call OFF on this device, kept there, and `{off: false}` turns them back on. EXACTLY that shape:
+  // a value with any other key, or a non-boolean `off`, is refused here and never reaches the tablet — a value the tablet
+  // cannot read is never taken for "on" or "off".
+  fx: {
+    label: 'אפקטים בשיחות',
+    read: (x) => (isObj(x) && Object.keys(x).length === 1 && typeof x.off === 'boolean'
+      ? { ok: true, value: { off: x.off } }
+      : { ok: false })
   }
 });
 
@@ -603,6 +645,11 @@ export const ACK_CODES = Object.freeze({
   'no-site': 'האתר לא ברשימה המאושרת של הפרופיל במכשיר',
   // a PAGE lock (v1.3.0): the child is not on a page of the chosen site when the lock arrives
   'no-page': 'הילד לא נמצא עכשיו בדף של האתר הזה במכשיר',
+  // a LOOK sent while the device's call effects are OFF (WANTS.fx, v1.3.2): the choice is not applied here, and the
+  // parent is told why — never a success over a picture that stays plain
+  'fx-off': 'האפקטים כבויים במכשיר הזה לפי בחירת ההורה',
+  // the same OFF when no parent chose it (the boot read of the switch failed): its own sentence, never "by the parent's choice"
+  'fx-unread': 'האפקטים כבויים במכשיר הזה כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו',
   native: 'לא נתמך במכשיר הזה',
   // the overt peek (v1.3.0): every refusal the tablet can give a start, in the order it judges
   'not-armed': 'ההצצה לא מאושרת במכשיר — ההורים צריכים להפעיל אותה בטאבלט עם קוד ההורים',
@@ -617,9 +664,17 @@ export const ACK_CODES = Object.freeze({
   stopped: 'ההצצה נעצרה לפני שהתחילה',
   // the live call (v1.3.0): the calls' own refusals, in the order the tablet judges a ring
   // (calllogic.judgeRing / judgeCancel). `native` and `not-foreground` are shared above.
+  // v1.3.2: a ring the callee refused under its profile's switch (the same sentence as a decline)
+  'video-off': 'השיחה נדחתה',
   'call-off': 'השיחות כבויות במכשיר הזה — ההורים מדליקים אותן במסך ההורים',
   'call-busy': 'המכשיר בשיחה או בהצצה כרגע — נסו שוב בעוד רגע',
   'no-ring': 'אין צלצול פעיל במכשיר לבטל',
+  // v1.3.2: the group call (up to 4 devices) and the parent's mute. `room-full` is the joining device's own refusal
+  // when its call already has 4 devices; `no-call` a mute sent to a device that is not in that call; `parent-only` a
+  // mute that did not come from a parent's device.
+  'room-full': 'החדר מלא — בשיחה יכולים להיות עד 4 מכשירים',
+  'no-call': 'המכשיר לא נמצא בשיחה הזאת',
+  'parent-only': 'השתקה מרחוק אפשרית רק ממכשיר של הורה',
   // a recorded message (the `media` command): why the tablet did not show it
   'no-drive': 'המכשיר לא מחובר ל-Drive של המשפחה',
   'no-file': 'ההקלטה לא נמצאה ב-Drive של המשפחה',
@@ -748,13 +803,95 @@ const STARTS_VIDEO = Object.freeze(['play', 'resume', 'next']);
 const CHANGES_CONTENT = Object.freeze([...STARTS_VIDEO, 'home', 'profile', 'call']);
 const NEEDS_PROFILE = Object.freeze(['play', 'pause', 'resume', 'next', 'stop', 'home', 'refresh']);
 
-export function commandGate(type, { parentScreen = false, locked = false, hasProfile = true, busy = false, callerParent = false } = {}) {
+export function commandGate(type, { parentScreen = false, locked = false, hasProfile = true, busy = false, callerParent = false, callLocked = false } = {}) {
   if (!isCommandType(type)) return 'unsupported';
   if (parentScreen === true && (MOVES_SCREEN.includes(type) || STARTS_VIDEO.includes(type))) return 'parent-screen';
   if (busy === true && CHANGES_CONTENT.includes(type)) return 'busy';
   if (locked === true && CHANGES_CONTENT.includes(type) && !(type === 'call' && callerParent === true)) return 'locked';
+  // v1.3.2: the call's own lock check over EVERY lock the tablet is under (the rest break, a phone's lock, a folder or
+  // site lock: the windows of callLockWindows). A call from a device that is not a parent's is refused under any of them.
+  if (callLocked === true && type === 'call' && callerParent !== true) return 'locked';
+  // v1.3.2: a look (the call's filter or avatar) is refused under ANY lock, a parent's included: it is a change of
+  // what the child's picture shows, and "respect every lock" is the rule, not a parent's exception.
+  if ((locked === true || callLocked === true) && type === 'look') return 'locked';
   if (hasProfile !== true && NEEDS_PROFILE.includes(type)) return 'no-profile';
   return null;
+}
+
+/**
+ * The call's LOCK WINDOWS (v1.3.2, docs/REMOTE_CONTROL.md §14.5). The tablet keeps the instants it is locked as
+ * [from, until) pairs of absolute ms in its native store, so the native ring can refuse a call from a device that
+ * is not a parent's WITHOUT the app open. FOREVER is the largest integer that JSON and Java both read exactly: a
+ * lock that holds until released is a window that never ends.
+ */
+export const CALL_LOCK_FOREVER = Number.MAX_SAFE_INTEGER;
+
+// One window as a [from, until) pair, or null: both numbers, finite, from >= 0 and until after from.
+function callLockPair(w) {
+  if (!isObj(w)) return null;
+  const { from, until } = w;
+  if (!Number.isFinite(from) || !Number.isFinite(until) || from < 0 || until <= from) return null;
+  return [from, until];
+}
+
+/**
+ * PURE: the windows a call's ring must respect, from the tablet's three lock sources (`scheduled` the rest break,
+ * `remote` a phone's standing lock, `contain` a folder, sites or site lock), each `{from, until}` or absent. A window
+ * that is over at `now` is dropped, and so is one that is empty or backwards. -> [[from, until], …]
+ */
+export function callLockWindows(sources, now = Date.now()) {
+  const s = isObj(sources) ? sources : {};
+  const out = [];
+  for (const key of ['scheduled', 'remote', 'contain']) {
+    // a source is one window, or a LIST of them (v1.3.2 review B1: with no profile chosen, every profile's rest break and containment)
+    const list = Array.isArray(s[key]) ? s[key] : [s[key]];
+    for (const w of list) {
+      const pair = callLockPair(w);
+      if (pair && pair[1] > now) out.push(pair);
+    }
+  }
+  return out;
+}
+
+/** PURE: does a window list hold `now`? [from, until): `from` is inside, `until` is outside. Junk holds nothing. */
+export function callLockedAt(windows, now) {
+  if (!Array.isArray(windows) || !Number.isFinite(now)) return false;
+  return windows.some((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])
+    && p[0] <= now && now < p[1]);
+}
+
+/**
+ * PURE (v1.3.2, decision 2): is this tablet RESTING at `now` — its phone's standing lock, or its profile's rest break,
+ * HOLDING then? The rest edge (app.js pushCallLock) reads this and nothing softer: a break still COUNTING DOWN, or a lock
+ * that has not begun, is not a rest yet. The native ring's windows keep the predicted ones (callLockWindows); the edge must
+ * not, or a call that is up when a countdown is armed would end at the arming, and a call started during the countdown
+ * would never end at the break.
+ */
+export function restingNow({ remote = null, scheduled = null } = {}, now = Date.now()) {
+  return callLockedAt(callLockWindows({ remote, scheduled }, now), now);
+}
+
+/**
+ * PURE (v1.3.2, review findings 5–6): does a REFUSED call end this device's native ring? CallRingService has no session id,
+ * so the stop is the device's own: a refusal ends the ring a wake may have started ("a refused call ends it", CLAUDE.md).
+ * Two refusals do not: 'not-foreground' — the app is not on the screen, so the native ring IS the ring, and the caller's
+ * own wake asks again; and 'locked' — a non-parent's call under a lock never rang natively (CallRingService refused it
+ * silently), so a stop would silence a parent's ring. Anything that is not a refusal code ends nothing.
+ */
+export function refusalEndsNativeRing(code) {
+  return typeof code === 'string' && code !== '' && code !== 'ok' && code !== 'not-foreground' && code !== 'locked';
+}
+
+/**
+ * PURE: the window a phone's standing lock holds, from the tablet's own record `{startAt, until, tablet}` (app.js
+ * `remote:lock`). `until` 0 is until released and reads as the forever end. Off, expired or junk → null; a lock
+ * that has not begun yet keeps its start.
+ */
+export function remoteLockWindow(lock, now = Date.now()) {
+  const ev = evalRemoteLock(lock, now);
+  if (ev.phase === 'off') return null; // evalRemoteLock reports an expired lock as 'off' too
+  const until = Number(lock.until);
+  return { from: Number(lock.startAt), until: until === 0 ? CALL_LOCK_FOREVER : until };
 }
 
 /**
@@ -910,6 +1047,12 @@ export function readStatus(o) {
     // unrecognised value reads as the safe answer: no call, no admin right, no location switch.
     // The call word: 'on' (calls switched on here, idle), 'ringing', 'live', or 'off' (the parent's switch).
     call: o.call === 'on' || o.call === 'ringing' || o.call === 'live' ? o.call : 'off',
+    // v1.3.2 — the call-effects switch of THIS device (WANTS.fx): 'on' or 'off'. Anything else — an older tablet that
+    // reports nothing — is null: the phone then shows the switch unchecked and disabled, with the note that the device has not reported yet (fxSwitchView).
+    fx: o.fx === 'on' || o.fx === 'off' ? o.fx : null,
+    // v1.3.2 (review B6): the tablet's screen as it reports it — true, false, or null for a tablet that says nothing
+    // (an older build). Only an explicit false can make a request wait (remote.js wantInfo → screenWait); null never does.
+    screen: o.screen === true ? true : o.screen === false ? false : null,
     admin: o.admin === true,
     loc: o.loc === 'armed' ? 'armed' : 'off',
     want
@@ -1150,7 +1293,10 @@ export function lockPlan(want, serverNow) {
 /** Resolve a `contain` want the same way. → clear | expired | set{mode, folderId, remainingMs, forever} */
 export function containPlan(want, serverNow) {
   if (!want || !isObj(want.x)) return { kind: 'bad' };
-  if (want.x.mode !== 'app' && want.x.mode !== 'folder' && want.x.mode !== 'site') return { kind: 'clear' };
+  // the one release is 'off'; a mode this build does not know is REFUSED by this rule too, never read as a release (v1.3.2).
+  // The catalog read refuses it first (readWant), so the engine never gets here with one — this line holds on its own.
+  if (want.x.mode === 'off') return { kind: 'clear' };
+  if (want.x.mode !== 'app' && want.x.mode !== 'folder' && want.x.mode !== 'site') return { kind: 'bad' };
   const now = Number(serverNow);
   if (!Number.isFinite(now)) return { kind: 'bad' };
   const forever = !(want.x.durationMs > 0);
@@ -1313,8 +1459,24 @@ export const CALLS_FROM = '1.3.0';
 export const SCREEN_FROM = '1.3.0';
 export const LOCATE_FROM = '1.3.0';
 export function callsSupported(appVersion) { return versionAtLeast(appVersion, CALLS_FROM); }
+
+/**
+ * The kind of wake a command needs before it can reach a tablet (v1.3.2, §14.3): 'call' for a RING — the
+ * relay's {c:'call'} request, which makes the tablet's own call ring sound (CallRingService) instead of the plain
+ * notification — and null for everything else. A call's cancel is null too: remotehost decides that a cancel
+ * needs no wake at all. Total.
+ */
+export function callWakeKind(type, value) {
+  return type === 'call' && isObj(value) && value.action === 'ring' ? 'call' : null;
+}
 export function screenSupported(appVersion) { return versionAtLeast(appVersion, SCREEN_FROM); }
 export function locateSupported(appVersion) { return versionAtLeast(appVersion, LOCATE_FROM); }
+
+/** The first app version whose tablet holds the call-effects switch (WANTS.fx, REMOTE_CONTROL.md §14.4b). The release
+ *  number is the user's to confirm: package.json stays 1.3.1 in this tree, so a 1.3.1 build — a -dev one included — is
+ *  older than this and is NOT offered the switch. An unknown version is not offered it either. */
+export const FX_FROM = '1.3.2';
+export function fxSupported(appVersion) { return versionAtLeast(appVersion, FX_FROM); }
 
 /** Is `appVersion` (x.y.z) at least `minVersion`? A version that cannot be read is at least nothing. */
 function versionAtLeast(appVersion, minVersion) {
@@ -1856,8 +2018,13 @@ export function wantText(info) {
     // "Sent ✓" would be a lie that lasts for ever; the parent is told to press again.
     const statAt = Number(info.statAt);
     if (info.online === true && Number.isFinite(statAt) && statAt - s.at > WANT_UNCONFIRMED_MS) {
+      // v1.3.2 (review B6): a request the tablet holds until its screen comes on (screenWait, remote.js wantInfo) is not refused and
+      // not lost — "send again" would be wrong, so the line says what the tablet is waiting for
+      if (info.screenWait === true) return line('נשלח — המכשיר ימתין להדלקת המסך', 'warn');
       return line('נשלח, אבל המכשיר לא אישר — שלחו שוב', 'warn');
     }
+    // v1.3.2 (review B5): a tablet that is away has not seen the request YET — the line says it waits for the tablet, not "sent ✓"
+    if (info.online === false) return line('נשלח — ימתין לחיבור המכשיר', 'warn');
     return line('נשלח ✓', 'ok');
   }
   if (ack.at > s.at) return line('הוחלף בבקשה חדשה יותר');
@@ -1866,6 +2033,40 @@ export function wantText(info) {
   // announcing nor a failure of the request
   if (isWantEnding(ack.st)) return line(WANT_ENDINGS[ack.st]);
   return line(refusalText(ack.st), 'warn');
+}
+
+/**
+ * A desired state that is still PENDING: sent (or queued, or on its way) and not answered by the tablet for that stamp.
+ * The card disables its switch while this holds, so a parent cannot press it again on top of a request that has not been
+ * judged yet. The WANT_UNCONFIRMED_MS window is read from the TABLET'S own status stamp (statAt), and only while the tablet
+ * is online: once the tablet has reported a status more than that long after the send, the request is no longer pending,
+ * the line says the device did not confirm, and the switch is pressable again to send it once more. While the tablet is
+ * offline the request stays pending until it is answered. Total.
+ */
+export function wantPending(info) {
+  const s = isObj(info) ? info.sent : null;
+  if (!isObj(s) || !(s.state === 'sending' || s.state === 'queued' || s.state === 'sent')) return false;
+  const ack = isObj(info.ack) ? info.ack : null;
+  if (ack && ack.at >= s.at) return false;
+  const statAt = Number(info.statAt);
+  if (info.online === true && Number.isFinite(statAt) && statAt - s.at > WANT_UNCONFIRMED_MS) return false;
+  return true;
+}
+
+/** The phone's call-effects switch (v1.3.2, WANTS.fx): what the card shows, and whether it can be pressed. The switch shows
+ *  the TABLET'S reported state (status.fx), never the request: while a request is on its way it is disabled, and it stays
+ *  disabled until the tablet has reported a state at all. A tablet below FX_FROM does not get the switch (a note says why). */
+export function fxSwitchView(input) {
+  const { app, online, stat, pending } = isObj(input) ? input : {};
+  if (!fxSupported(app)) {
+    return { show: false, checked: false, disabled: true, note: 'אפקטים בשיחות דורשים שהמכשיר יעודכן לגרסה 1.3.2 לפחות. בגרסה הישנה אי אפשר לכבות אותם מכאן.' };
+  }
+  const reported = isObj(stat) ? stat.fx : null;
+  const known = reported === 'on' || reported === 'off';
+  let note = null;
+  if (online !== true) note = 'המכשיר לא מחובר — אי אפשר לשנות את האפקטים כרגע.';
+  else if (!known) note = 'מצב האפקטים במכשיר עוד לא התקבל.';
+  return { show: true, checked: reported === 'on', disabled: online !== true || !known || pending === true, note };
 }
 
 /** This device's own connection, from engine.state(). */
@@ -1912,6 +2113,8 @@ export function enableResultText(r) {
   // v1.3.1 (review item 12): the key is there but the family's backup does not hold it under this account yet
   if (r.reason === 'unproven') return line('השליטה מרחוק לא הופעלה: המפתח עדיין לא אומת מול הגיבוי ב-Google Drive. נסו שוב כשהחיבור לאינטרנט יציב.', 'err');
   if (r.reason === 'nocrypto') return line(SEND_ERRORS.nocrypto, 'err');
+  // a key bound to ANOTHER Google account is not enabled over from here (remotehost.enableRemote writes nothing): the switch-off sentence
+  if (r.reason === 'account') return line('השליטה מרחוק במכשיר הזה קשורה לחשבון Google אחר, ולכן לא הופעלה מכאן. שום דבר לא השתנה במכשירי המשפחה הנוכחית.', 'warn');
   return line('ההפעלה נכשלה — נסו שוב', 'err');
 }
 
@@ -1960,15 +2163,24 @@ export function urlResultText(r) {
     : line('הכתובת נשמרה במכשיר הזה. כדי שתגיע לשאר המכשירים צריך גיבוי פעיל ל-Google Drive', 'warn');
 }
 
-const HELD_WORDS = Object.freeze({ lock: 'נעילת מנוחה', volume: 'הגבלת עוצמת שמע', dim: 'עמעום מסך' });
+// v1.3.2 (A1): the call-effects switch is a restriction set from afar too, so this device's release-all button names it
+const HELD_WORDS = Object.freeze({ lock: 'נעילת מנוחה', volume: 'הגבלת עוצמת שמע', dim: 'עמעום מסך', fx: 'כיבוי האפקטים בשיחות' });
 
 /**
  * What a remote parent left switched on ON THIS DEVICE (app.remoteLocalRestrictions) — the
  * sentence above the "release everything here" button. '' when nothing is held.
  */
+// v1.3.2 (A2): an OFF that no parent chose (the boot read of the switch failed) is held on this tablet, and was NOT set from afar,
+// so it has its own sentence and is never worded as "turned on remotely"
+const UNREAD_HELD = 'האפקטים בשיחות כבויים כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו';
+
 export function localHeldText(list) {
-  const words = (Array.isArray(list) ? list : []).filter((k) => typeof k === 'string' && hasOwn(HELD_WORDS, k)).map((k) => HELD_WORDS[k]);
-  return words.length ? 'הופעלו מרחוק במכשיר הזה: ' + [...new Set(words)].join(' · ') : '';
+  const items = Array.isArray(list) ? list : [];
+  const words = items.filter((k) => typeof k === 'string' && hasOwn(HELD_WORDS, k)).map((k) => HELD_WORDS[k]);
+  const parts = [];
+  if (words.length) parts.push('הופעלו מרחוק במכשיר הזה: ' + [...new Set(words)].join(' · '));
+  if (items.includes('fx-unread')) parts.push(UNREAD_HELD);
+  return parts.join('. ');
 }
 
 /**
@@ -2036,10 +2248,12 @@ const DIAG_LABELS = Object.freeze({
   key: 'מפתח המשפחה',
   clock: 'שעון השרת',
   roundtrip: 'כתיבה וקריאה מוצפנות',
+  rules: 'חוקי האבטחה',
   'rules-write': 'כתיבה מחוץ לתיבת המשפחה חסומה',
   'rules-read': 'קריאה של כל מסד הנתונים חסומה',
   'rules-shape': 'מבנה הנתונים נאכף',
   'rules-keys': 'שמות הצמתים נאכפים',
+  'rules-fx': 'אפקטים בשיחות מותרים בחוקים',
   'rules-clock': 'זיוף שעון חסום',
   stream: 'ערוץ עדכונים חי',
   route: 'אופן הכתיבה'
@@ -2053,20 +2267,56 @@ const DIAG_OPEN = Object.freeze({
   'rules-clock': 'חוקי האבטחה לא מעודכנים — הדביקו מחדש את firebase/database.rules.json'
 });
 
+/** The rows whose refusal means the rules do not yet admit a name this app needs (detail 'denied', v1.3.2). */
+const DIAG_DENIED = Object.freeze({
+  'rules-fx': 'חוקי האבטחה לא מעודכנים — אפקטים בשיחות לא יישלחו. הדביקו מחדש את firebase/database.rules.json'
+});
+
+/**
+ * The fixed reasons a row's detail may stand for when the row has no sentence of its own. The engine sets only these
+ * codes, or an HTTP status; any other detail is left out of the line, so no free text can reach the screen or the report.
+ */
+const DIAG_DETAIL = Object.freeze({
+  denied: 'אין הרשאה',
+  unconfigured: 'הכתובת לא הוגדרה',
+  network: 'אין חיבור לרשת',
+  timeout: 'פסק הזמן',
+  overflow: 'התשובה גדולה מדי',
+  parse: 'התשובה לא מובנת',
+  http: 'השרת החזיר שגיאה',
+  bad: 'הבקשה נדחתה',
+  error: 'שגיאה'
+});
+
+/** The reason of a skipped row, by the engine's code: the rules group that could not run after a failed clock. */
+const DIAG_SKIP = Object.freeze({
+  clock: 'לא נבדקו: מדידת השעון נכשלה'
+});
+
+/** The text of a row's detail: a fixed code's reason, or an HTTP status in its own shape; anything else is ''. */
+function diagDetailText(detail) {
+  if (hasOwn(DIAG_DETAIL, detail)) return DIAG_DETAIL[detail];
+  return /^HTTP [1-5]\d\d$/.test(detail) ? detail : '';
+}
+
 /** One row of the self-check (engine.diagnose) as the parent reads it. */
 export function diagnoseLine(row) {
   if (!isObj(row) || typeof row.id !== 'string') return line();
   const label = hasOwn(DIAG_LABELS, row.id) ? DIAG_LABELS[row.id] : row.id.slice(0, 30);
-  const detail = typeof row.detail === 'string' ? row.detail.slice(0, 80) : '';
-  if (row.level === 'ok') {
-    return line('✅ ' + label + (row.id === 'route' && detail === 'override' ? ' (מסלול חלופי)' : ''), 'ok');
+  const detail = typeof row.detail === 'string' ? row.detail : '';
+  // how the writes travel is information, not a check: never a ✅ and never "not checked"
+  if (row.id === 'route') return line('ℹ️ ' + label + (detail === 'override' ? ' (מסלול חלופי)' : ''));
+  if (row.level === 'ok') return line('✅ ' + label, 'ok');
+  if (row.level === 'skip') return line('➖ ' + label + ' — ' + (hasOwn(DIAG_SKIP, detail) ? DIAG_SKIP[detail] : 'לא נבדק כאן'));
+  if (detail === 'denied' && hasOwn(DIAG_DENIED, row.id)) {
+    return line((row.level === 'fail' ? '❌ ' : '⚠️ ') + DIAG_DENIED[row.id], row.level === 'fail' ? 'err' : 'warn');
   }
-  if (row.level === 'skip') return line('➖ ' + label + ' — לא נבדק כאן');
   if (detail === 'open' && hasOwn(DIAG_OPEN, row.id)) {
     return line((row.level === 'fail' ? '❌ ' : '⚠️ ') + DIAG_OPEN[row.id], row.level === 'fail' ? 'err' : 'warn');
   }
   if (row.id === 'stream') return line('⚠️ ' + label + ' — פועל במצב גיבוי (עדכון כל כמה שניות)', 'warn');
-  return line((row.level === 'fail' ? '❌ ' : '⚠️ ') + label + (detail ? ' — ' + detail : ''), row.level === 'fail' ? 'err' : 'warn');
+  const why = diagDetailText(detail);
+  return line((row.level === 'fail' ? '❌ ' : '⚠️ ') + label + (why ? ' — ' + why : ''), row.level === 'fail' ? 'err' : 'warn');
 }
 
 /** One row of the activity log: who asked what of whom, and how it ended. */

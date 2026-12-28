@@ -48,6 +48,19 @@ export async function getProfiles() {
   if (!raw) return [];
   try { const a = JSON.parse(raw); return Array.isArray(a) ? a : []; } catch { return []; }
 }
+
+/**
+ * The profile list, STRICTLY (v1.3.2 review, a138 B8): a list that is stored and cannot be read REJECTS, where getProfiles answers []
+ * ("no profile"). The calls switch reads the picker's list through this, so an unreadable list answers OFF — the "no child profile"
+ * answer of videoCallsAllowed([]) is for a list that IS read and empty, never for one that could not be.
+ */
+export async function getProfilesStrict() {
+  const raw = await prefGet(K_PROFILES);
+  if (!raw) return [];
+  const a = JSON.parse(raw);
+  if (!Array.isArray(a)) throw new Error('profiles-unreadable');
+  return a;
+}
 async function saveProfiles(list) { await prefSet(K_PROFILES, JSON.stringify(list)); }
 
 export async function getActiveProfile() {

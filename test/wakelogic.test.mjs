@@ -64,6 +64,39 @@ test('buildWakeRequest is https-only, needs every field, and sends exactly {t,ts
   assert.equal(W.buildWakeRequest(), null);
 });
 
+test("a call's wake signs '|call' after the nonce, and any other kind is refused (v1.3.2)", async () => {
+  const plain = W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE });
+  assert.equal(plain, 'wake|tok|1|' + NONCE);
+  assert.equal(W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE, kind: null }), plain, 'no kind is the plain wake');
+  assert.equal(W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE, kind: 'call' }), plain + '|call');
+  assert.equal(W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE, kind: 'ring' }), null);
+  const a = await W.signWake({ secret: SECRET, token: 'tok', ts: 1, nonce: NONCE });
+  const b = await W.signWake({ secret: SECRET, token: 'tok', ts: 1, nonce: NONCE, kind: 'call' });
+  assert.notEqual(a, b, 'the kind is not under the MAC');
+  assert.equal(b, createHmac('sha256', SECRET).update(plain + '|call').digest('hex'));
+});
+
+test("buildWakeRequest adds c:'call' to a call's body and changes nothing else (v1.3.2)", () => {
+  const base = { url: 'https://script.google.com/macros/s/x/exec', token: 'tok', ts: 1, nonce: NONCE, mac: MAC };
+  assert.deepEqual(JSON.parse(W.buildWakeRequest(base).body), { t: 'tok', ts: 1, n: NONCE, m: MAC });
+  assert.deepEqual(JSON.parse(W.buildWakeRequest({ ...base, kind: 'call' }).body), { t: 'tok', ts: 1, n: NONCE, m: MAC, c: 'call' });
+  assert.equal(W.buildWakeRequest({ ...base, kind: 'ring' }), null);
+});
+
+test("the parent's label is only ever beside a call: refused without one, and signed after the call's kind (v1.3.2)", () => {
+  const base = { url: 'https://script.google.com/macros/s/x/exec', token: 'tok', ts: 1, nonce: NONCE, mac: MAC };
+  // a label without a call is refused by the message and by the request, so it is never signed and never sent
+  assert.equal(W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE, parent: true }), null);
+  assert.equal(W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE, kind: null, parent: true }), null);
+  assert.equal(W.buildWakeRequest({ ...base, parent: true }), null);
+  assert.equal(W.buildWakeRequest({ ...base, kind: null, parent: true }), null);
+  // a call's label is signed after the kind, and travels as p:'parent' beside c:'call'
+  assert.equal(W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE, kind: 'call', parent: true }), 'wake|tok|1|' + NONCE + '|call|parent');
+  assert.deepEqual(JSON.parse(W.buildWakeRequest({ ...base, kind: 'call', parent: true }).body), { t: 'tok', ts: 1, n: NONCE, m: MAC, c: 'call', p: 'parent' });
+  // a call from a device that is not a parent's carries no label: its message is the call's alone
+  assert.equal(W.wakeMessage({ token: 'tok', ts: 1, nonce: NONCE, kind: 'call', parent: false }), 'wake|tok|1|' + NONCE + '|call');
+});
+
 test('readWakeReply reads ok, known codes, junk and null, and echoes nothing else', () => {
   assert.deepEqual(W.readWakeReply({ ok: true }), { ok: true });
   assert.deepEqual(W.readWakeReply({ ok: true, status: 200, token: 'leak' }), { ok: true });

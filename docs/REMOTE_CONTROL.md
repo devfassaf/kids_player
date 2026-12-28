@@ -1,4 +1,4 @@
-# Remote control — design, as built (v1.2.0)
+# Remote control — design, as built (through v1.3.2, unreleased)
 
 > **Status.** The remote-control **foundation is implemented** in v1.2.0: the family key,
 > the encrypted mailbox, the transport, the engine, every foreground command and desired
@@ -9,9 +9,12 @@
 > parent code, only in the foreground, and only under a banner. It is the one capture the app
 > contains: the camera and microphone permissions serve that module
 > alone, and a test fails if any other module names a capture API (§4.6). CAMERA also gates the
-> parent's camera-app button (§7.1). Nothing in the app
-> reads a location. The device checklist is in TESTING.md. Phase 2 (background wake, location)
-> and Phase 3 (child-to-child calls) are future sessions (§14.3, §16).
+> parent's camera-app button (§7.1). The one location read is the `locate` command: one point per
+> command, behind the parent's own switch (§14.3). Phase 2 (the wake, the device-admin screen-off and the
+> location) is built in v1.3.0 (§14.3); Phase 3 (video calls) is built in v1.3.0 (§14.4); the group call,
+> the look and the call's ring while the app is closed are built in v1.3.2, which is unreleased (§14.4a,
+> §14.5). Nothing of v1.3.0 or v1.3.2 has run on a device yet: the device checklist is in TESTING.md, and
+> what is still open is in §16.
 >
 > Companions: [REMOTE_SETUP.md](REMOTE_SETUP.md) (the one-time database setup),
 > [ARCHITECTURE.md](../ARCHITECTURE.md) (module map), [TESTING.md](TESTING.md) (what is
@@ -112,7 +115,7 @@ the honest list of what an outsider can still do is longer than "nothing" (§4.4
   access token, so a new sign-in is read again). A device uses the key only
   when `remotelogic.ownerVerdict` says `mine` (`remotehost.readKey`). A key that is `foreign`
   (bound to another account) or `unclaimed` (a legacy key that nobody has proven yet) is
-  **inert** on that device and cannot be switched off (`disableRemote` answers `account`). A
+  **inert** on that device and cannot be switched off (`disableRemote` answers `account`). Enabling refuses a `foreign` key the same way (`enableRemote` answers `account`) and adopts an `unclaimed` one (§4.1, below). A
   legacy key is claimed by the first push that reads the account's own document and finds the
   key there (`claimUnclaimedKey`, once per process). An account that cannot be read answers
   `retry`, never a guess. The key is written **before** its binding: a crash between the two
@@ -120,6 +123,7 @@ the honest list of what an outsider can still do is longer than "nothing" (§4.4
   **Residual risk (stated):** a key that an older build wrote into another account's document
   can still be claimed there by proof. Rotating the family key once after the update (`rotateRemoteKey`) would close
   that, because the old key would stop addressing anything.
+  **Enabling over a foreign key (decided 28.12.2026; in the code since v1.3.2).** Disabling refuses a `foreign` or `unclaimed` key (`account`); enabling refuses a `foreign` key the same way, before anything is minted, so the stored key, its binding and the other family's mailbox stay as they were. Before v1.3.2 `enablePlan` answered `mint` once the backup had been read, and the device wrote a new key and its binding over the stored one, and stopped using the old family's mailbox.
 
 ### 4.2 Derivation, envelope, binding
 
@@ -189,7 +193,7 @@ A valid ciphertext is not yet a command. The gates below are pure
 - **A command has a short life** (`ttl`, 30 s–5 min by type; a sender may shorten it,
   never extend it). Older ⇒ `expired`. Stamped more than 90 s ahead ⇒ `clock`.
 - **At most once.** The id of every command a tablet judged is written to its own
-  storage **before** the command runs.
+  storage **before** the command runs. **Decided on 28.12.2026, in the code since v1.3.2:** when the id of a command cannot be written, the command does not run, and the answer is "not done" (`error`, owed to the phone like any receipt). Before v1.3.2 a failed write was not reported: `save()` in `remote.js` swallowed the error and the command ran anyway, so after a restart the id could be missing from the list and a command still inside its own life (`ttl`, in the catalog in `remotelogic.js`) could run again. `save()` now answers whether the write landed. An engine built without a store has nothing to refuse.
 - **The replay floor.** The handled-ids list is bounded (10 minutes / 300 ids). What
   falls out of it lifts a floor — "nothing stamped at or before this is ever accepted" —
   keyed to command stamps, never to the device clock. Forgetting an id and refusing its
@@ -270,12 +274,18 @@ the family is the one the app already has: **the remote tab is behind the parent
 inbox for commands, so no command can be sent *to* it: its inbox stays open for one thing
 only, a video call (§14.4) that can ring it, and `processInbox` obeys nothing else there.
 Since v1.3.1 this is stated as it is: a call can reach a parent's phone; a command cannot.
+The call's wake label `p: "parent"` (§14.5) is one of two places where a family device's word about its role is
+trusted. The wake secret is an account setting, synced like the family key, so every device that holds the
+family's Drive backup holds it too, and such a device can label its call as a parent's. A labelled call rings a
+tablet even under a lock. The app labels only a call from a device marked as a parent's, so a family device that
+runs the app unchanged never sends the label. A modified app, or anyone who can make the relay request by hand, can.
+Recorded, not fixed: the user accepted this bound on 28.12.2026 (§14.5). The command's own `from` is the same kind of bound (§14.5, Bounds, stated not fixed), and the user accepted that one on 28.12.2026 too.
 
 ### 4.6 Capture: one module, overt and armed — and the other door to a camera is a parent's own hand
 
 `remotelogic.COMMANDS` has exactly one capture verb that opens a lens without a tap on the
-tablet, `peek` (§7.2). Since v1.3.0 it also has `call` (§14.4: a lens opens only after a tap on
-each side), `locate` (§14.3: one location point, read natively) and `screen` (§14.3: the device
+tablet: `peek` (§7.2). Since v1.3.0 `call` also rings (§14.4: a lens opens after a tap on
+each side, a join included (§14.4a)), `locate` (§14.3: one location point, read natively) and `screen` (§14.3: the device
 admin's lock). That is pinned four ways: the catalog test, the engine test (a `peek` value other
 than `{action: 'start' | 'stop', session}` is refused as `bad`), a source guard that fails the
 suite if **any** camera, microphone, screen-capture, geolocation or peer-connection API appears
@@ -358,7 +368,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   pub/stat/<device>            what the device is doing — only while a parent watches  (envelope)
   pub/ack/<device>/<command>   the receipt for one command                             (envelope)
   to/<device>/cmd/<command>    a momentary command                                     (envelope)
-  to/<device>/want/<name>      a desired state: lock | contain | volmax | dim          (envelope)
+  to/<device>/want/<name>      a desired state: lock | contain | volmax | dim | fx     (envelope)
   to/<device>/watch            "a parent screen is watching", a 75-second lease        (envelope)
   to/<device>/clk              the server's own timestamp (the clock probe)            (number)
   sig/<session>/<k>            the overt peek's offer and answer (§7.2), and the calls' signalling (§14.4)         (envelope, larger)
@@ -376,8 +386,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   it would lock every device out, and a test fails if one appears.
 - **Names are part of the shape.** A device node must be named like a device id
   (exactly 20 characters, `d` + `[0-9a-z]`), a command or receipt node like a command id
-  (exactly 21, `c` + `[0-9a-z]`), a standing request only `lock | contain | volmax |
-  dim`; an envelope is exactly `{ n, c }` with a 16-character nonce and a bounded
+  (exactly 21, `c` + `[0-9a-z]`), a standing request only `lock | contain | volmax | dim | fx`; an envelope is exactly `{ n, c }` with a 16-character nonce and a bounded
   ciphertext. So a stranger's noise can only sit under names a device would have used,
   and its size is bounded per node. The key-shape conditions live on the **leaf**
   `.validate` rules: a `.validate` on a level that only holds children would be
@@ -725,9 +734,10 @@ Built in v1.3.0; not yet run on a device (TESTING.md, "Overt peek (v1.3.0)").
 | Want | Value | On the tablet |
 |---|---|---|
 | `lock` | `on`, `afterMs` (0–12 h), `durationMs` (0 = until released), `tablet` | "N more minutes, then rest": a countdown chip, then the app's own rest screen. `tablet: true` also asks Android to pin the screen (best effort) |
-| `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs`, `grain` (site only: `page` = the page the child is on when the lock arrives, named by the tablet; absent = the whole site) | the app's own padlock: held in the app, in one folder, on one approved website, or on the page the child is on (v1.2.1, §8.1; `grain` v1.3.0) |
+| `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs`, `grain` (site only: `page` = the page the child is on when the lock arrives, named by the tablet; absent = the whole site) | the app's own padlock: held in the app, in one folder, on one approved website, or on the page the child is on (v1.2.1, §8.1; `grain` v1.3.0). A `mode` this build does not know is refused, never read as a release; `off` is the one release (v1.3.2) |
 | `volmax` | `max` 0–100, `lockKeys` | a ceiling on the media volume; optionally the volume buttons do nothing (the level is held where it is). A percent maps DOWN to the device's own steps and a positive one never to silence; what the phone is shown never reads above the ceiling. On a fixed-volume device (a TV box behind a television) a real ceiling **and a button lock** are refused ("not supported") rather than stored — the system handles those keys there; removing a limit always works |
 | `dim` | `pct` 0–100 (0 = off) | the app window's brightness, never below 5% — below that a tablet looks switched off, and a child who cannot see the screen cannot be shown why |
+| `fx` | `off`: `true` or `false` (`true` = the call effects are off on this device) | the device's own call effects (§14.4b): off HIDES the effects tray, drops every effect at once (mid-call too; the call goes on), sends no reaction and gives no quality line; on brings them back. Stored on the tablet only (`remote.call.fx.off`, never in the Drive document) and reported in its status as `fx: 'on' \| 'off'`, which is the one state the phone shows. A tablet below 1.3.2 is not offered the switch (`FX_FROM`). Released by the tablet's own release-all, behind the parent code |
 
 - **Applied once per stamp**, and only if still valid at that moment: a "lock for 30
   minutes" that reaches a tablet 40 minutes later is answered `expired` and never
@@ -737,6 +747,7 @@ Built in v1.3.0; not yet run on a device (TESTING.md, "Overt peek (v1.3.0)").
   device (`remote:lock`), the containment becomes the padlock's own stamps, the ceiling
   and the dimming become device settings re-applied at every launch. The remote lock is
   the *device's*: it holds on the profile picker too, and across a force-close.
+- **Decided on 28.12.2026, in the code since v1.3.2.** When the lock record cannot be written, the lock is not applied, neither in memory nor on disk, and the phone is answered "not done", the same rule as for commands. `setRemoteLock` (`app.js`) writes the record first and changes nothing when the write is refused; `test/remote-wiring.test.mjs` pins it.
 - **The hard promise.** Everything a phone set is released on the tablet with the
   parent code: the rest screen's own "open for parents", the padlock, and — for the
   ceiling and the dimming, which have no screen — a "release everything set from afar on
@@ -842,6 +853,8 @@ in the gallery. A video card's website return goes to the locked site too (`site
 - An approval during a site lock keeps the child on the locked site, by design: an approval must
   never be a way out of a lock.
 - Within the locked site, the viewer's host rules decide what opens, as for any locked site.
+- A containment want whose `mode` is none of app, folder, site or off is refused (v1.3.2). Before v1.3.2 it read as `off`, which ended a containment lock (`remotelogic.js`, `containPlan`). The dimming reads a bad value as none, because the one unsafe reading of a bad dim is a dark screen (`dimLevel`). The volume ceiling reads a bad value as no ceiling, because a corrupted policy must never mute a tablet nobody limited (`applyVolumeCeiling`). **Decided on 28.12.2026, in the code since v1.3.2:** the refusal happens at the read. The tablet ignores such a want as it ignores any malformed standing request (`readWant` returns nothing, so nothing is applied and nothing is answered), the lock it would have ended stays, and the phone's panel can send only the four modes. `containPlan` refuses the mode as well, as a second layer.
+- **A store that refuses a standing request (v1.3.2).** A lock or a release is written first: if the store refuses the write, nothing changes, the phone is told "not done" (`error`), and a refused release leaves the lock standing. A volume ceiling or a dimming level is applied on this device for the session and the phone is still told "not done", because a restart would give the stored value. The rest stamp (`remote:rested`, written when a lock that held the tablet ends) is best-effort: if the store refuses it, the lock is kept and a restart forgets the rest. A containment lock writes several keys, which is not one transaction, so a refusal midway can leave some of them written. That is a bound, stated here and not fixed.
 - The containment commands name no profile, for app, folder and site locks alike. A lock applies to the
   tablet's ACTIVE profile when it arrives. If the child switched profile between the phone's picker and
   the press, the site is looked up in the new profile: it is refused `no-site` unless that profile
@@ -886,7 +899,8 @@ the code, and both are pinned by tests.
   starts or stops it.
 - **The screen rule (R11).** A command or a want that needs the app is not judged, remembered or
   answered while the screen is off. The four silent verbs `volume`, `screen`, `volmax` and `dim`
-  (`SILENT_VERBS`) run at once and wake nothing; everything else waits. A waiting command stays in the
+  (`SILENT_VERBS`) run at once and wake nothing, and so does a call's `cancel` (v1.3.2, N3: it only
+  ends a ring and wakes nobody); everything else waits. A waiting command stays in the
   mailbox, and the app is woken once for it (`wakeScreen` → `remoteWake` → a high-priority notification
   whose content and full-screen intent open the app; `WAKE_MEMORY` remembers 64 keys). The pass that
   follows `setScreen(true)` runs it at once, and a deferred re-check every 5 seconds (`DEFER_RECHECK_MS`)
@@ -982,8 +996,8 @@ The seventh tab of the parent screen, on every device, behind the parent code.
   message of §7.1 among them: record or pick, "play at once", send), the result of each
   press, and "remove from the list".
 - **Advanced**: the same-press windows; the family's own database address (§13); the
-  **self-check** (key, clock, an encrypted round trip, and four probes that the rules
-  *deny* what they must); the activity log (the last 100 things sent and received, on
+  **self-check** (§10.1: the database, this device, the links, and the two sound checks, each
+  its own button); the activity log (the last 100 things sent and received, on
   this device only); reset pairing; switch off.
 
 The tab is live only while it is the tab on screen — that is what starts and stops the
@@ -995,6 +1009,44 @@ connecting → **the mailbox was flooded — reset pairing** → **waiting for t
 clock** → connected (or "connected, updating every few seconds" while polling). Every
 line a parent reads is produced by the pure layer (`remotelogic.linkText`, `wantText`,
 `refusalText`), never composed in the DOM code.
+
+### 10.1 The self-check (v1.3.2)
+
+Four groups, in this order. The press runs the first three and never a sound or a wake; the sound group is never run by it. Two of the three are not free of effect (below): the device status read applies the parent's volume limits, and the links check spends one YouTube quota unit.
+
+1. **Database** — the engine's own rows (§12): the cipher, the clock, an encrypted round trip, and the probes that
+   the rules *deny* what they must (writes, reads, shape, names, the standing request `fx`, the clock). Each probe writes and removes its own node. The standing-request probe writes under a random device id of its own, never under this device's inbox, so a standing request that a parent's phone writes into this inbox while the probe runs is not removed with it. When the database address cannot be read, the group is one ❌ line that says so. When the clock cannot be measured, nothing below it can be judged: the rules group is one ➖ line that says "לא נבדקו: מדידת השעון נכשלה", and the failing clock row stays.
+2. **Device** — notifications, camera and microphone, device admin, location (optional), the wake token, the battery, the app
+   version. Not write-free: the status read (`getDeviceStatus`) applies the parent's volume limits on every read. It lowers the
+   media volume to the parent's ceiling when the volume is above it, and while the buttons are locked at a level it puts that
+   level back, which can move the volume either way.
+3. **Links** — Google Drive (a silent read, never a sign-in prompt), the YouTube key (one YouTube quota unit per press: a video
+   id that does not exist; a 403 is recorded in the app's key state exactly as a real call records it), and the wake relay's
+   configuration. The press spends that unit, so this group is not free of cost.
+4. **Sound** — a test ring (`SELF_RING_MS`, 4 s, the app's own tune at the parent's ceiling) and a self-wake (a plain
+   wake of this device through the relay, to its own token). Each is its own button, behind a warning, and runs only
+   when pressed.
+
+Three checks changed in the v1.3.2 review. The battery row reads the native status through `batteryReading` (E1):
+the raw object carries no level the judge can read, so the row never reported one. The rules rows include the
+standing request's own door (`rules-fx`, E2): a database still running the v1.3.1 rules refuses it, and the row says
+the rules must be pasted again (`diagnoseLine`'s denied answer). The test ring answers `busy` when a call ring is
+already sounding (A5), so a self-check never silences a real ring.
+
+The judgement is pure (`selfchecklogic.js`, which imports only `remotelogic.js`): one judge per probe, a doubt is never
+✅, and a probe that throws is ❌ with a fixed reason and no text of its own. The platform reads answer with their own `ok` (`platform.js`: `mediaPermissions`, `adminStatus`, `locationPermission`, `fcmTokenRead`, `notificationsRead`): an answer this build cannot give (no bridge, or no literal `ok`) is ⚠️ "לא נבדק כאן", and a call that failed is ❌ "לא נבדק: שגיאה", because a failed native call is not a build that cannot check. A probe that does not answer within `CHECK_TIMEOUT_MS` (15 s) is ⚠️ "לא ענה בזמן, נסו שוב": a slow network is not a broken device. The checks of one press run together (`runChecks`), so the press waits for its slowest check, never for the sum of them. The probes are built in `selfcheck.js`,
+the only module that reaches the platform, Drive, YouTube, the relay and the sound, and `app.js` hands them to the tab.
+The self-wake is stamped with `remotehost.remoteWakeNow()`, the same clock a real wake uses. A self-wake confirms only
+that the relay and Google accepted the request: whether the notification arrived is for the parent to look at, since the
+app has no receipt from the notification (a known bound: a native receipt would need Java changes, not made here).
+
+The report (`reportText`) is a title, the time, and the rows in order, each under its group's title. Every line is a fixed
+Hebrew phrase keyed by its check and level; no probe's own text is copied, so a token, a key or an address cannot reach
+it. The report is copied or shared on the device only, and nothing sends it anywhere. A database row's line uses fixed codes too: a detail that is not one of them, or a plain HTTP status, is left out of the line (`diagnoseLine`). When a share cannot reach a share sheet, the tab says so: a report that was only copied is named as copied, and a failed share is a warning on the screen.
+
+Guarded by `test/selfcheck-wiring.test.mjs`: the press runs the device and link groups only (never a sound or a wake);
+each sound button carries the warning and runs one named check; `selfcheck.js` imports nothing of the app or the tab and
+names no capture API; the self-wake uses the phone's own clock; the report is built from the rows on screen.
 
 ## 11. Modules
 
@@ -1412,11 +1464,25 @@ whose app is closed.
 **As built (v1.3.0).** The calls are in the v1.3.0 tree. No build of them has run on a device.
 
 - **Who can be called.** A device shows the call button on its home screen while three things hold: calls are on here (the default; the switch is the device's own card in the remote tab, behind the parent code, and it is stored on that device only as `remote.call.off`); the device has a camera and is not a TV box; and at least one other device of the family can be called (`calllogic.callableDevices`: parents' phones included; a TV box is excluded by its `tv` flag; `callCapableRecords` offers only devices whose app is 1.3.0 or later). Otherwise the button is hidden.
+- **The profile's own switch (v1.3.2).** Each profile has "לאפשר שיחות וידאו" on the parent screen, beside "המשך ניגון" and
+  in the same way: per profile, synced with the family's other devices, ON unless written, and a tie resolves OFF
+  (`settings.js` `SAFE_ON_TIE`). A profile switched OFF neither receives nor makes a video call, and its home button is
+  hidden. The callee's judge refuses a ring with `video-off` (`calllogic.judgeRing`: after the device's own switch and before
+  the camera), and the caller reads the ordinary decline, "השיחה נדחתה". A dial from an OFF profile is refused before
+  anything is raised, with "השיחות כבויות לפרופיל הזה כרגע". A call that is up when its profile's switch goes OFF ends at
+  once with the same sentence (`profile-off`, one of `callsession`'s local reasons); the other side reads it as
+  `peer-gone`. Which switches decide (`calllogic.videoDecidingIds`): an open profile decides alone; with none open (the
+  picker) every profile on the device decides, so one profile switched OFF refuses a ring that reaches the picker. A
+  switch that cannot be read is OFF, and so is a profile list that cannot be read (`app.js`: `profileVideoState`,
+  `videoAllowedFor`). A call needs the device's own calls switch as well. The parent screen's hint names that device
+  switch by the label it has on the screen: "גם המתג "שיחות וידאו במכשיר הזה" צריך להיות פעיל." (The approved draft
+  said "שיחות במכשיר הזה"; the label on the screen is the longer one, and the hint follows it.)
 - **Ringing.** A call is the `call` command (`ring`, or `cancel` with a session id). The callee judges it on its own device before anything shows (`calllogic.judgeRing`, `judgeCancel`), and a refusal is an answer, one of `CALLEE_REFUSALS`: `call-off` when calls are off there, `native` without a camera, `not-foreground` when the app is not on the screen, `call-busy` when a peek, a card, a dialog or another call is running, `no-permission` when the camera or the microphone is not granted, and `locked` when a lock is on and the sender is not a parent's device (the gate, the rule of 27.12.2026). A call nobody answers within `CALL_RING_MS` (40 s) times out; the connection must come up within `CALL_CONNECT_MS` (25 s); a call lasts at most `CALL_MAX_MS` (one hour).
 - **States.** The caller runs `idle → ringing-out → connecting → live → ended`, the callee `idle → ringing-in → connecting → live → ended` (`calllogic.nextCallState`, pure). Turning the switch off ends a call (`off`); leaving the screen ends it (`background`); a fullscreen video or the site viewer covers the app and ends it (`covered`). Each end is a sentence on both screens (`endReasonText`) and a line in both activity logs.
 - **Outside the home network (an experiment, OFF by default).** The family's switch is the synced ACCOUNT setting `callStun`, read into memory by `app.js` and written from the remote tab's box "שיחות מחוץ לבית (ניסוי)" (`callstun.js`, pure). ON adds ONE public STUN server to each call's peer link, `stun:stun.cloudflare.com:3478` (Cloudflare's free endpoint on UDP 3478, with no account and no key, as its developer documentation shows). Each device learns its public address from it, and the two devices then try a direct connection. No TURN server exists anywhere in the code: `peek.js`'s `callServers` drops every server except STUN, pinned by `test/call-stun.test.mjs`. What is disclosed: each device's public address to the STUN server, with the time of its request, and each device's public address to the other device. The switch takes effect on the next call; a network that blocks the direct path fails the call. The live view is unaffected: its peer link has no server at all.
 - **Signalling.** Three sealed values under `f/<fid>/sig/<session>/`: `calloffer` (the caller's session description), `callanswer` (the callee's), `callhangup` (`{ reason }`). Each side removes what it wrote when the call ends. A hang-up a side wrote is removed two of the slowest poll cycles later even if the other side never reads it (v1.3.1, review item 8: a peer that had gone away used to leave it for ever), and the side that read a hang-up removes that too (`callsession.js`). Every signalling node a device writes is journaled under `remote:sigjournal` until its removal is confirmed, and the next start removes what is left (`sweepSignalling`, once per process). The rules name `sig` (§5), and the emulator agrees with them.
 - **Media.** Only `peek.js` names the capture and peer APIs (§4.6). `createCallMedia` opens the lens and builds one peer link. The caller's lens opens at once after its own tap on a device in the picker; the callee's opens after its own tap on "לענות". The peer is `new RTCPeerConnection({ iceServers })`, where `iceServers` is `[]` by default: host candidates only, so a call works on the same local network and nowhere else, and no STUN or TURN server is contacted. With the family's experiment switch ON it is the one public STUN server of the bullet above, and nothing else. `createCallMedia` builds no recorder, so nothing is recorded or written to Drive. Picture and sound travel directly between the two devices, encrypted by WebRTC (DTLS-SRTP).
+- **The parent screen's switch, read fresh (v1.3.2, review B5, B6 and B8).** The switch on the parent screen is read again after every settings write, a pull among them (`onSettingsWritten` → `paintVideoCallsToggleNow`), so a change made on another device shows at once and not at the next entry. Its own write is checked: when the store refuses it, the box goes back to the value that is stored and the parent is told "השינוי לא נשמר, נסו שוב" (the switch's handler). The profile list that the switch reads is strict (`getProfilesStrict`): a stored list that cannot be read is refused, never taken for "no profile", so a damaged list cannot make a profile's switch read as allowed. The other readers of the list keep their lenient form.
 - **Decisions (v1.3.1).** (1) Calls are on by default. Under ANY lock (a rest, timed or until released, and the profile's own break) the gate refuses a call (`locked`) unless its sender is a parent's device, as decided on 27.12.2026: during a rest only a parent's call reaches a tablet. The sender's standing is read from its own registry card when the call arrives (`remote.js` `senderIsParent`, with the registry's replay rule); a card that cannot be read, or one not marked as a parent, is no parent. A parent's call rings, and its camera and microphone open only when the child accepts. The bound is the one every family-key claim has (§4): a family device running a modified app could mark itself as a parent. The version released as v1.3.1 refused calls under every lock; this is the change. (2) `callDial` refuses while this device is capturing a peek ("אי אפשר להתקשר בזמן שההצצה פעילה"), so no call is raised over a live capture (review item 7). (3) Known bound: the rules do not yet cap how many `sig` sessions a holder of the family key can write. A cap is a rules change, deployed by hand (REMOTE_SETUP.md), and the rules reference lists no child count on its snapshot (checked 27.12.2026), so a cap needs a design of its own, tested in the emulator first; the local clean-up above keeps a device's own leftovers from piling up in the meantime.
 - **Permissions.** The camera and the microphone are asked when the calls switch is turned on, and by the remote tab's grant button (`callAskGrants` in app.js, which calls the call media's `askGrants`; a refusal leaves the switch off); both are read back through `platform.mediaPermissions`. No permission was added for calls: `CAMERA`, `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS` are declared already, for the peek.
 - **Reading the registry.** The home button's state comes from the device registry: read when the home screen is entered, and again every `CALL_HOME_EVERY_MS` (5 minutes) while the home screen is in the foreground (`app.initCalls`). The inbox is now opened by a parent's phone as well as by the tablet, so each foreground parent phone holds one more connection (§13); that is the cost of being rung.
@@ -1480,6 +1546,226 @@ whose app is closed.
   the commands do today; the media path can only be driven in a browser and on devices,
   and the device checklist carries it.
 
+### 14.4a The group call, its controls and the look — built in v1.3.2 (unreleased), not yet run on a device
+
+- **The room.** Up to `ROOM_MAX` = 4 devices, the caller's own included (`callroomlogic.js`). It is a mesh: each device holds one pair connection (`callsession.js`) to every other member. The room id is the session of the first pair (`isRoomId`). A ring to a joiner names the room and carries a roster of up to `ROSTER_MAX` = 2 other members, so the joiner can dial them (`dialsFor`). `canInvite` counts the members of the caller's own room (`memberIds()`), so a device that is in a full room refuses its own dial with `room-full`. A device outside the room cannot count it: the member it rings answers `room-full` only when that member is in the room (`judgeJoin`, below).
+- **Joining.** "הוספת מכשיר" inside a call opens the picker of the devices that are not members (`callAddPicker`; `callableDevices` with the member ids excluded). The joining device rings first: its child taps the answer button. Then the joiner dials the other members of the roster, and each of them rings too: every ring waits for its child's tap, a parent's included. The approved "המצטרף בלבד" (only the joiner taps) was withdrawn on 28.12.2026 (V5), and the user confirmed V5 again on 29.12.2026. The picker lists the closed
+tablets too (`callableDevices` reads no presence), and a call from a device that is not a parent's to a closed
+tablet is not woken (§14.5, review B2).
+- **Every ring waits for a tap, a parent's included (V5: decided 28.12.2026; the user confirmed it on 29.12.2026).** The room id is a session id, and the rings that name a room sit in mailboxes that every device holding the family key can read. So any family device could learn the id and dial a room that has space, so the id alone is no reason to trust a ring. No device joins a room without a tap: `judgeJoin` answers `ring` for every ring it does not refuse (`busy`, `room-full` or `bad`), and it has no auto-accept answer. `fromParent` never enters the join: `judgeJoin` does not read it. A member of a full room refuses any ring into it (`room-full`, a parent's included). The card waits for the child's tap: `ring()` in `callroom.js` returns once the card is up, and the accept runs on the tap only. The joiner's own ring and each roster ring it sends are answered the same way. A second ring that arrives while a card still waits for its tap is refused `busy`, as any second call is. A room can still exceed four members when two devices invite at once (the known bound below). The consequences: (a) when a parent's phone joins a call, no camera and no microphone open on a member's tablet until that tablet's child taps the answer button; (b) a child's device that joins a call needs a tap on its own device and on every member's device, a parent's phone included; (c) a family device that writes a parent's id as `from` reaches no join, because no join is answered without a tap. What that id does reach is the bound of §14.5: a ring under a lock, a mute of a call member, and a parent's tune on a closed tablet. A parent-only join without a tap was chosen on 29.12.2026 and withdrawn the same day, once that forgery was shown: such a join would have opened a member's camera and microphone with no tap.
+- **The switches decide the dial (v1.3.2, B7).** A joiner dials the roster it was sent only while both switches allow it: the device's own calls switch and the video-calls switch of the open profile (every profile's while no profile is open, as in the picker). The gate is `mayDial` in `createCallRoom` (`callsOn` and `callVideoOk` in `app.js`), and `onRoster` in `callroom.js` refuses the dial when the gate answers no. Until the profile switch has been read, the gate refuses (fail closed). The gate stops only the roster dial: it drops no pair.
+- **Pictures.** One tile per member whose picture has arrived (`attachRemote(stream, peerId)`), named by its device name (`tileNameOf`) and given its words (`memberBadgesOf`: "מושתק", "מבקש לדבר"). The layout follows the count (`tileLayoutOf`): one picture fills the screen, two sit side by side, three or four sit in a 2×2 grid.
+- **Mute.** A device mutes its own outgoing audio with the tray's microphone button: the track is disabled, the microphone stays open. A PARENT's device may mute one member from that member's tile ("השתקה"): it sends the call verb `{action: 'mute', session}` to that member's pair session. The member's device judges it: a mute from a device that is not a parent's is refused `parent-only`, and a session that is not one of its calls is refused `no-call` (`remoteCallCommand`, `callroom.muteMember`). A lens that opens while the room is muted opens with its microphone muted: peek.js forgets the mute when a lens
+closes, so the room re-applies its mute before the lens opens (`createLensShare`'s `beforeOpen`, review finding 4).
+The `call` verb's actions are `ring` (with its name and the room), `cancel` and `mute`, each with its session.
+`readCallValue` (`calllogic.js`) refuses any other, so there is no remote unmute: only the device's own tap unmutes. A muted child may send "לבקש לדבר" (`ask`, only while muted, for `ASK_MS` = 60 s); the word "מבקש לדבר" then shows on its tile.
+- **Rest break.** A rest break that starts during a call ends only that tablet's part of it (`leaveForRest`); the other members continue.
+- **The control tray.** Mute, "בלי פילטר", "מראה" (the look sheet), "הוספת מכשיר" and "לבקש לדבר" float over the pictures. The tray is up when the call's screen opens and after any touch on it, and hides `CALL_TRAY_MS` = 5 s after its last touch (`trayVisible`). It takes no room from the pictures.
+- **Quality.** The line is read every `CALL_STATS_MS` = 2 s. When it cannot carry a feature, the child's bubble says so with the approved sentence "הפיצ'ר לא זמין עכשיו, כי השיחה ירדה באיכות. כשהיא תתייצב, הוא יחזור." (`featureBubble`). The order of shedding is face stickers, then the filter's drawing, then resolution and frame rate, then bitrate; audio is never shed. The face stickers are not built (see the bounds below).
+- **The look.** The five filters are chips in the controls. The look sheet ("המראה בשיחה") holds the background tint (three), the corner emoji (five) and the symbol avatars, which REPLACE the camera picture: the boys' symbols (kippah, tzitzit, Torah scroll, tefillin), the girls' symbols (Shabbat candles, challah cover, Tehillim, "אישה צנועה", a symbol drawing with no face) and "none". The room gives its look to every new link: a link's session applies its own filter (`'none'`) when the link is made,
+so the room answers that call with its own look (`makePair`'s `setFilterCss`), and no link is told `'none'` (review
+finding 3). The look is kept on the device (`CALL_LOOK_KEY`). The parent's card sends it (the section "✨ המראה בשיחה", `lookSection` in `ui/remotepanel.js`): the five filters and the nine symbols, each as the verb `look` with `{what: 'filter' | 'avatar', id}`. The tablet refuses it under ANY lock, a parent's included (`commandGate`, answer `locked`). A tablet older than 1.3.2 does not know the verb and answers `unsupported` (the answer every build gives a verb its catalog does not know, `remote.js`), which the card shows; there is no version gate, so a build of this tree is not held back by its package version. `look` is a new catalog entry and is flagged for review.
+- **Sheets.** The add-a-device picker and the look sheet are raised above the call's screen (`call-sheet-top`); the home picker keeps its own level. BACK closes an open sheet first and the call stays up; a second BACK hangs up (`callBack`).
+- **Ring size.** The sealed ring is padded to `PAD_BLOCK` = 512 bytes (`remotecrypto.js`). A ring that carries a full roster outgrew the former 256-byte block, so the block was raised.
+- **Known bounds.** Background blur and the level-3 face stickers need a segmentation or a face model; neither is built and no model is downloaded. Each device encodes one stream per other member, so a four-device call costs three encoders per device (CPU and battery: not measured). The signalling nodes have no count cap in the rules (§14.4, v1.3.1 item 6). Two devices inviting at once can exceed four members. The quality thresholds need tuning on a device. The microphone stays open while the device is muted; Android's own indicator shows it.
+
+- **The join is answered at once (review finding C1, v1.3.2).** Before the C1 review, the ring waited for the member's accept,
+  which waits for the member's ICE gathering; a slow gathering could then outlast the command's 10-second bound and end the
+  joiner's call. Now the ring returns as soon as it is judged, and the accept runs on the child's tap only, so a slow gathering on a member never holds the joiner's ring. Since 28.12.2026 (V5) no join has an auto-accept: the accept runs on the child's tap only, so nothing runs detached for a join. A failed accept ends
+  that pair through its own hang-up (`onPairEnd`). The C1 test holds the member's answer behind a gate and waits for the
+  ring from the joiner to return while that answer is still gathering, which an awaited accept cannot satisfy.
+
+- **The picture's quality policy (v1.3.2, `callquality.js`).** The peer links' statistics are read every `CALL_STATS_MS` = 2 s and merged into one sample, the worst of the links. A sample is **bad** when the browser reports a CPU or a bandwidth limit on the outgoing video, a round trip above `QUALITY_RTT_BAD_MS` = 400 ms, or a loss above `QUALITY_LOSS_BAD_PCT` = 5 %. It is **good** when none of those holds, its round trip is at most `QUALITY_RTT_OK_MS` = 250 ms and its loss at most `QUALITY_LOSS_OK_PCT` = 2 %. A figure the browser has not reported yet counts as fine on its measure; a sample with no figure at all is unknown and changes nothing. Anything in between is grey: it holds the level and resets both streaks. Two bad samples in a row step the level DOWN one (`QUALITY_DOWN_SAMPLES`), and ten good ones in a row step it UP one (`QUALITY_UP_SAMPLES`), so the picture gives way in about 4 s and comes back in about 20 s, one level at a time; a flicker between the two never moves it. The seven levels are frozen in `QUALITY_LEVELS`: 0 is full; 1 turns the face stickers off; 2 turns the filter's drawing off, so the raw camera is sent; 3 scales the resolution by 1.5 at 12 fps; 4 scales by 2 at 10 fps; 5 keeps level 4 and caps the bitrate at 300 kbit/s; 6 scales by 2.5 at 8 fps with 150 kbit/s. Audio is never shed. Every threshold is an estimate marked TUNE and has not been measured on a device (TESTING.md, "Call quality (v1.3.2)"). Pinned by `test/callquality.test.mjs` (19 tests) and `test/callquality-bounds.test.mjs` (6 boundary tests). Planted regressions: 61 mutants, 57 red. The other 4 are equivalent and are not pinned: dropping `!cpu` or `!bw` from the good rule (a CPU or bandwidth sample is already bad before that rule runs), and dropping the `null` clause of the round trip or the loss (JavaScript reads `null` as 0, which passes the same comparison).
+
+### 14.4b The call-effects switch — built in v1.3.2 (unreleased), not yet run on a device
+
+The parent's switch that turns the call effects off on one tablet. The decisions (28.12.2026): **device level**, not per profile; **default ON** (a device with no stored value allows the effects); set from the parent's phone as a **standing request**; scope "all". The pure rules are in `callfx.js` (`CALL_FX_OFF_VALUE`, `effectsOffOf`, `effectiveLook`, `fxOffRefusalCode`) and `remotelogic.js` (`WANTS.fx`, `FX_FROM`, `fxSupported`, `wantPending`, `fxSwitchView`, `ACK_CODES['fx-off']`, `ACK_CODES['fx-unread']`).
+
+- **What "all" covers.** While the switch is OFF this device sends and shows none of the effects: the five filters (`CALL_FILTERS`), the background tint (`CALL_TINTS`), the corner overlays (`CALL_OVERLAYS`), the symbol avatar (`CALL_AVATARS`) and the reactions it would send (`CALL_EMOJI`). A reaction received from the other side still shows.
+- **Request, apply, report.** The phone sends `fx` with `{off: boolean}`; the catalog refuses any other shape (`bad`). The tablet applies it in `applyRemoteFxWant` (`app.js`): it stores the pref `remote.call.fx.off` on this device only (`'1'` = off; absent or `'0'` = allowed; never in the Drive document), changes the call room at once, and reports the state in its status as `fx: 'on' | 'off'` (`remoteAppStatus`). The phone shows that REPORTED state and never the request: `fxSwitchView` reads only `status.fx`. While the request is on its way the switch is disabled (`wantPending`). The 15 seconds are read from the TABLET's own status stamp, not from the phone's clock, and only while the tablet is online (`wantPending`, `wantText`): once a status the tablet wrote more than 15 s after the request still names an older request, the card shows the existing line "נשלח, אבל המכשיר לא אישר — שלחו שוב" and the switch can be pressed again. While the tablet's screen is off, the request is held for the screen and is not refused, so the card says that instead: "נשלח — המכשיר ימתין להדלקת המסך" (`screenWait` in `wantInfo`, read by `wantText`; B6). The tablet publishes whether its app is on the screen in its status (`screen`: `true` or `false`; `readStatus` reads anything else as `null`, which never waits, so an older tablet is unaffected). The line shows only while the tablet is online. With the permanent service the tablet stays online with its screen dark (its status says `fg: true`, because `remoteForeground` keeps the connection through `keepsConnection`); without the service a dark tablet is offline, and the card says that instead. Until the fix of 28.12.2026 the status carried no screen word, so `screenWait` was always false and the card said "send again" for a request the tablet was holding (the browser run, §15.3 item 5). Until then the line reads "נשלח ✓" and the switch stays disabled, so a tablet that publishes its status rarely keeps both for longer than 15 seconds, and an offline tablet keeps both until it is back and publishes.
+- **What OFF does.** The effects tray is HIDDEN, not greyed (`paintEffects` in `ui/callpanel.js`): the filter chips, the reactions, the look button and the no-filter button; an open look sheet closes. Mute and add stay. The room gives the picture the plain look at once, mid-call too (`pushLook` through `effectiveLook`), and the call goes on. No reaction is sent: `sendReaction` refuses before anything leaves the device. The quality bubble is empty, so there is no line about the picture. The switch has its own line, and it is the only text the switch adds to the call's screen: while OFF the screen says **"האפקטים כבויים לפי בחירת ההורה"** in the place of the effects controls (`#call-fx-note`; `EFFECTS_OFF_LINE` and `effectsOffLine` in `calllogic.js`, one rule for the line and for the controls). It says why, and it never speaks of the picture. An OFF that no parent chose (the boot read of the switch failed, the A2 paragraph below) says **"האפקטים כבויים כרגע, כי לא הצלחנו לקרוא את ההגדרה במכשיר"** instead (`EFFECTS_UNREAD_LINE`; `effectsOffLine(effects, effectsUnread)`), so a child is never told that a parent chose what nobody chose. The child's own look is kept and comes back when the effects do. A look sent from the phone while OFF is refused with `fx-off` ("האפקטים כבויים במכשיר הזה לפי בחירת ההורה"), never taken as done. While the OFF is unread (the A2 paragraph below) it is refused with `fx-unread` ("האפקטים כבויים במכשיר הזה כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו"), and `fxOffRefusalCode` chooses the code.
+- **Face model.** Nothing in this change loads, downloads or names a face model. The gate sits where every picture effect reads its look (`effectiveLook`), so a picture effect placed behind it is gated by construction. The corner overlays are emoji with no face detection (`callfx.js` header): they are gated like the filters, not treated as a face-model feature.
+- **Release.** The release-all button of the parent's tab on this device (`self-release`, behind the parent code; §10 describes the tab) releases the switch: effects go back ON, the stored value becomes `'0'`, and the request is written as released (`remoteWantEnded('fx', 'released')`, which the phone reads as "שוחרר במכשיר עצמו, עם קוד ההורים"). The engine never deletes a want node (a delete could erase a newer request written in between, and the rtdb layer has no conditional delete). The request's stamp is marked consumed (`home.wantAt`), so the released request is not applied again after a tick or a restart. A NEW request is a new stamp and is applied. A release the device cannot store is not a release (B4): the stored value is written first, and when that write fails the OFF stays, the phone's request is not ended, the tablet answers `{ok: false, code: 'fx'}` (`remoteLocalRelease`), and the parent's tab says "לא כל ההגבלות שוחררו: כיבוי האפקטים בשיחות לא נשמר, נסו שוב" (`remotepanel.js`).
+- **Version gate.** The phone offers the switch only to a tablet at or above `FX_FROM` = 1.3.2 (`fxSupported`; the same shape as `SITE_LOCK_FROM` and `PEEK_FROM`). A 1.3.1 build, and a 1.3.1-dev build (which reads as 1.3.1), does not show the switch at all, and the card says why. This is the trade-off: a family whose tablet has not been updated has no switch until it is.
+- **Screen rule.** `fx` is NOT in `SILENT_VERBS`. With the screen off the request waits, the tablet is woken once, and the pass after the screen comes on applies it, like `lock` and `contain`. Making it silent would decide that a device nobody is looking at changes what it shows; that is a decision, and it was not taken.
+- **Rules and emulator.** `firebase/database.rules.json` admits `fx` as a standing request, and `tools/fake-rtdb.mjs` agrees (`test/rtdb.test.mjs`). The live database must be given the new rules by its owner (REMOTE_SETUP.md). Until then the database refuses the phone's write, and the card shows the request as not sent.
+- **Premises that did not hold.** (1) The brief asked for the request to be REMOVED from the mailbox on a local release. It is not removed (see "Release"): the consumed stamp does the same job without a delete. (2) The brief said the overlays need the face model. They do not. (3) "The effects tray" was read as the four controls above and the look sheet; mute and add are not effects.
+- **Known bounds.** A request still pending when the parent releases on the tablet (not yet applied, for instance waiting for the screen) is not cancelled by that release. It is the same for a pending lock or volume request today; a follow-up could stamp the current request as consumed at release. The 15-second line follows the rule the other standing requests use (`wantPending`, `wantText`). A 1.3.1 tablet gets no switch at all (see the version gate). A failed boot read leaves the phone's card at 'off', with no hint that the read failed. A look refused while that OFF is unread says so in its own sentence (`fx-unread`); the card does not.
+- **Tests.** `call-effects.test.mjs` (20 pure tests: the stored value; the line the screen shows while OFF, and its own sentence for an OFF that no parent chose; the room's reason for an OFF; the look for every combination of the tables while OFF; junk input; the request's shape; the version gate; the status; the refusal sentence; `wantPending`; the room's gates; the card's view). `call-effects-wiring.test.mjs` (10 source guards: the tablet's boot read and status, the request's handler and its order, the look refusal, the release, the room's gates, the tray, the line that says why while OFF, the card, the catalog and the rules, and that no capture API was added). `remote.test.mjs` (four two-engine tests of the loop: the request reaches the tablet and the card shows the tablet's state; pending and the 15-second line on a screen that stays off; a refusal; a local release that is not applied again after a tick or a restart, and a new request that is). `callroom.test.mjs` (one live two-room test: an OFF device sends none and shows none, and a reaction from a live peer still shows). Every new guard was proven red on a planted regression: 49 mutants, each red on the test it targets (TESTING.md, "Call-effects switch"). The line the screen shows while OFF was added after that: 12 more, each red on the test that guards it (TESTING.md, the same section). The unread sentence adds 13 more (the boot rule, the boot's flag, the room, the request's and the release's clearing, the tablet's own list, the panel), each red on the test that guards it. `call-effects-boot.test.mjs` (5 pure tests: a read that failed is OFF and unread, a read that answered is neither, both rules total and in agreement).
+- **Not verified on a device.** The tray hiding on a real tablet, the picture in a real call, a reaction both ways, the screen-off wake for the request, the release on the tablet, the phone's card against a real tablet over the live database, and the line (`#call-fx-note`) on the child's screen: its place above the filter chips, where the effects controls are, its wrapping and its contrast over the picture. The unread sentence shows only when the boot read of the switch fails, which no device check can cause on demand: its rule is covered by the unit and wiring tests, and it is not a device item. The device items are in TESTING.md, "Call-effects switch (v1.3.2)". The browser run of 28.12.2026 (§15.3 item 5) covers the switch, the refusal, the release and the rendered line, in one browser on the emulator; it is not a device run.
+
+- **A boot read that did not answer leaves the effects OFF, and says it was not chosen (v1.3.2, A2 and the unread line).** The
+  tablet reads its own switch once at boot (`fxOffAtBoot` and `fxUnreadAtBoot` in `callfx.js`): a read that answered decides;
+  a read that failed, or anything that is not a read that answered, is OFF and UNREAD, because no parent chose that OFF. A read that answered with a value other than `'1'` is allowed, as before. That is the rule for
+  a restriction set from afar: what could not be read is never taken for empty. The app keeps the flag (`callFxUnread`), and
+  the call room carries it (`setEffects(on, unread)`; the snapshot's `effectsUnread`). Until that read answers, the flags start as OFF and unread (`callFxOff` and `callFxUnread` start `true`, B1), so a call that starts in the gap is judged as an unread OFF and never as allowed. The flag is cleared by a parent's
+  request applied on the tablet (`applyRemoteFxWant`), and by the release-all on the tablet (`remoteLocalRelease`), which turns
+  the effects back on and does NOT tell the phone: no phone asked for that OFF. An unread OFF is listed as its own code, `fx-unread`, in the tablet's
+  list of restrictions (`remoteLocalRestrictions`), never as one a phone set; the release-all sentence names it in its own words (`UNREAD_HELD`, B5: "האפקטים בשיחות כבויים כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו"). A boot read that answers after a request or a release was written on this device does not apply (`callFxSet`, B3). A relaunch reads the switch again, and the answer goes to the phone at once (`fxBoot` calls `remoteStatusChanged`, B2).
+- **The held line names the effects (v1.3.2, A1).** A standing request that holds on this tablet is named in the
+  release-all sentence by its own word (`HELD_WORDS`: `fx` reads 'כיבוי האפקטים בשיחות'), so the parent sees what the
+  release will end.
+
+### 14.5 The call's ring while the app is closed — built in v1.3.2 (unreleased), not yet run on a device
+
+Until v1.3.2 a call rang only while the tablet's app was on the screen: a closed tablet was woken with the ordinary
+notification, and nothing rang. v1.3.2 makes a call ring the tablet the way a phone call does, with the same tune
+inside the app and out of it.
+
+- **The wake carries the kind, and nothing else.** The phone asks for a call's wake with `c: 'call'`
+  (`remotehost.withWake` → `remotelogic.callWakeKind`; `wakelogic.buildWakeRequest`). The relay signs the kind under
+  the MAC (`|call` after the nonce), so a plain request cannot be turned into a call's ring on the wire. The FCM data
+  message carries `c: 'call'` beside `k: 'wake'`. The label names a kind; it is not content: the wake still carries no
+  command, no name and no call data.
+- **The native ring.** `KidsMessagingService` starts `CallRingService` for a wake with `c == 'call'` and posts the
+  ordinary notification for any other wake. The service runs in the foreground (`specialUse`, declared in the
+  manifest; no permission added) on channel `kp_call` (IMPORTANCE_HIGH, no channel sound, a vibration). Its
+  notification reads "שיחה נכנסת" / "ההורה מתקשר" — it names no one — and opens MainActivity from its content and
+  full-screen intent. The service plays the in-app tune (`CALL_RING_NOTES`, mirrored in Java;
+  `test/call-ring.test.mjs` compares the two tables) on the media stream, so the parent's ceiling applies. The
+  ceiling is written natively by `setVolumePolicy` to `kp_audio`/`ceiling`, and the ring only ever lowers the volume
+  to it. The calls switch is kept natively too, and the value pushed is the device's calls switch AND every profile's
+  switch: `pushCallSwitch` writes `kp_call_switch`/`on` through `setCallRinging` (default ON), and a call's wake rings
+  nothing while it is off. A closed app has no profile open, so the picker's rule applies to it (v1.3.2): a ring that a
+  profile has switched off is not sounded, because the app would refuse it at the picker anyway. The app pushes the value
+  at boot, on every change of the device switch, and on every refresh of a profile's switch (a settings write, a
+  profile's opening, a deleted profile).
+- **The ring ends by itself** after 40 seconds (`RING_MS`), when the app takes the ring over (`callRingStop`), when
+  the app refuses a call it has read (`runRemoteCommand`; see "Which refusals end the ring" below),
+  when the call ends, when the task is swiped away (`onTaskRemoved`), and when the service is destroyed.
+- **Which refusals end the ring (v1.3.2, review findings 5 and 6).** A refusal the app reads ends a ring a wake may have
+  started, with two exceptions, both decided in `refusalEndsNativeRing` (remotelogic.js). `not-foreground` does not end
+  it: there the native ring IS the ring, and the caller's own wake asks again. `locked` does not end it either: a
+  non-parent's call under a lock never rang natively, so a stop would silence a PARENT's ring. A cancel that finds no
+  ring of the app's own still ends the native ring (`remoteCallCommand`'s cancel branch): the native ring carries no
+  session id, so a stale cancel can silence a fresh ring of the same device. That is an accepted bound, recorded here. **Open decision (review F1).** A `locked` refusal does not end a ring that the native store let through: such a ring keeps sounding to its 40 seconds, because stopping it would silence a parent's concurrent ring (the reason above). The alternative is to stop the ring on a `locked` refusal too. The code keeps the current rule; the user decides.
+- **Not while the app is on the screen.** `MainActivity` tells the service whether the app is visible
+  (`noteAppVisible`, from `onResume` and `onPause`). While it is, a start does nothing and the app's own ring plays
+  alone. A start the system refuses falls back to the ordinary wake (`RemoteControlService.postWake`), so the child still gets a
+  notification.
+- **In the app.** The in-app ring is `ui/sound.js` `playCallRing`, scheduled from the same `callRingPlan` (triangle
+  notes on WebAudio; it ends by itself at the same 40 seconds). `callSessionNow` stops the native ring when the app's
+  ring takes over (`showRing`, `hideRing`, `stopNativeRing`).
+- **Reach.** The ring's reach window, `CALL_REACH_MS`, is 120 seconds: from the first send until the tablet has taken
+  the ring. The ring's own 40 seconds start only once the tablet has taken it. The window covers the waits the dial
+  performs in their longest order: the wake (8 s), the wait for a closed tablet to come online (60 s), the first
+  receipt (12 s), a forced wake for a tablet that answered `not-foreground` (8 s), the wait before the re-ask (15 s)
+  and the re-send's receipt (12 s). That is 115 seconds, pinned by `test/call-ring-rules.test.mjs`. That chain is a parent's. A child's ring to a closed tablet has no wake and no wait for the tablet to come online
+(review B2): it is written at once, and only the 12-second receipt wait remains, so the caller hears the `no-ack`
+line about 12 seconds after dialling (`background` when the caller's own app is hidden), and the call does not start. The transport's
+  own timeouts are not added: a network that fails there ends the call with its own code. v1.3.2 raised the window
+  from 90 seconds, which did not cover the re-ask.
+- **Re-ask.** A tablet that answers `not-foreground` is online with its app off the screen. It gets one forced wake
+  (`remoteWakeFor`), a 15-second wait, and one re-send. The forced wake is the call's own kind for a parent's ring and a plain wake for a child's (review B2). A cancel never
+wakes anyone.
+- **A cancel is silent (v1.3.2, N3).** With the screen off the engine runs a `call` `cancel` at once (`screenPlan` →
+  `isSilentCallCancel`): it wakes nobody and only ends a ring. A ring, a mute and any junk value still wait for the
+  screen. A closed tablet has no open connection to receive a cancel, so its native ring runs its own 40 seconds (the
+  bound below).
+- **Known bound: a closed tablet rings on after the caller hung up (v1.3.2, N2).** The wake carries no call id and no
+  time, so the tablet cannot tell a cancelled call from a fresh one. A fix needs a timestamped wake or a relay change;
+  neither is built. This is an open question for the user.
+- **A refused notification permission (v1.3.2, N1).** The service does not check the notification permission before it
+  rings. Without it the melody still plays under the parent's ceiling, and Android suppresses the full-screen call
+  notification. Whether a refused permission should stop the ring is an open question for the user. Not verified on a
+  device.
+- **Floating window (v1.3.2, V10).** Leaving the screen clears the app's visible flag (`MainActivity.onPause`), and a floating video is the app leaving the screen. So a parent's call that rings while a video floats sounds the app's own tune beside the floating video. It is not a lock bypass: the native ring checks the lock (`lockedAgainstCalls`) before it sounds, and a floating video does not skip that check. Not verified on a device.
+- **Native hardening (v1.3.2, N4–N7; both java copies).** A start removes the finish timer before it arms its own, so two
+  starts never stack two timers (N4). The parent's ceiling is applied again every 500 ms while the track plays
+  (`RECLAMP_MS`), so a volume press during the ring cannot exceed it, and the re-clamp stops with the track (N5). The wake
+  for a refused start sits in its own `try`, so the ring still ends and the service returns (N6). A track that did not
+  start is released on every way out (N7).
+- **Who is woken.** A PARENT's call wakes an offline tablet the way a command does (`wakeFirst`, `wakePlan`): at most once a
+  minute, only to a device whose card carries its FCM token, and, for a tablet that is not a parent's phone, the call waits for
+  the tablet to come online (`commandMayGo`, 60 s at most); when it never comes up, the call is not sent at all. A parent's phone is woken at once and not awaited (`callWakeAtOnce`): it never
+  publishes a status, so it cannot be seen online. A tablet whose LAST status says calls are off is not woken at all,
+  and its call goes straight into its mailbox (`stat.call === 'off'`). The calls switch is changed only on the tablet
+  itself, behind the parent code, so the app is open when it changes and pushes the change to the native side at once:
+  a closed tablet's ring honours the switch as it was last set. The wake also says whether the SENDER is a parent's
+  device: `p: 'parent'`, beside `c: 'call'`, signed as `|parent` after `|call` (`remotehost.wakeFirst` → `isParentSelf`,
+  `wakelogic.wakeMessage`). The relay accepts `p` only beside `c: 'call'`. The label names a role, not content; a tablet
+  under a lock needs it (the next bullet).
+- **A CHILD's ring is not woken at once (v1.3.2, review B2).** A call from a device that is not a parent's (`isParentSelf`
+  is false) is written to the tablet's mailbox at once, with no wake and no wait for the tablet to come online
+  (`remotehost.withWake`, `childRing`). A tablet that is closed never reads it, so no receipt comes back: after the
+  12-second receipt wait the caller hears the `no-ack` line (`background` when its own app is hidden), and the call does not start. A child's
+  call to a PARENT's device still wakes that device at once, as a plain wake and never as a call (`callWakeAtOnce`;
+  `wakeFirst` makes a child's kind plain). The only wake a child's ring can get is the re-ask's (§14.5, Re-ask): a plain wake, sent once, to a tablet that answered `not-foreground`.
+  **Known bound, open decision for the user (review B2).** The caller of a closed tablet is not refused at once: it hears
+  the `no-ack` line only after the 12-second receipt wait. A
+  refusal would need the tablet's presence on the child's device, and the app does not have it there: the device list
+  is built only while the app watches (§6), and "not on the screen" cannot tell a closed tablet from a backgrounded one,
+  which is still alive and takes the ring through its own not-foreground retry. A refusal sentence at once would need a
+  presence the app would have to carry; the user decides.
+- **The lock windows (v1.3.2; the user's option A).** A tablet under ANY lock — the rest break included — must not let a
+  call from a device that is not a parent's ring it, even with the app CLOSED. The app keeps the tablet's lock windows
+  natively. `callLockWindowsNow` (app.js) reads the three sources through the same readers the locks use: the phone's
+  standing lock (`remoteLockWindow`), the rest break (`scheduledLockWindow`: a countdown or a due break holds from its
+  deadline for its length, and a break already entered holds until its own end) and the folder, sites or site lock
+  (`containLockWindow`: until released is the largest integer JSON reads exactly). `callLockWindows` drops the windows
+  that are over, and `callLockedAt` judges the call inside the app as well (`runRemoteCommand`, `commandGate`'s
+  `callLocked`). `pushCallLock` hands the list to the native side (`KidsNativePlugin.setCallLock` →
+  `CallRingService.setLockWindows`, kept under `kp_call_switch`/`lockWindows`): only when it changed, recorded as sent
+  only once the native side confirmed it, and never two at once. The app pushes at the lock ticker (every 5 s), at every
+  write of a lock (a phone's lock, a rest break's entry and arming, a folder or site lock set or released), at the boot,
+  at a profile switch and at every return to the screen. `CallRingService.start(ctx, fromParent)` refuses a call from a
+  device that is not a parent's while `lockedAgainstCalls` holds; a store the ring cannot read holds (fail closed); a
+  parent's call rings under a lock, as the parent's own way to reach the child. **The refusal is silent**: no ring, no
+  ordinary notification and no app wake. The caller hears the `no-ack` line about 12 seconds after dialling (`background` when its own app is hidden), as for any child's call to a closed tablet (§14.5); nothing shows on the tablet.
+  If a ring sounded anyway (a stale store), the app's own refusal ends it (`runRemoteCommand`), except a `locked` refusal, which does not (open decision F1 above).
+  **Bounds, stated not fixed.** The `p` label is self-declared, as a card's role is: the wake secret is the family's one
+  shared secret, so a device of the family that holds it can label its call as a parent's. The user accepted this bound on 28.12.2026:
+it is recorded here, not fixed. The same kind of bound applies to a call's `from`: `senderIsParent` (`remote.js`) reads the `from` the sender wrote in the call's command and then that id's card, and the result becomes `fromParent`, which the command gate takes as the lock exemption (`commandGate`, `callerParent`). A modified family device can write any parent's id there and pass that exemption with no label at all. The user accepted this path as a bound on 28.12.2026 too, the same class as the label's: every family device holds the family key by design, the database cannot tell its senders apart, and a real check would need a signature per device, which is a redesign. What such a call can start is a ring that a member taps to answer. No join is answered without a tap (§14.4a), so a `from` that a family device writes as a parent's id opens no camera and no microphone. What it does reach is a ring under a lock, a mute of a call member, and a parent's tune on a closed tablet (§14.4a, §14.5). The 28.12 acceptance rests on the premise that a camera opens only after a tap, and V5 keeps that premise (confirmed 29.12.2026). The windows are the tablet's
+  own last-pushed state and are time-bounded natively: a rest break whose settings change while the app is closed is
+  judged on its old deadline until the app opens. A push the native side refused (`setCallLock` answers false) leaves the store with the
+  windows of the last push that landed, so a lock that began since is missing from it and one that ended is still in it,
+  until a later push point succeeds. The later push points are the ticker (every 5 s while the app is open), a lock write,
+  a return to the screen, the boot and a profile switch.
+- **The rest edge (v1.3.2, review finding 1).** When the tablet starts to rest, it hangs up its own part of a call (`callRoom.leaveForRest()`, which is `hangup('rest')`; the other members stay in the call), and it reads a rest
+  only when it HOLDS now: `restingNow` (remotelogic.js) over the phone's standing lock and the rest break, through
+  `callRestEdge` (app.js). A countdown that is still counting is not a rest; a break that is due, or already entered,
+  is one. Before this fix the edge read any scheduled window, a countdown included: a call up when the countdown was
+  armed ended at the arming, and a call started during the countdown never ended when the break began.
+- **Dialing under a lock (v1.3.2, review finding 2; decided for the release, to be confirmed by the user).** A locked
+  tablet places no call. Under ANY lock (the rest break, the phone's lock, a folder or a site lock) a dial is refused
+  with `locked` before any pair, session or ring exists. The tablet shows the call's toast `לא בוצע — המכשיר נעול כרגע` (`endReasonText` → `refusalText`). The room reads the lock synchronously (`lockedNow` in
+  callroom.js, `callLockedHereNow` in app.js), so a dial is never held back to wait for a read. The reader judges the
+  windows last pushed, against the clock on every read; before the first push it reads as locked. The callee's rule
+  above lets only a parent's call ring under a lock, and this dial rule is stricter on purpose. The consequence is a
+  known gap: a parent-started group call under a folder or site lock can leave the locked tablet unlinked to a sibling,
+  because the roster dials it would make are refused. Narrowing the rule to the rest break alone is the alternative; it
+  was not taken.
+- **Bounds, stated not fixed.** A tablet on mute rings silently: the ceiling only lowers the volume. On Android 14
+  and later the full-screen launch needs "Full screen notifications" allowed for the app (Settings → Apps → Special
+  app access); without it the wake arrives as a heads-up notification and the child taps it. The relay's quota is
+  shared with commands. A tablet on v1.3.0 or 1.3.1 (call-capable, but without this ring) receives the call's wake as
+  an ordinary one: its notification shows and no tune sounds, and the call itself is judged when its app opens.
+- **Open decision (review F2): a profile open in the background.** The closed-app ring reads the switch of EVERY profile (`pushCallSwitch` → `allProfilesAllowed`), so when the app is in the background with a profile open, one profile switched OFF silences the ring for the open profile as well. The alternative is the open profile's own switch, which is what the in-app rule uses. The code keeps the current rule; the user decides.
+- **Resolved (review F5, A2): a call and a plain wake no longer share one in-flight wake.** `commandMayGo` keys its in-flight wake by the kind (`wakeKey`, `remotehost.js`): a call joins only a call's wake, and a plain command only a plain one, so a call never goes out without `c: 'call'` by joining a wake sent for something else. Two calls to one device still share one wake.
+- **Verified so far.** Node: `call-ring-rules` (the tune, the ring's timeline, the reach arithmetic, the wake kind),
+  `call-ring-glue` (the sound over a fake AudioContext, the platform wrappers), `call-app-wiring` (the overrides and
+  the imports, the refused call's stop), `call-ring` (the service's order, channel, ceiling, end and start guard, the
+  calls switch's default and write, the manifest), and `remote-native` (the seven pinned pairs, byte-identical). The lock windows: `call-lock` (the three sources, what is over is dropped, junk holds nothing, a phone's lock, a rest break, a folder or site lock, and the command gate under any lock), `call-ring-glue` (`setCallLock` hands the windows under the key the ring reads, and answers false where it cannot), `call-app-wiring` and `remote-wiring` (the push points, the one reader of the rest break, the judging of a command under a lock), `wakelogic` and `remotehost-wake` (the parent's label only beside a call and signed after its kind; a parent's plain wake goes out unlabelled), `call-ring` (the store's order, its fail-closed reads and its element check), and, in `remote-wiring`, the wait branch, which reads the sender's card only until the wake for that command has gone.
+  Planted regressions: 23 on the native guards, 12 on the pure rules and their pins, 14 on the glue, and 12 on the
+  calls switch (its native guard, its push at boot and on every change, the refused call's stop, the wrapper). The lock windows: 40 planted regressions, of which 36 went red on the test that owns them, each for its own reason; the other 4 were equivalent and were not pinned but deleted: `remotelogic.remoteLockWindow`'s `expired` clause (`evalRemoteLock` already answers 'off' for an expired lock), the `typeof` checks beside `Number.isFinite` in `callLockPair` and `callLockedAt`, and the `kind === 'call'` guard in `remotehost.wakeFirst` (`sendWake` already sends the label only beside a call). The
+  debug build compiles and packs (`assembleDebug`, 2026-12-27: BUILD SUCCESSFUL). `aapt2 dump badging` on the packed APK (`com.assaf.kidsplayer.dev`, versionName 1.3.1-dev) lists the same 19 `uses-permission` entries as the build before this change, so v1.3.2 adds no permission to the
+  manifest. **Not run on a device**: delivery to a closed tablet, the notification and its full-screen launch, the
+  loudness at the ceiling, each stop path, the switch with the app closed, the lock windows (four items under the heading below: a call from a device that is not a parent's under a lock, a parent's call under a lock, a rest break maturing while the app is closed, a folder or site lock set from a phone), and the relay redeployed. The device items are in [TESTING.md](TESTING.md), "Call ring while the
+  app is closed (v1.3.2)".
+- **Verified after the independent review (28.12.2026).** Node: `call-review-fixes` (nine tests: the rest edge's pure
+  rules and its wiring, the refusal rule, the dial's order under the lock, the room's look, the mute hook and their
+  source pins) and `callroom` (40 tests, now with the dial lock, a reader that throws, the look kept across a new link
+  and the mute hook on a fresh open, and a remote stream's repaint of the room) and `call-stream-repaint` (one test: a
+  stream repaints the room); all 50 green in the three files, and the full suite (`npm test`) 1904 tests, all green. Planted: 19 new regressions across findings 1 to 6, each red
+  on the test that owns it, and the 27 earlier ones still red (46 of 46). Finding 4's trigger is narrow: it needs the
+  last lens holder to end inside the async gap of a join's accept (the accept that runs on the child's tap, V5 of 28.12.2026; before V5, also an auto-accept), a window the rig cannot time, so the room-level
+  behaviour is pinned by the share-level test and the wiring guard, not by a race test. **Not run on a device**: a
+  locked tablet placing no call, and a call across a rest break's countdown (the device items are in
+  [TESTING.md](TESTING.md), "Call ring while the app is closed (v1.3.2)").
+- **Browser check of the call screen (28.12.2026; the dev server, the real panel in `ui/callpanel.js`, empty streams, no call, no camera, no microphone).** A four-member call painted in a grid: each name, the muted and asking badge on the one muted member, the parent's mute button only on live, unmuted members, and the tray up on the call, hidden after `CALL_TRAY_MS` (5 s), and back on a touch. Its mute, look, add and hang-up buttons are the top element at their centres. The look sheet lists three tints, five corner emoji and the symbol avatars (eight symbols and "none"); each group has its own "none" entry. The picker lists only the callable devices (the TV box, the device itself and the excluded members are left out); the ring card and the picker sit above the call; the banner shows and clears; the console was empty. The check found one gap, now fixed: a stream that arrived after the room's last paint left its tile with no name until the next paint, so the pair's stream now repaints the room (`makePair` in `callroom.js`), pinned by the `callroom` test and by `call-stream-repaint.test.mjs`; a planted removal of the repaint is red. Not verified here: a real call, the stream itself, and any device (the device items are in [TESTING.md](TESTING.md)).
+
+- **Verified after the second review of the call ring (28.12.2026; the fixes B1–B10, A2 and B2).** Node: the full suite (`npm test`) 2002 tests, all green. New or changed tests: `remotehost-wake` (a child's ring is written with no wake and no online wait, whether the tablet is online or not; a child's ring to a parent's device is a plain wake, sent at once; a child's forced retry is a plain wake; a call and a plain command keep separate in-flight wakes; a parent's ring to a parent's offline device is sent at once; a plain wake does not stand in for a ring inside the minute), `call-review-fixes` (the lock sources as lists), `call-app-wiring` (the boot read's rejection, the chained switch pushes, the ticker's retries, the lock sources of a closed app), `remotelogic` (a tablet in the background is away) and `call-ring` (the wake's route: a parent's call only). `remotehost-wake` ran three times in parallel, green each time. Planted: 10 regressions across these rules, each red on the test that owns it. **Not run on a device**: everything above; the device items are in [TESTING.md](TESTING.md), "Call ring while the app is closed (v1.3.2)".
+
 ## 15. Release gate (user directive)
 
 This version is not released until all of these hold:
@@ -1541,6 +1827,20 @@ What holds in the 1.3.1 tree (the review fixes of v1.3.0: §4.1, §7.2, §8.2, �
 - **Browser verification**: not run; the in-app preview is not enabled on this install.
 - **Independent review**: none of the 1.3.1 diff. Its findings are those of the review of 1.3.0 (§15.1), each answered by a fix and a test.
 - **Decision**: released on the maintainer's go-ahead of 27.12.2026, with the device checklist, the planted regressions for every guard, the browser run and an independent review of this diff still open, as 1.2.0 and 1.3.0 were released with their gaps recorded here.
+
+### 15.3 v1.3.2 against the gate (not released)
+
+What holds in the v1.3.2 working tree: the call-effects switch (§14.4b), the group call's controls and look and the picture's quality policy (§14.4a), the call's ring while the app is closed (§14.5), and the review fixes of the self-check and the native ring.
+
+1. **Documentation.** This file, TESTING.md (the device items of each v1.3.2 feature, and the planting numbers), REMOTE_SETUP.md ("Updating the database rules (v1.3.2)" and "Updating an existing relay (v1.3.2)"), and ARCHITECTURE.md (the new modules). **Not updated: CLAUDE.md.** Its v1.3.2 entry lacks the `fx` line, still gives the 15 s figure and the 1740-test count (the suite now has 1994). That edit awaits the maintainer's approval.
+2. **Tests for new behaviour.** Every new behaviour has a test. The decisions are pure modules (`callfx.js`, `callquality.js`, `callroomlogic.js`, `calllogic.js`, and the rules in `remotelogic.js` and `selfchecklogic.js`); the wiring that node cannot run is pinned by source guards.
+3. **Planted regressions.** Every guard of this change was proven red on a planted regression. The screen word of the status (review B6, the fix of 28.12.2026) has three more, each red on the test that guards it: the tablet's publish, the reader and the phone's line. The final numbers are in TESTING.md: the review spec 24 of 24, the call-ring and wake spec 36 of 36, the self-check spec 13 of 13, and the picture's quality policy 57 of 61, where the other 4 are equivalent and not pinned. The first runs left 16 survivors: 4 real gaps (now pinned by new tests), 11 mutants that the sweep's own test lists did not name (corrected, and red in the files that pin them), and 1 mutation the runner refused (re-planted).
+4. **The whole suite green.** `npm test`: 1995 of 1995 on the working tree, run on 28.12.2026 after the B6 fix (the one new test is the status's screen word).
+5. **Browser verification.** Run on 28.12.2026 for the call-effects switch, in the two-origin rig of the dev server: a keyless copy of `www` taken BEFORE the B6 fix in item 3, the emulator under `/__rtdb`, a stubbed native bridge and a stubbed Drive. The family key was written into both devices' stores, so the backup's pairing was not run. Verified: (a) the release-all on the tablet sets the stored value back to `'0'`, the phone's switch shows on, and a reload does not apply the released request again; (b) an OFF request from the phone is applied on the tablet, and the phone's receipt reads "בוצע ✓✓"; (c) a look sent while OFF is refused with `fx-off`, and the phone's receipt says why; (d) a request sent while the tablet's screen is dark is held and not applied, and is applied once the screen is back. The screen was simulated through the engine's screen flag, not a real screen; (e) with the switch off, the call panel shows "האפקטים כבויים לפי בחירת ההורה" in place of the effects, hides the chips, the reactions and the look button, and keeps the mute, and the unread sentence renders too (a module-level render with a stub call, not a real call). The run found defect B6, the card's "send again" for a request the tablet was holding; it is fixed (§14.4b). Still open: the self-check press in the browser, and the group call's tray and look, which were not run.
+6. **Independent review.** Open. The user's gate requires an independent review of the final tree, and no reviewer has read it.
+7. **Release machine.** `npm run apk` passed for this tree on 2026-12-28: `app-debug.apk` (7.0 MB), versionName 1.3.1-dev, versionCode 10301, applicationId `com.assaf.kidsplayer.dev`. The packed assets equal `www`, apart from the Capacitor `cordova*.js` files. Open: the device checklists (TESTING.md, the v1.3.2 sections), the live database rules ("Updating the database rules (v1.3.2)" in REMOTE_SETUP.md), and the relay redeploy ("Updating an existing relay (v1.3.2)" in REMOTE_SETUP.md). The call-effects switch is offered only to a tablet that reports 1.3.2 or later (`FX_FROM`). This tree still reports 1.3.1, so a device check of the switch needs the version bump, which is part of the release decision.
+
+**Decision:** not released. `package.json` stays at 1.3.1; the bump, the tag and the push wait for the maintainer's go-ahead (§15).
 
 ## 16. Handoff for the next session
 

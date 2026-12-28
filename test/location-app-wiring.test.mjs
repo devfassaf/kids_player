@@ -154,7 +154,9 @@ test('the locate judge is told when the banner is covered (the peek\'s own rule)
   const deps = block(APP, 'function locationDeps(');
   assert.match(deps, /covered: \(\) => siteViewerOpen \|\| !!document\.fullscreenElement \|\| callActive\(\),/,
     'a ringing or live call (its banner hides #loc-banner) must count as covered');
-  assert.match(block(APP, 'function callActive('), /st !== 'idle' && st !== 'ended'/, 'callActive is the ringing-or-live test');
+  // v1.3.2: a call is the room's. The room's live set is the ringing-or-live one (callroom.js activeRecs: not
+  // idle, not ended); callroom.test.mjs pins that behaviourally ("isActive: a pair that rings or is live …").
+  assert.match(block(APP, 'function callActive('), /callRoom\.isActive\(\)/, 'callActive asks the call room whether a pair rings or is live');
   assert.match(deps, /if \(f\.error\) throw \{ code: f\.error \};/);
   assert.ok(deps.indexOf('if (f.error)') < deps.indexOf('return { lat: f.lat'), 'a refusal is never read as a fix');
   assert.match(deps, /deviceName: \(\) => \{ const r = remoteNow\(\); return r \? r\.state\(\)\.name : ''; \},/);

@@ -490,9 +490,14 @@ test('the app itself captures NOTHING outside peek.js — and the one door to th
   assert.deepEqual(Object.keys(COMMANDS).sort(),
     // v1.3.0 — the three new verbs, each a product decision (docs/REMOTE_CONTROL.md §14.3–§14.4):
     // `call` (the live video call), `screen` (the device-admin screen-off), `locate` (the location read)
-    ['call', 'exit', 'home', 'locate', 'media', 'next', 'pause', 'peek', 'ping', 'play', 'profile', 'refresh', 'rename', 'resume', 'ring', 'say', 'screen', 'stop', 'volume'],
+    // v1.3.2 — `look` (a parent changes the filter or the symbol avatar of a call's picture on this device;
+    // docs/REMOTE_CONTROL.md §14.4): a new verb, refused under every lock. It is in the catalog as approved on
+    // 27.12.2026; the catalog review of the verb is still open.
+    ['call', 'exit', 'home', 'locate', 'look', 'media', 'next', 'pause', 'peek', 'ping', 'play', 'profile', 'refresh', 'rename', 'resume', 'ring', 'say', 'screen', 'stop', 'volume'],
     'the command catalog changed — a new verb is a new thing a phone can do to a child\'s tablet, and belongs in a review');
-  assert.deepEqual(Object.keys(WANTS).sort(), ['contain', 'dim', 'lock', 'volmax'],
+  // `fx` (v1.3.2, REMOTE_CONTROL.md §14.4b): the device's call-effects switch — a standing request added to the catalog
+  // by the change that introduced it, pinned here so that a further addition is a visible review item again
+  assert.deepEqual(Object.keys(WANTS).sort(), ['contain', 'dim', 'fx', 'lock', 'volmax'],
     'the desired-state catalog changed — a new standing restriction belongs in a review');
   assert.ok(Object.isFrozen(COMMANDS) && Object.isFrozen(WANTS), 'a catalog can be extended at runtime');
 });
@@ -532,7 +537,10 @@ test('the parent tab builds its DOM by hand, only READS the library, and says on
   const panel = code('ui/remotepanel.js');
   // v1.3.0: locationlogic.js (the map link and the history rows) and wakesettings.js (the relay
   // address's shape) are PURE — no DOM, no network, no device — so the tab may read them.
-  assert.deepEqual(importsOf(panel), ['../db.js', '../locationlogic.js', '../medialogic.js', '../remotehost.js', '../remotelogic.js', '../search.js', '../wakesettings.js', './modal.js', './toast.js'],
+  // v1.3.2: selfchecklogic.js is PURE too (the self-check's judgement and report: no DOM, no device, no network).
+  // v1.3.2: callfx.js is PURE too (the look's names and labels: data only, it imports nothing), so the tab may read the
+  // looks it sends — the same tables the tablet reads, so a filter or a symbol cannot be named differently on the phone.
+  assert.deepEqual(importsOf(panel), ['../callfx.js', '../db.js', '../locationlogic.js', '../medialogic.js', '../remotehost.js', '../remotelogic.js', '../search.js', '../selfchecklogic.js', '../wakesettings.js', './modal.js', './toast.js'],
     'the parent tab imports a module outside its lane (app.js is a cycle; platform.js would let a view drive the device; ' +
     'drivemedia.js would let it talk to Drive — it is HANDED its three verbs)');
   // A device's NAME, a video's TITLE and a child's message come from other devices: as
@@ -564,7 +572,7 @@ test('the parent tab builds its DOM by hand, only READS the library, and says on
   // on screen, and the advanced form shows what is stored — whichever field stored it.
   // Found by hand: "the address was removed" stayed beside "saved", over a field still empty.
   const saveUrl = fnBody(panel, 'async function saveUrl(', 'remotepanel.js');
-  assert.match(saveUrl, /^\{\s*const answer = urlResultText\(await writeRemoteDbUrl\(input\.value\)\);\s*urlEngine = remoteNow\(\);\s*setMsg\(els\.notice, null\);\s*setMsg\(els\.urlMsg, null\);\s*setMsg\(line, answer\);\s*(?:await )?loadUrl\(\);\s*\}$/,
+  assert.match(saveUrl, /^\{\s*if \(!urlReadOk\) \{ setMsg\(line, \{ text: '[^']*', kind: 'err' \}\); return; \}\s*const answer = urlResultText\(await writeRemoteDbUrl\(input\.value\)\);\s*urlEngine = remoteNow\(\);\s*setMsg\(els\.notice, null\);\s*setMsg\(els\.urlMsg, null\);\s*setMsg\(line, answer\);\s*(?:await )?loadUrl\(\);\s*\}$/,
     'remotepanel.js: an address saved in one field leaves the other field\'s older answer — or its stale value — on the screen, or loses its own answer to the next repaint');
   assert.equal(count(panel, /\bwriteRemoteDbUrl\(/g), 1,
     'remotepanel.js: a database address is stored outside saveUrl — its answer would not replace the other field\'s');
@@ -602,17 +610,28 @@ test('the parent tab builds its DOM by hand, only READS the library, and says on
     'remotepanel.js: the address field no longer tells a typed address from the one it was given — a field that was only tapped keeps an address the family has left, or an edit is taken away');
   assert.equal(count(panel, /\burlLoaded\b/g), 3,
     'remotepanel.js: what the address field was last given is written somewhere else — an edit would pass for an untouched field');
+  // a store that could not be READ is not an empty address (pre-release review): the form says so, keeps what it shows, and
+  // refuses a save until a read has answered — a blank form saved would move the whole family to the build's database
+  assert.match(fnBody(panel, 'async function loadUrl(', 'remotepanel.js'),
+    /let u;\s*try \{ u = await readRemoteDbUrl\(\); \} catch \{\s*urlReadOk = false;[^]*?return;\s*\}\s*urlReadOk = true;\s*const own = u\.own \|\| '';/,
+    'remotepanel.js: an address form whose store could not be read is shown as an empty address, and its blank save would be written');
+  assert.equal(count(panel, /\burlReadOk\b/g), 4,
+    'remotepanel.js: the read flag of the address form is written or read somewhere else — a save could pass for a form that was never read');
 });
 
 /* ------------------------------------------------------------------ commands */
 
 test('a command is judged against the screen BEFORE it runs, and a late one is judged again (v1.2.0)', () => {
   const run = fnBody(app, 'async function runRemoteCommand(');
-  const gate = at(run, 'const refuse = commandGate(type, { ...(await remoteGateState()), callerParent });', 'runRemoteCommand',
+  const gate = at(run, 'const refuse = commandGate(type, { ...(await remoteGateState()), callerParent, callLocked });', 'runRemoteCommand',
     'the command no longer passes through commandGate with the live screen state');
   assert.match(run, /const callerParent = !!judged && judged\.fromParent === true;/,
     'the gate is no longer told whether the sender is a parent\'s device');
-  const refusal = at(run, 'if (refuse) return { ok: false, code: refuse };', 'runRemoteCommand', 'a refused command still runs');
+  // a refusal is a block of its own that ends in its return: v1.3.2 stops a call's native ring inside the block first,
+  // so a refusal that lost its return would run the verb below it
+  const refusal = at(run, 'if (refuse) {', 'runRemoteCommand', 'a refused command still runs');
+  assert.match(block(run, refusal), /return \{ ok: false, code: refuse \};/,
+    'runRemoteCommand: the refusal no longer returns — a refused command would run');
   const sw = at(run, 'switch (type) {', 'runRemoteCommand', 'lost the dispatch');
   assert.ok(gate < refusal && refusal < sw, 'runRemoteCommand: the gate no longer stands in front of the dispatch');
   // the dispatch is closed: exactly these verbs, and an unknown one is refused, never guessed.
@@ -622,7 +641,8 @@ test('a command is judged against the screen BEFORE it runs, and a late one is j
   // `locate` and `screen` (v1.3.0, Phase 2) and `call` (v1.3.0, Phase 3) are each judged BEFORE anything
   // runs: locationlogic.judgeLocate, the device admin's own refusal, calllogic.judgeRing. Listed here, so
   // a new verb is a decision made in this file and not an accident in the switch.
-  assert.deepEqual(cases, ['call', 'exit', 'home', 'locate', 'media', 'next', 'pause', 'peek', 'play', 'profile', 'refresh', 'resume', 'ring', 'say', 'screen', 'stop', 'volume'],
+  // `look` (v1.3.2, decision 4): a call's filter or avatar, judged against the same lock windows as a call and kept for the next call
+  assert.deepEqual(cases, ['call', 'exit', 'home', 'locate', 'look', 'media', 'next', 'pause', 'peek', 'play', 'profile', 'refresh', 'resume', 'ring', 'say', 'screen', 'stop', 'volume'],
     'the app executes a verb this guard does not know');
   assert.match(run, /case 'peek': return remotePeekCommand\(cmd\);/,
     'the overt peek is no longer dispatched — or it is dispatched through something else');
@@ -643,10 +663,11 @@ test('a command is judged against the screen BEFORE it runs, and a late one is j
   // who is calling — a parent's call refused under a lock, anyone's passed
   const remoteJs = code('remote.js');
   const exec = fnBody(remoteJs, 'async function execute(', 'remote.js');
-  const readAt = at(exec, "const fromParent = cmd.t === 'call' ? await senderIsParent(cmd.from) : false;", 'remote.js',
-    'the sender of a call is no longer read before the handler runs');
-  assert.ok(readAt < at(exec, 'runCommand(cmd, { fromParent })', 'remote.js', 'the handler is no longer told who sent the command'),
-    'the sender is read AFTER the handler has started');
+  // E3: the sender is read INSIDE the handler's bound, so a slow card read is a slow command (bounded), never an unbounded wait
+  at(exec, "bounded(async () => runCommand(cmd, { fromParent: cmd.t === 'call' ? await senderIsParent(cmd.from) : false }), HANDLER_TIMEOUT_MS)", 'remote.js',
+    'the sender of a call is no longer read inside the handler\'s bound, or the handler is no longer told who sent the command');
+  assert.ok(!exec.includes("const fromParent = cmd.t === 'call' ? await senderIsParent(cmd.from) : false;"),
+    'the sender is read OUTSIDE the bound again (E3)');
   const sender = fnBody(remoteJs, 'async function senderIsParent(', 'remote.js');
   assert.match(sender, /card\.role === 'parent'/, 'a sender is a parent only when its own card says so — that test is gone');
   assert.match(sender, /if \(card\.at < top && !\(top > serverNow\(\) \+ MAX_FUTURE_MS\)\) return false;/,
@@ -768,11 +789,12 @@ test('each verb does the narrow thing its name says — no verb is a way around 
   // standing requests: a closed list, and a policy is remembered only once the device took it
   const want = fnBody(app, 'async function applyRemoteWant(');
   const names = [...want.matchAll(/if \(name === '(\w+)'\) return (\w+)\(plan\);/g)].map((m) => `${m[1]}:${m[2]}`).sort();
-  assert.deepEqual(names, ['contain:applyRemoteContainWant', 'dim:applyRemoteDim', 'lock:applyRemoteLockWant', 'volmax:applyRemoteVolumePolicy'],
+  assert.deepEqual(names, ['contain:applyRemoteContainWant', 'dim:applyRemoteDim', 'fx:applyRemoteFxWant', 'lock:applyRemoteLockWant', 'volmax:applyRemoteVolumePolicy'],
     'a standing request is dispatched to something this guard does not know');
   assert.match(want, /return \{ ok: false, code: 'unsupported' \};\s*\}$/, 'an unknown standing request is no longer refused');
   const lockWant = fnBody(app, 'async function applyRemoteLockWant(');
-  assert.match(lockWant, /const rec = remoteLockRecord\(plan, Date\.now\(\)\);\s*if \(!rec\) return \{ ok: false, code: 'bad' \};\s*await setRemoteLock\(rec\);/,
+  // v1.3.2: the write's answer is read (a lock the store refuses is not said to be kept), so the call sits inside that check
+  assert.match(lockWant, /const rec = remoteLockRecord\(plan, Date\.now\(\)\);\s*if \(!rec\) return \{ ok: false, code: 'bad' \};[\s\S]{0,260}?setRemoteLock\(rec\)/,
     'a lock is stored without going through the pure record rule');
   assert.match(lockWant, /startLockTicker\(\);\s*await tickScheduledLock\(\);/, 'a lock set from afar waits for the next tick instead of appearing at once');
   // the phone's release opens a break that is ON, and never resets the countdown to the next one
@@ -914,6 +936,26 @@ test('the remote lock is the DEVICE\'s: asked first, opened by the parent code h
   assert.match(fnBody(app, 'function startLockTicker('), /remoteTick\(\)\.catch\(\(\) => \{\}\);/, 'the lock tick lost its remote half (the countdown chip, a landing still owed)');
 });
 
+test('a standing request the store REFUSES is answered as NOT DONE: the lock record changes only after its write is kept (v1.3.2, decision 2026-12-28)', () => {
+  const set = fnBody(app, 'async function setRemoteLock(');
+  const written = at(set, 'await prefSet(REMOTE_LOCK_KEY, JSON.stringify(next));', 'setRemoteLock', 'the lock record is no longer written first');
+  const refused = at(set, '} catch { return false; }', 'setRemoteLock', 'a refused write is no longer reported as not kept');
+  const changed = at(set, 'remoteLockRec = next;', 'setRemoteLock', 'lost the record change');
+  assert.ok(written < refused && refused < changed, 'the record changes only after its write is kept — a refused write leaves the lock as it was');
+  assert.ok(set.lastIndexOf('return true;') > changed, 'a kept write is no longer reported as kept');
+  const lockWant = fnBody(app, 'async function applyRemoteLockWant(');
+  assert.match(lockWant, /if \(!\(await setRemoteLock\(null\)\)\) return \{ ok: false, code: 'error' \};/, 'a release the store refuses is still said to be done');
+  assert.match(lockWant, /if \(!\(await setRemoteLock\(rec\)\)\) return \{ ok: false, code: 'error' \};/, 'a lock the store refuses is still said to be kept');
+  const pref = fnBody(app, 'async function writeRemotePref(');
+  assert.match(pref, /return true;/, 'a kept preference is no longer reported as kept');
+  assert.match(pref, /catch \{ return false; \}/, 'a refused preference is no longer reported as not kept');
+  for (const name of ['async function applyRemoteVolumePolicy(', 'async function applyRemoteDim(']) {
+    const body = fnBody(app, name);
+    assert.match(body, /const kept = await writeRemotePref\(/, `${name} does not read whether its value was kept`);
+    assert.match(body, /kept \? \{ ok: true \} : \{ ok: false, code: 'error' \}/, `${name} says "done" for a value the store refused`);
+  }
+});
+
 test('the tablet RESTED: a lock from a phone that held it restarts every break countdown — stamped where the lock is written (v1.2.0)', () => {
   // ONE writer. The rest is stamped in the same synchronous step that changes the record:
   // an evaluation that could see "no lock" one await before "the tablet rested" reads the
@@ -942,8 +984,12 @@ test('the tablet RESTED: a lock from a phone that held it restarts every break c
 
   // …and the break is judged with it: through the pure rule, on this device's clock
   const evalLock = fnBody(app, 'async function evalActiveLock(');
-  assert.match(evalLock, /const armedAt = armedAfterRest\(await prefGet\(lockArmedKey\(pid\)\), await loadRemoteRested\(\), Date\.now\(\)\);/,
-    'the break\'s countdown is judged without the rest — a lock that ends drops the child into the profile\'s own break');
+  assert.match(evalLock, /await readScheduledLock\(pid\)/,
+    'the break is judged without the reader that applies the rest — a lock that ends drops the child into the profile\'s own break');
+  // the armed stamp has ONE reader, and it applies the rest. The call lock's windows read the break through the same reader (v1.3.2)
+  const sched = fnBody(app, 'async function readScheduledLock(');
+  assert.match(sched, /const armedAt = armedAfterRest\(await prefGet\(lockArmedKey\(pid\)\), await loadRemoteRested\(\), Date\.now\(\)\);/,
+    'the countdown is read without the rest — a lock that ends drops the child into the profile\'s own break');
   assert.equal(count(app, /\barmedAfterRest\(/g), 1, 'the countdown is judged in a second place');
   assert.equal(count(app, /prefGet\(lockArmedKey\(/g), 1, 'the armed stamp is read by something that does not know about the rest');
 });
@@ -1924,12 +1970,13 @@ test('the screen rule is wired: a command or a want that needs the screen is def
     'the want screen rule is not between the future verdict and the nonce: a deferred want would be counted as seen and never run when the screen comes on');
   assert.ok(pass.includes('wantDeferred[name] = envelope.n;') && pass.includes('wakeOnce(`want:${name}:${envelope.n}`);'),
     'a deferred want is no longer remembered, or the app is no longer woken once for it');
-  const cmdRule = at(pass, "screenPlan({ type: cmd.t, screenOn }) === 'wait'", 'remote.js', 'the command loop has no screen rule');
+  const cmdRule = at(pass, "screenPlan({ type: cmd.t, value: cmd.x, screenOn }) === 'wait'", 'remote.js', 'the command loop has no screen rule');
   const noted = at(pass, 'const noted = noteCommand(home, { cmd, cmdId: key', 'remote.js', 'the command is no longer noted through the same path');
   assert.ok(cmdRule < noted,
     'a command that needs the screen is noted (judged, remembered, answered) before the screen rule: it would be refused as stale while the app is off the screen');
-  assert.ok(pass.includes('deferredKeys.add(key);') && pass.includes('wakeOnce(key);'),
-    'a deferred command is no longer counted, or no longer wakes the app');
+  assert.ok(pass.includes('deferredKeys.add(key);') && pass.includes('const kind = callWakeKind(cmd.t, cmd.x);') && pass.includes('wakeOnce(key, kind, fromParent);')
+    && pass.includes("const fromParent = kind === 'call' && !wokenKeys.has(key) ? await senderIsParent(cmd.from) : false;"),
+    'a deferred command is no longer counted, or no longer wakes the app with its kind (v1.3.2: a waiting ring rings with the call sound, names its sender, and reads its sender\'s card only until the wake is due, not on every pass)');
   const waiting = block(eng, at(eng, 'const wantWaiting = () => {', 'remote.js', 'wantWaiting moved'));
   assert.ok(waiting.includes('wantDeferred[name] !== wants[name].n'),
     'wantWaiting counts a deferred want as waiting: the tick would run the inbox every 2 s for as long as the screen is dark');
@@ -1970,8 +2017,19 @@ test('the permanent service follows the one switch: it is asked for from the scr
   assert.ok(leaving < stop, 'the service is decided before the process is marked as leaving: it would be kept');
   assert.match(host, /onRemoteBeat\(\(\) => \{ try \{ if \(engine\) engine\.beat\(\); \}/,
     'the heartbeat no longer reaches the engine: a permanent service with a dead beat looks offline within a minute');
-  assert.ok(host.includes('wakeScreen: () => remoteWakeApp(),'),
-    'the engine no longer wakes the app for a command that waits for the screen');
+  assert.ok(host.includes("wakeScreen: (key, kind, parent) => remoteWakeApp(kind === 'call' ? 'call' : null, parent === true),"),
+    'the engine no longer wakes the app for a command that waits for the screen, or drops the wake kind (v1.3.2)');
+});
+
+test('a call that waits for the screen names its SENDER to the wake: the sender is read before the one wake, and the wake carries it on (v1.3.2)', () => {
+  const engineSrc = code('remote.js');
+  const inbox = fnBody(engineSrc, 'async function processInbox(', 'remote.js');
+  const read = inbox.indexOf('await senderIsParent(cmd.from)');
+  const raised = inbox.indexOf('wakeOnce(key, kind, fromParent);');
+  assert.ok(read >= 0 && raised > read,
+    'the wake of a waiting ring is raised before its sender is read: the native ring could not let a parent through a lock');
+  assert.match(engineSrc, /function wakeOnce\(key, kind = null, parent = false\) \{[\s\S]*?wakeScreen\(key, kind, parent === true\)/,
+    'the wake does not carry the sender\'s label on to the app');
 });
 
 test('the platform wrappers of the service call the native methods they name, and believe a start only when the native side confirmed it', () => {
@@ -1981,8 +2039,9 @@ test('the platform wrappers of the service call the native methods they name, an
     'the start does not ask the native side, or believes a start it did not confirm');
   assert.ok(fnBody(plat, 'export async function stopRemoteService(', 'platform.js').includes('kids.stopRemoteService()'),
     'the stop does not reach the native side');
-  assert.ok(fnBody(plat, 'export async function remoteWakeApp(', 'platform.js').includes('kids.remoteWake()'),
-    'the wake does not reach the native side');
+  const wake = fnBody(plat, 'export async function remoteWakeApp(', 'platform.js');
+  assert.ok(wake.includes('kids.remoteWake(') && wake.includes("{ kind: 'call', parent: parent === true }"),
+    'the wake does not reach the native side, or a call wake no longer names its kind (v1.3.2)');
   assert.match(plat, /kids\.addListener\('remoteBeat', /, 'the heartbeat is not listened to');
 });
 

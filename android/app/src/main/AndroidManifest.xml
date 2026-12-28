@@ -109,6 +109,18 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps a parent's remote control of this device connected while the app is off the screen." />
         </service>
+        <!-- v1.3.2 (docs/REMOTE_CONTROL.md §14.4) — the RING of an incoming video call while the app is closed: started
+             only by a call's wake (KidsMessagingService, or the plugin's remoteWake with kind 'call'), it sounds the call's
+             melody for its 40 seconds and ends. No permission of its own: the specialUse grant is declared with the others
+             below, and its one notification is the full-screen call screen the child answers. -->
+        <service
+            android:name=".CallRingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Rings an incoming video call from a parent while the app is closed." />
+        </service>
         <!-- v1.3.0 (docs/REMOTE_CONTROL.md §14.3) — device admin for ONE policy, force-lock
              (res/xml/device_admin.xml): a parent can turn the screen off from afar. A person
              switches it on by hand on the device and can switch it off in the settings. -->
@@ -190,8 +202,9 @@
          (declared above since v1.0.63) also carries the wake's notification. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <!-- v1.3.0 Phase 2: the parent's WAKE (KidsMessagingService) shows the app full-screen through
-         setFullScreenIntent, and on Android 14 and later that needs this permission. It is a
+    <!-- v1.3.0 Phase 2: the parent's WAKE (KidsMessagingService) and, since v1.3.2, a closed tablet's CALL ring
+         (CallRingService, its notification) show the app full-screen through setFullScreenIntent, and on
+         Android 14 and later that needs this permission. It is a
          special app access there: the person holding the device must allow it in Settings,
          Special app access, Full screen notifications (docs/REMOTE_SETUP.md says so). Without the
          grant the wake still arrives as an ordinary heads-up notification. -->

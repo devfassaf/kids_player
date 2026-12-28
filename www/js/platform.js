@@ -572,10 +572,38 @@ export async function stopRemoteService() {
 
 /** Put the app on the screen for a command that waits for it: one full-screen notification on
  *  the same wake channel the relay's FCM message uses. */
-export async function remoteWakeApp() {
+export async function remoteWakeApp(kind, parent = false) {
   const kids = plugin('KidsNative');
   if (!kids || !kids.remoteWake) return false;
-  try { await kids.remoteWake(); return true; } catch { return false; }
+  // 'call': the tablet rings the call with its own sound (v1.3.2); any other kind is the plain wake. `parent`: the call's
+  // SENDER is a parent's device, so the native side lets it past a tablet's lock (only a call carries it)
+  try { await kids.remoteWake(kind === 'call' ? { kind: 'call', parent: parent === true } : {}); return true; } catch { return false; }
+}
+
+/** Stops a call's native ring: the app's own ring has taken over, or the call is over (v1.3.2). */
+export async function callRingStop() {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.callRingStop) return false;
+  try { await kids.callRingStop(); return true; } catch { return false; }
+}
+
+/** Hands the tablet's call-lock windows to the native store (v1.3.2): the ring refuses a call from a device that is not a
+ *  parent's while the tablet is in one of them, even with the app closed. `windows` is [[from, until], …] of absolute ms.
+ *  → true only when the native side stored them; a false keeps the windows already there. Never throws. */
+export async function setCallLock(windows) {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.setCallLock) return false;
+  // v1.3.2 (review B8): a value that is not a list of windows is refused HERE. It used to travel as "[]", and "[]" clears every
+  // lock in the native store — a fail-open answer to a bad call
+  if (!Array.isArray(windows)) return false;
+  try { await kids.setCallLock({ windows: JSON.stringify(windows) }); return true; } catch { return false; }
+}
+
+/** Pushes the tablet's calls switch to the native side: while it is off, a call's wake rings nothing (v1.3.2). Only an explicit off is off; any other value reads as on (the switch's default). Never throws. */
+export async function setCallRinging(on) {
+  const kids = plugin('KidsNative');
+  if (!kids || !kids.setCallRinging) return false;
+  try { await kids.setCallRinging({ on: on !== false }); return true; } catch { return false; }
 }
 
 /** The service's heartbeat, delivered as one plain event. A WebView's own timers may be throttled
@@ -867,18 +895,26 @@ export async function deviceStatus() {
 }
 
 /**
- * The camera and microphone grants the SYSTEM holds right now → { camera, microphone }, both
+ * The camera and microphone grants the SYSTEM holds right now → { camera, microphone, ok }, both
  * booleans. READ, never asked for: the overt peek asks through the WebView (the parent sees the
  * system's dialog on the tablet) and reads the outcome here before it arms. No bridge, a failed
- * call or a junk answer → both false: the peek refuses on doubt, and never arms on it.
+ * call or a junk answer → both false, with ok:false and why (error: 'nobridge' | 'failed'): the
+ * peek refuses on doubt, and never arms on it. A read that ran → ok:true.
  */
 export async function mediaPermissions() {
   const kids = plugin('KidsNative');
-  if (!kids || !kids.mediaPermissions) return { camera: false, microphone: false };
-  try {
-    const r = await kids.mediaPermissions();
-    return { camera: !!r && r.camera === true, microphone: !!r && r.microphone === true };
-  } catch { return { camera: false, microphone: false }; }
+  if (!kids || !kids.mediaPermissions) return { camera: false, microphone: false, ok: false, error: 'nobridge' };
+  let r;
+  try { r = await kids.mediaPermissions(); } catch { return { camera: false, microphone: false, ok: false, error: 'failed' }; }
+  if (!isAnswerObject(r) || typeof r.camera !== 'boolean' || typeof r.microphone !== 'boolean') {
+    return { camera: false, microphone: false, ok: false, error: 'failed' };
+  }
+  return { camera: r.camera, microphone: r.microphone, ok: true };
+}
+
+/** A native answer is read only when it is a plain object: junk, null and arrays are not answers. */
+function isAnswerObject(r) {
+  return !!r && typeof r === 'object' && !Array.isArray(r);
 }
 
 /* ---------------- v1.3.0 Phase 2 (docs/REMOTE_CONTROL.md §14.3) ----------------
@@ -886,14 +922,14 @@ export async function mediaPermissions() {
  * resolves the bridge per call, and every doubt (no bridge, an older APK, a throw, junk)
  * answers the status quo: not active, not granted, nothing read. */
 
-/** Is the one-policy device admin (force-lock) switched on? → { active } */
+/** Is the one-policy device admin (force-lock) switched on? → { active, ok, error? }: ok:false when it could not be read. */
 export async function adminStatus() {
   const kids = plugin('KidsNative');
-  if (!kids || !kids.adminStatus) return { active: false };
-  try {
-    const r = await kids.adminStatus();
-    return { active: !!r && r.active === true };
-  } catch { return { active: false }; }
+  if (!kids || !kids.adminStatus) return { active: false, ok: false, error: 'nobridge' };
+  let r;
+  try { r = await kids.adminStatus(); } catch { return { active: false, ok: false, error: 'failed' }; }
+  if (!isAnswerObject(r) || typeof r.active !== 'boolean') return { active: false, ok: false, error: 'failed' };
+  return { active: r.active, ok: true };
 }
 
 /** Open the system's activation screen → { started }. Only a person on the device can confirm it. */
@@ -932,14 +968,14 @@ export async function setExitHold(on) {
   try { await kids.setExitHold({ on: on === true }); return true; } catch { return false; }
 }
 
-/** Is a location grant held (fine OR coarse)? READ, never asked for → { granted } */
+/** Is a location grant held (fine OR coarse)? READ, never asked for → { granted, ok, error? }: ok:false when it could not be read. */
 export async function locationPermission() {
   const kids = plugin('KidsNative');
-  if (!kids || !kids.locationPermission) return { granted: false };
-  try {
-    const r = await kids.locationPermission();
-    return { granted: !!r && r.granted === true };
-  } catch { return { granted: false }; }
+  if (!kids || !kids.locationPermission) return { granted: false, ok: false, error: 'nobridge' };
+  let r;
+  try { r = await kids.locationPermission(); } catch { return { granted: false, ok: false, error: 'failed' }; }
+  if (!isAnswerObject(r) || typeof r.granted !== 'boolean') return { granted: false, ok: false, error: 'failed' };
+  return { granted: r.granted, ok: true };
 }
 
 /** Ask for the location grant on the device itself → { granted } */
@@ -986,14 +1022,27 @@ export async function locationRead() {
   } catch { return null; }
 }
 
-/** The wake's FCM registration token → a string, or null when there is none. */
-export async function fcmToken() {
+/**
+ * The wake's FCM registration token, read with its own answer → { token, ok, error? }. The token is a non-empty string,
+ * or null when the device has none YET: the native side rejects 'unavailable' for that, which is an answer (ok:true, no
+ * token), not a failure. No bridge → ok:false 'nobridge'; any other throw, or junk → ok:false 'failed'.
+ */
+export async function fcmTokenRead() {
   const kids = plugin('KidsNative');
-  if (!kids || !kids.fcmToken) return null;
+  if (!kids || !kids.fcmToken) return { token: null, ok: false, error: 'nobridge' };
+  let r;
   try {
-    const r = await kids.fcmToken();
-    return r && typeof r.token === 'string' && r.token ? r.token : null;
-  } catch { return null; }
+    r = await kids.fcmToken();
+  } catch (e) {
+    return e && e.code === 'unavailable' ? { token: null, ok: true } : { token: null, ok: false, error: 'failed' };
+  }
+  if (!isAnswerObject(r)) return { token: null, ok: false, error: 'failed' };
+  return { token: typeof r.token === 'string' && r.token ? r.token : null, ok: true };
+}
+
+/** The wake's FCM registration token as a string, or null (no bridge, no token yet, or an answer that cannot be read). */
+export async function fcmToken() {
+  return (await fcmTokenRead()).token;
 }
 
 /** Ask for the notification grant the wake needs (Android 13+) → { granted } */
@@ -1012,12 +1061,21 @@ export async function notifyPermission() {
  * failed bridge call). Only a literal boolean is an answer.
  */
 export async function notificationsGranted() {
+  return (await notificationsRead()).granted;
+}
+
+/**
+ * The notification grant, read with its own answer → { granted, ok, error? }: granted is a literal boolean when the read
+ * ran (ok:true), and null with ok:false otherwise ('nobridge' | 'failed'). Never asks.
+ */
+export async function notificationsRead() {
   const kids = plugin('KidsNative');
-  if (!kids || !kids.notificationsGranted) return null;
-  try {
-    const r = await kids.notificationsGranted();
-    return r && typeof r.granted === 'boolean' ? r.granted : null;
-  } catch { return null; }
+  if (!kids || !kids.notificationsGranted) return { granted: null, ok: false, error: 'nobridge' };
+  let r;
+  try { r = await kids.notificationsGranted(); } catch { return { granted: null, ok: false, error: 'failed' }; }
+  return isAnswerObject(r) && typeof r.granted === 'boolean'
+    ? { granted: r.granted, ok: true }
+    : { granted: null, ok: false, error: 'failed' };
 }
 
 /**

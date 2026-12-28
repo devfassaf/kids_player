@@ -1612,10 +1612,48 @@ html.pip, html.pip body { overflow: hidden; }
   background: #111018; color: #fff; overflow: hidden;
   padding: calc(44px + env(safe-area-inset-top, 0px)) 10px calc(10px + env(safe-area-inset-bottom, 0px));
 }
-.call-remote {
-  position: absolute; inset: 0; width: 100%; height: 100%;
-  object-fit: cover; background: #111018;
+/* the pictures of the call (v1.3.2, ui/callpanel.js): one tile per member of the room, sharing the screen by how many there are.
+   A tile takes no tap of its own; its mute button is a parent's only (the panel shows it to a parent's device). */
+.call-tiles {
+  position: absolute; inset: 0; z-index: 0; display: grid; gap: 4px; background: #111018;
+  grid-template-columns: 1fr; grid-template-rows: 1fr; /* one picture fills the screen; pair and grid below */
 }
+.call-tiles[data-layout="pair"] { grid-template-columns: 1fr 1fr; }
+.call-tiles[data-layout="grid"] { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.call-tile { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: #111018; }
+.call-tile-video { display: block; width: 100%; height: 100%; object-fit: cover; }
+.call-tile-muted { box-shadow: inset 0 0 0 4px #e0a000; }
+.call-tile-label {
+  position: absolute; z-index: 1; inset-inline-start: 8px; bottom: 8px; max-width: 80%;
+  display: flex; align-items: center; gap: 6px; padding: 3px 12px; border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55); font-size: 15px; font-weight: 800; white-space: nowrap;
+}
+.call-tile-name { overflow: hidden; text-overflow: ellipsis; }
+.call-tile-badges { color: #ffe08a; font-size: 13px; }
+.call-tile-mute {
+  position: absolute; z-index: 1; inset-inline-end: 8px; bottom: 8px; min-height: 36px;
+  border: none; border-radius: 999px; padding: 6px 14px; background: rgba(0, 0, 0, 0.6); color: #fff;
+  font: inherit; font-size: 14px; font-weight: 800; cursor: pointer;
+}
+/* the child's sentence about the picture's quality: under the status, and it never takes a tap */
+.call-bubble {
+  position: absolute; z-index: 3; top: calc(96px + env(safe-area-inset-top, 0px)); left: 50%;
+  transform: translateX(-50%); width: max-content; max-width: 88%; margin: 0; padding: 8px 14px;
+  border-radius: 16px; background: #fff8e1; color: var(--ink); font-size: 16px; font-weight: 800;
+  text-align: center; pointer-events: none;
+}
+/* the control tray (v1.3.2): above the controls; a hidden tray takes no room at all, so the pictures are never shrunk for it */
+.call-tray {
+  position: relative; z-index: 4; align-self: center; display: flex; flex-wrap: wrap; justify-content: center;
+  gap: 8px; margin: 0 0 8px; padding: 8px 12px; border-radius: 999px; background: rgba(0, 0, 0, 0.6);
+}
+.call-tray.call-tray-off { display: none; }
+.call-tray-btn {
+  min-height: var(--tap); padding: 8px 14px; border: 2px solid rgba(255, 255, 255, 0.6);
+  border-radius: 999px; background: transparent; color: #fff; font: inherit; font-size: 16px; font-weight: 800; cursor: pointer;
+}
+.call-tray-btn[aria-pressed="true"], .call-tray-on { background: #fff; color: var(--ink); }
+.call-tray-btn:active { transform: scale(0.94); }
 /* the child's own picture, small, in the inline-start corner (right in Hebrew) */
 .call-local {
   position: absolute; z-index: 2; inset-inline-start: 12px;
@@ -1655,6 +1693,11 @@ html.pip, html.pip body { overflow: hidden; }
 .call-controls {
   position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px;
   padding: 10px; border-radius: 22px; background: rgba(0, 0, 0, 0.5);
+}
+/* the one line while the device's call effects are OFF (v1.3.2): where the effects controls would be, and about the switch only */
+.call-fx-note {
+  align-self: center; width: max-content; max-width: 100%; margin: 0; padding: 6px 14px; border-radius: 999px;
+  background: #fff8e1; color: var(--ink); font-size: 16px; font-weight: 800; text-align: center;
 }
 .call-chips, .call-reactions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
 .call-chip {
@@ -1718,6 +1761,16 @@ html.pip, html.pip body { overflow: hidden; }
 .call-pick-name { font-size: 19px; font-weight: 800; overflow-wrap: anywhere; }
 .call-pick-role { font-size: 14px; font-weight: 700; color: var(--muted); white-space: nowrap; }
 .call-picker-empty { font-size: 17px; color: var(--muted); margin: 8px 0; }
+
+/* a sheet of the call (v1.3.2): the add-a-device picker and the look sheet are drawn above the call's screen (10000, which
+   comes after it in the document) and under the incoming ring (10001); the home picker keeps its own level (85) */
+.call-sheet-top { z-index: 10000; }
+.call-look-body { display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+.call-look-group { display: flex; flex-direction: column; gap: 6px; }
+.call-look-head { margin: 0; font-size: 16px; font-weight: 800; color: var(--muted); }
+.call-look-opts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.call-look-opts .call-chip { color: var(--ink); border-color: rgba(45, 42, 74, 0.35); }
+.call-look-opts .call-chip[aria-pressed="true"] { background: var(--ink); color: #fff; }
 
 /* while a lens may be on: across the top, above everything, and never in the way of a tap */
 .call-banner {

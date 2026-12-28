@@ -90,36 +90,52 @@ function replyBody(res) {
  *   randomBytes() → at least 16 random bytes (a fresh nonce per attempt)
  *   post(request) → { status, body } — the ONLY I/O
  *   timeoutMs     the bound for the whole wake (default WAKE_TIMEOUT_MS); past it → 'unavailable'
+ *   kind          'call' for a call's wake (v1.3.2): an 'auth' from a relay that predates calls is retried ONCE as a
+ *                 plain wake, and that answer is code 'plain'
+ *   parent        true for a PARENT's call (v1.3.2): signed and sent beside c:'call' as p:'parent'. Only ever with a
+ *                 call: without one it is not sent, and an 'auth' fallback drops it together with the call
  * A 'replay' answer is retried ONCE with a new nonce. Never rejects.
  */
 export async function sendWake(x) {
   const o = x && typeof x === 'object' ? x : {};
   const bound = typeof o.timeoutMs === 'number' && o.timeoutMs > 0 ? o.timeoutMs : WAKE_TIMEOUT_MS;
   let tries = 0;
+  // set when the caller has been answered 'unavailable' (the bound passed): no attempt is posted after that (E7)
+  let abandoned = false;
   const run = async () => {
     const { url, secret, token, now, randomBytes, post } = o;
     if (!validWakeUrl(url) || !validWakeSecret(secret)) return { ok: false, code: 'unavailable' };
     if (typeof post !== 'function' || typeof randomBytes !== 'function') return { ok: false, code: 'unavailable' };
+    // A CALL's wake (v1.3.2) carries its kind under the MAC. A relay that predates calls cannot check that MAC,
+    // so it answers 'auth'; the same wake then goes again as a PLAIN one — the tablet is woken either way, and only
+    // the sound differs. The answer says so ('plain'), because the family must then copy the new relay file.
+    let kind = o.kind === 'call' ? 'call' : null;
+    // the parent's label is only ever with a call (v1.3.2): a label without one is not sent, and a plain wake names no parent
+    let parent = kind === 'call' && o.parent === true;
+    let plain = false;
     for (;;) {
       const ts = Math.floor(typeof now === 'function' ? now() : now);
       const nonce = newWakeNonce(randomBytes());
       if (nonce === null || !Number.isFinite(ts)) return { ok: false, code: 'unavailable' };
-      const mac = await signWake({ secret, token, ts, nonce });
+      const mac = await signWake({ secret, token, ts, nonce, kind, parent });
       if (mac === null) return { ok: false, code: 'bad' };
-      const request = buildWakeRequest({ url, token, ts, nonce, mac });
+      const request = buildWakeRequest({ url, token, ts, nonce, mac, kind, parent });
       if (request === null) return { ok: false, code: 'bad' };
+      if (abandoned) return { ok: false, code: 'unavailable' }; // answered already: nothing more is sent (E7)
       tries += 1;
       let res;
       try { res = await post(request); } catch { res = null; }
       const r = readWakeReply(replyBody(res));
-      if (r.ok) return { ok: true, code: 'ok' };
+      if (r.ok) return { ok: true, code: plain ? 'plain' : 'ok' };
+      // a relay that predates calls refuses the call's MAC: the same wake goes again as a plain one, the label dropped with the call
+      if (r.code === 'auth' && kind === 'call') { kind = null; parent = false; plain = true; continue; }
       if (r.code === 'replay' && tries === 1) continue;
       return { ok: false, code: r.code };
     }
   };
   let timer = null;
   const late = new Promise((resolve) => {
-    timer = setTimeout(() => resolve({ ok: false, code: 'unavailable' }), bound);
+    timer = setTimeout(() => { abandoned = true; resolve({ ok: false, code: 'unavailable' }); }, bound);
   });
   try {
     const r = await Promise.race([run().catch(() => ({ ok: false, code: 'unavailable' })), late]);
@@ -131,6 +147,7 @@ export async function sendWake(x) {
 
 const WAKE_TEXT = Object.freeze({
   ok: 'נשלחה השכמה למכשיר.',
+  plain: 'נשלחה השכמה רגילה, בלי צליל שיחה: הממסר עוד לא מעביר שיחות. יש להעתיק אליו את הקובץ המעודכן של הממסר (wake-relay.gs) ולפרוס אותו מחדש.',
   gone: 'ההשכמה לא הגיעה: הכתובת של המכשיר התיישנה. הוא יפרסם כתובת חדשה בפעם הבאה שהאפליקציה תיפתח בו.',
   auth: 'ההשכמה נדחתה: קוד ההשכמה לא תואם לממסר. יש להעתיק שוב את אותו קוד לאפליקציה ולממסר.',
   rate: 'נשלחו יותר מדי השכמות. כדאי לחכות דקה ולנסות שוב.',

@@ -138,11 +138,11 @@ function world({ fake = {} } = {}) {
   return w;
 }
 
-function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup = null, cryptoApi = null, fetchImpl = null } = {}) {
+function makeDevice(w, { key = '', model = 'Tablet', app = '1.2.0', skew = 0, kv = null, dedup = null, cryptoApi = null, fetchImpl = null } = {}) {
   const timers = manualTimers();
   const d = {
-    key, dedup, skew, model, timers, busy: true,
-    ran: [], judged: [], wants: [], changes: [], wakes: [], opens: 0, statusAsked: 0,
+    key, dedup, skew, model, app, timers, busy: true,
+    ran: [], judged: [], wants: [], changes: [], wakes: [], wakeArgs: [], opens: 0, statusAsked: 0,
     status: { view: 'home', profile: { id: 'p1', name: 'נועם' } },
     statusGate: null,
     respond: () => ({ ok: true }),
@@ -163,12 +163,12 @@ function makeDevice(w, { key = '', model = 'Tablet', skew = 0, kv = null, dedup 
     // (`keyFail` / `dedupFail`: the settings store THREW — which is not "it holds nothing")
     readFamilyKey: async () => { if (d.keyFail) throw new Error('settings store'); return d.key; },
     readDedup: async () => { if (d.dedupFail) throw new Error('settings store'); return d.dedup; },
-    deviceInfo: async () => ({ model: d.model, app: '1.2.0', tv: false }),
+    deviceInfo: async () => ({ model: d.model, app: d.app, tv: false }),
     appStatus: async () => { d.statusAsked++; if (d.statusGate) await d.statusGate; return d.status; },
     runCommand: async (cmd, judged) => { d.ran.push(cmd); d.judged.push({ cmd, judged }); return d.respond(cmd); },
     applyWant: async (name, plan, ctx) => { d.wants.push({ name, plan, ctx }); return d.wantRespond(name, plan); },
     // the app is woken (a full-screen notification on a real device) for a command or a want that waits for the screen
-    wakeScreen: (key) => { d.wakes.push(key); },
+    wakeScreen: (key, kind, parent) => { d.wakes.push(key); d.wakeArgs.push({ kind, parent: parent === true }); },
     onChange: (kind) => d.changes.push(kind),
     // R6: the child is using this device. True by default — the faster poll, as before; a test turns it off.
     inUse: () => d.busy,
@@ -323,6 +323,26 @@ test('a command is SENT, EXECUTED, and the phone is told which — with the valu
     assert.equal(inn.length, 5);
     assert.equal(inn[inn.length - 1].t, 'volume');
     assert.equal(inn[inn.length - 1].from, phone.id());
+  } finally { await w.down(); }
+});
+
+test('a tablet whose store REFUSES the command id does not run the command: the phone is told it was refused, and a later command runs once (v1.3.2)', async () => {
+  const { w, fam, tab, phone } = await pair();
+  try {
+    const before = tab.ran.length;
+    // the tablet's store takes no more writes: the id of the next command cannot be recorded
+    const working = tab.store.set;
+    tab.store.set = async () => { throw new Error('disk full'); };
+    const refused = await sendAndWait(phone, tab, 'pause');
+    // AT MOST ONCE: a restart that found the id missing would run the command a second time, so it does not run at all
+    assert.equal(tab.ran.length, before, 'the command did NOT run');
+    assert.deepEqual({ ok: refused.ack.ok, code: refused.ack.code }, { ok: false, code: 'error' }, 'the phone is told it was refused, never ok');
+    // the store takes writes again: the next command runs exactly once, and is answered ok
+    tab.store.set = working;
+    const later = await sendAndWait(phone, tab, 'resume');
+    assert.equal(tab.ran.length, before + 1, 'a later command runs exactly once');
+    assert.equal(tab.ran[tab.ran.length - 1].t, 'resume');
+    assert.deepEqual({ ok: later.ack.ok, code: later.ack.code }, { ok: true, code: 'ok' });
   } finally { await w.down(); }
 });
 
@@ -1388,12 +1408,78 @@ test('a flooded inbox costs one look per entry, is cleaned in batches — and th
 
 /* ---------------- 5. it tells the truth about its own setup ---------------- */
 
+test('diagnose() (E2): a database still running the v1.3.1 rules refuses the standing request fx — the self-check names it, and nothing is left behind', async () => {
+  const old = await pair();
+  try {
+    const realHandle = old.w.db.handle;
+    // the v1.3.1 rules: every standing-request name except the four it knew is refused (the shipped rules admit fx)
+    old.w.db.handle = (req) => {
+      // the write may come as a PUT, or as a POST that the database reads as a PUT — by the header or by the query
+      // (rtdb.js's override mode), exactly as the emulator reads it (tools/fake-rtdb.mjs handle)
+      const u = new URL('http://db' + String(req.url || '/'));
+      const override = (req.headers && req.headers['x-http-method-override']) || u.searchParams.get('x-http-method-override');
+      const method = String(override || req.method || 'GET').toUpperCase();
+      // the REST form carries the .json suffix (the transport's own, `/want/fx.json?print=silent`)
+      if (method === 'PUT' && /\/want\/fx(\.json)?$/.test(u.pathname)) {
+        return { status: 401, body: JSON.stringify({ error: 'Permission denied' }), headers: { 'content-type': 'application/json' } };
+      }
+      return realHandle(req);
+    };
+    const report = await old.tab.engine.diagnose();
+    const fx = report.find((r) => r.id === 'rules-fx');
+    assert.deepEqual({ level: fx.level, detail: fx.detail }, { level: 'fail', detail: 'denied' }, 'a refused switch is a FAIL the parent can read');
+    assert.equal(report.find((r) => r.id === 'rules-keys').level, 'ok', 'the other name rule still holds on this database');
+    assert.equal(getAt(old.w.db.dump(), ['f', old.fam.fid, 'to', old.tab.id(), 'want', 'fx']), null, 'a refused probe leaves nothing behind');
+  } finally { await old.w.down(); }
+});
+
+test('diagnose() (S5): the standing-request probe never removes a request a parent writes into this tablet while it runs', async () => {
+  const p = await pair();
+  try {
+    const fxNode = ['f', p.fam.fid, 'to', p.tab.id(), 'want', 'fx'];
+    const parentReq = { n: 'p'.repeat(16), c: 'x' };
+    const realHandle = p.w.db.handle;
+    let removed = 0;
+    p.w.db.handle = (req) => {
+      const u = new URL('http://db' + String(req.url || '/'));
+      const override = (req.headers && req.headers['x-http-method-override']) || u.searchParams.get('x-http-method-override');
+      const method = String(override || req.method || 'GET').toUpperCase();
+      // the parent's phone writes its standing request into THIS tablet's inbox as the probe removes its own node
+      if (method === 'DELETE' && /\/want\/fx(\.json)?$/.test(u.pathname) && removed === 0) {
+        removed += 1;
+        p.w.db.set(fxNode.join('/'), parentReq);
+      }
+      return realHandle(req);
+    };
+    const report = await p.tab.engine.diagnose();
+    assert.equal(removed, 1, 'the probe removed one standing-request node (the window this test needs)');
+    assert.equal(report.find((r) => r.id === 'rules-fx').detail, 'accepted', 'the switch was accepted, and its probe removed its own write');
+    assert.deepEqual(getAt(p.w.db.dump(), fxNode), parentReq, 'the parent\'s request survived the probe');
+  } finally { await p.w.down(); }
+});
+
+test('diagnose() (S1b): a clock that failed says the rules did not run, in one line, and the failing clock row stays', async () => {
+  const p = await pair();
+  try {
+    p.w.db.offline = true;
+    const report = await p.tab.engine.diagnose();
+    assert.deepEqual(report.map((r) => r.id), ['config', 'crypto', 'key', 'clock', 'rules'], 'nothing below the clock runs; the rules group says why');
+    assert.equal(report.find((r) => r.id === 'clock').level, 'fail', 'the failing clock row stays');
+    const rules = report.find((r) => r.id === 'rules');
+    assert.equal(rules.level, 'skip');
+    assert.equal(rules.detail, 'clock', 'the reason is a fixed code');
+    assert.equal(report.some((r) => r.id.startsWith('rules-')), false, 'no rules probe ran');
+  } finally { await p.w.down(); }
+});
+
 test('diagnose(): green on the shipped rules, RED on a database left open — and it leaves nothing behind', async () => {
   const good = await pair();
   try {
     const report = await good.tab.engine.diagnose();
-    assert.deepEqual(report.map((r) => r.id), ['config', 'crypto', 'key', 'clock', 'roundtrip', 'rules-write', 'rules-read', 'rules-shape', 'rules-keys', 'rules-clock', 'stream', 'route']);
-    assert.deepEqual(report.map((r) => r.level), ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok']);
+    assert.deepEqual(report.map((r) => r.id), ['config', 'crypto', 'key', 'clock', 'roundtrip', 'rules-write', 'rules-read', 'rules-shape', 'rules-keys', 'rules-fx', 'rules-clock', 'stream', 'route']);
+    assert.deepEqual(report.map((r) => r.level), ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'skip'], 'the route is information, never a check');
+    assert.equal(report.find((r) => r.id === 'rules-fx').detail, 'accepted', 'the shipped rules admit the switch, and the probe removed its own write');
+    assert.equal(getAt(good.w.db.dump(), ['f', good.fam.fid, 'to', good.tab.id(), 'want', 'fx']), null, 'the switch probe left nothing behind');
     assert.equal(report.find((r) => r.id === 'route').detail, 'native');
     const parentReport = await good.phone.engine.diagnose();
     assert.equal(parentReport.find((r) => r.id === 'stream').level, 'ok', 'a parent device holds its inbox stream too — a call can ring it');
@@ -2912,7 +2998,7 @@ test('an OLDER genuine request put back over a newer one cannot be prevented —
     assert.equal(release.ok, true);
     // …and put it back. It IS a genuine envelope for this very node: nothing can refuse it.
     assert.equal((await stranger.put(path, captured)).ok, true);
-    assert.equal(L.wantText(info()).text, 'נשלח ✓', 'while the tablet is away there is nothing to say but "sent"');
+    assert.equal(L.wantText(info()).text, 'נשלח — ימתין לחיבור המכשיר', 'while the tablet is away the request says that it waits for the tablet (B5)');
 
     w.advance(8 * 60 * MIN); // morning
     await tab.engine.setForeground(true);
@@ -4492,5 +4578,171 @@ test('off the screen, a lock waits for the app (one wake, applied once it is bac
     await until(() => tab.wants.some((x) => x.name === 'lock'), 'the lock applied once the app is back');
     assert.equal(tab.wants.filter((x) => x.name === 'lock').length, 1, 'applied once');
     assert.equal(tab.wants.filter((x) => x.name === 'volmax').length, 1, 'the ceiling applied once');
+  } finally { await w.down(); }
+});
+
+test("off the screen, a RING waits for the app with its SENDER's label: a parent's ring wakes the app as a parent's (v1.3.2)", async () => {
+  const { w, tab, phone } = await pair();
+  try {
+    tab.engine.setScreen(false);
+    const r = await phone.engine.send(tab.id(), 'call', { action: 'ring', session: 's' + 'p'.repeat(19), name: 'Phone' });
+    assert.equal(r.ok, true, 'sent');
+    await until(() => tab.wakeArgs.length === 1, 'the app is woken for the ring');
+    assert.deepEqual(tab.wakeArgs[0], { kind: 'call', parent: true },
+      "a parent's ring woke the app without its sender's label: a tablet under a lock would hold it back");
+  } finally { await w.down(); }
+});
+
+test("off the screen, a ring from a device that is not a parent's wakes the app with NO sender label (v1.3.2)", async () => {
+  const { w, tab, phone } = await pair();
+  try {
+    await phone.engine.setRole('controlled');
+    tab.engine.setScreen(false);
+    const r = await phone.engine.send(tab.id(), 'call', { action: 'ring', session: 's' + 'c'.repeat(19), name: 'Phone' });
+    assert.equal(r.ok, true, 'sent');
+    await until(() => tab.wakeArgs.length === 1, 'the app is woken for the ring');
+    assert.deepEqual(tab.wakeArgs[0], { kind: 'call', parent: false }, "a device that is not a parent's ring named a parent");
+  } finally { await w.down(); }
+});
+
+/* ---------------- the call-effects switch (v1.3.2, docs/REMOTE_CONTROL.md §14.4b) ---------------- */
+
+/** What the phone's card draws for the switch: the device as listDevices reports it (its stat only while online,
+ *  exactly as updateCard takes it), the request's answer, and the view the card gets from fxSwitchView. */
+function fxCard(phone, tab) {
+  const d = phone.engine.listDevices().find((x) => x.id === tab.id()) || null;
+  const info = phone.engine.wantInfo(tab.id(), 'fx');
+  const view = L.fxSwitchView({
+    app: d ? d.rec.app : undefined,
+    online: !!(d && d.online),
+    stat: d && d.online ? d.stat : null,
+    pending: L.wantPending(info)
+  });
+  return { d, info, view };
+}
+
+/** The tablet acts on the switch the way the app does: applyRemoteFxWant stores the state, and the status reports it. */
+function fxTablet(tab) {
+  tab.wantRespond = (name, plan) => {
+    if (name === 'fx') tab.status.fx = plan.off ? 'off' : 'on';
+    return { ok: true };
+  };
+}
+
+test('v1.3.2 — a request from the phone reaches the tablet as {off: true}; the phone shows the state the TABLET reports, not the request', async () => {
+  const { w, tab, phone } = await pair({ tabletOpts: { app: '1.3.2' } });
+  try {
+    tab.status.fx = 'on';
+    tab.engine.beat();
+    await until(() => fxCard(phone, tab).view.checked === true, 'the phone reads the tablet\'s "on"');
+    assert.deepEqual(fxCard(phone, tab).view, { show: true, checked: true, disabled: false, note: null });
+
+    fxTablet(tab);
+    assert.equal((await phone.engine.setWant(tab.id(), 'fx', { off: true })).ok, true, 'sent');
+    await until(() => tab.wants.some((x) => x.name === 'fx'), 'the tablet acts on the request');
+    assert.deepEqual(tab.wants.find((x) => x.name === 'fx').plan, { kind: 'set', off: true }, 'the app is handed the request as a set');
+    await until(() => fxCard(phone, tab).info.settled, 'the tablet confirms it');
+    const card = fxCard(phone, tab);
+    assert.equal(L.wantText(card.info).text, 'בוצע ✓✓', 'and the parent is told so');
+    assert.deepEqual(card.view, { show: true, checked: false, disabled: false, note: null },
+      'the switch moves to the state the tablet now reports');
+  } finally { await w.down(); }
+});
+
+test('v1.3.2 — a request the tablet has not acted on is PENDING and disables the switch; after 15 s with the screen dark the phone says the tablet waits for it (B6), and the switch still shows the tablet\'s state', async () => {
+  const { w, tab, phone } = await pair({ tabletOpts: { app: '1.3.2' } });
+  try {
+    tab.status.fx = 'on';
+    tab.engine.beat();
+    await until(() => fxCard(phone, tab).view.checked === true, 'the phone reads the tablet\'s "on"');
+    fxTablet(tab);
+    // the switch waits for the screen like a lock does (it is not a silent verb): the tablet is there and writes
+    // its status, and it does not act yet
+    tab.engine.setScreen(false);
+    assert.equal((await phone.engine.setWant(tab.id(), 'fx', { off: true })).ok, true, 'sent');
+    await until(() => tab.wakes.length === 1, 'the app is woken for the request');
+    assert.deepEqual(tab.wants, [], 'it waits for the screen: nothing is applied yet');
+    await until(() => L.wantPending(fxCard(phone, tab).info) === true, 'the phone holds the request as pending');
+    let card = fxCard(phone, tab);
+    assert.equal(card.view.disabled, true, 'a request on its way disables the switch');
+    assert.equal(card.view.checked, true, 'and the switch keeps the tablet\'s "on", not the parent\'s request');
+
+    // fifteen seconds of the tablet being there, writing its status, and no answer
+    for (let t = 0; t < 16 * 1000; t += TICK_MS) { w.advance(TICK_MS); w.tickAll(); tab.engine.beat(); }
+    await sleep(50);
+    card = fxCard(phone, tab);
+    assert.deepEqual(tab.wants, [], 'still not applied: the screen is still off');
+    // B6: the tablet's status says its screen is dark, so the phone says what the tablet waits for — not "send again"
+    assert.equal(phone.engine.listDevices().find((d) => d.id === tab.id()).stat.screen, false, 'the tablet says its screen is dark');
+    assert.equal(L.wantText(card.info).text, 'נשלח — המכשיר ימתין להדלקת המסך', 'after 15 s with the screen dark: the line says what the tablet waits for');
+    assert.equal(card.view.disabled, false, 'the switch can be pressed again');
+    assert.equal(card.view.checked, true, 'and it still shows the tablet\'s "on"');
+
+    // the screen comes back: the app applies it, and the tablet confirms it
+    tab.engine.setScreen(true);
+    await until(() => tab.wants.length === 1, 'applied once the screen is back');
+    await until(() => fxCard(phone, tab).info.settled, 'and confirmed');
+    card = fxCard(phone, tab);
+    assert.equal(L.wantText(card.info).text, 'בוצע ✓✓');
+    assert.equal(card.view.checked, false, 'the switch moves only now, when the tablet reports "off"');
+    assert.equal(tab.wants.length, 1, 'applied exactly once');
+  } finally { await w.down(); }
+});
+
+test('v1.3.2 — a request the tablet refuses is said so under its own code, and the switch keeps the state the tablet really has', async () => {
+  const { w, tab, phone } = await pair({ tabletOpts: { app: '1.3.2' } });
+  try {
+    tab.status.fx = 'on';
+    tab.engine.beat();
+    await until(() => fxCard(phone, tab).view.checked === true, 'the phone reads the tablet\'s "on"');
+    tab.wantRespond = () => ({ ok: false, code: 'error' });
+    assert.equal((await phone.engine.setWant(tab.id(), 'fx', { off: true })).ok, true, 'sent');
+    await until(() => fxCard(phone, tab).info.settled, 'the tablet answers');
+    const card = fxCard(phone, tab);
+    assert.equal(card.info.ack.st, 'error', 'the refusal travels under its code');
+    assert.equal(card.view.checked, true, 'the switch shows the state the tablet really has: on');
+    assert.equal(card.view.disabled, false, 'and it can be tried again');
+  } finally { await w.down(); }
+});
+
+test('v1.3.2 — a local release on the tablet ends the request for good: not applied again after a tick, nor after a restart; a NEW request is applied', async () => {
+  const { w, fam, tab, phone } = await pair({ tabletOpts: { app: '1.3.2' } });
+  try {
+    tab.status.fx = 'on';
+    tab.engine.beat();
+    await until(() => fxCard(phone, tab).view.checked === true, 'the phone reads the tablet\'s "on"');
+    fxTablet(tab);
+    assert.equal((await phone.engine.setWant(tab.id(), 'fx', { off: true })).ok, true, 'sent');
+    await until(() => fxCard(phone, tab).info.settled, 'applied');
+    assert.equal(fxCard(phone, tab).view.checked, false, 'the tablet reports "off"');
+
+    // the parent releases it on the tablet: effects are back on, and the request is written off there as released
+    tab.status.fx = 'on';
+    tab.engine.noteWant('fx', 'released');
+    tab.engine.beat();
+    await until(() => fxCard(phone, tab).info.ack && fxCard(phone, tab).info.ack.st === 'released', 'the phone hears the release');
+    assert.equal(L.wantText(fxCard(phone, tab).info).text, L.WANT_ENDINGS.released, 'the parent is told it was released on the device');
+    assert.equal(fxCard(phone, tab).view.checked, true, 'the switch shows "on" again');
+
+    // the request is still in the mailbox (nothing deletes a standing request), and it is NOT applied again
+    assert.notEqual(getAt(w.db.dump(), fam.P.want(tab.id(), 'fx').split('/').filter(Boolean)), null, 'the request is still in the mailbox');
+    for (let i = 0; i < 12; i++) { w.advance(TICK_MS); w.tickAll(); }
+    await sleep(50);
+    assert.equal(tab.wants.length, 1, 'not applied again after a tick');
+
+    // …nor after a restart of the tablet over the same storage (the way the lock test checks it)
+    await tab.engine.setForeground(false);
+    const again = w.device({ key: fam.key, model: 'Tablet', app: '1.3.2', kv: tab.kv });
+    again.status.fx = 'on';
+    fxTablet(again);
+    await up(again);
+    for (let i = 0; i < 12; i++) { w.advance(TICK_MS); w.tickAll(); }
+    await sleep(50);
+    assert.deepEqual(again.wants, [], 'not applied again after a restart: the consumed stamp is kept on the device');
+
+    // …while a NEW request from the parent is a new stamp, and is applied
+    assert.equal((await phone.engine.setWant(tab.id(), 'fx', { off: true })).ok, true, 'a new request is sent');
+    await until(() => again.wants.length === 1, 'the new request is applied');
+    assert.deepEqual(again.wants[0].plan, { kind: 'set', off: true });
   } finally { await w.down(); }
 });

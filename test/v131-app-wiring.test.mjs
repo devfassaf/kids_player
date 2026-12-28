@@ -31,7 +31,8 @@ test('item 7: a call dialled while this device is capturing a peek is refused be
   const refuse = dial.indexOf("peekCapture.state() === 'capturing'");
   assert.ok(refuse >= 0, 'callDial asks the peek capture whether it is capturing');
   assert.ok(refuse < dial.indexOf('remoteHoldVideo'), 'the refusal comes BEFORE the caller\'s call card is raised');
-  assert.ok(refuse < dial.indexOf('s.dial('), 'the refusal comes BEFORE the dial is sent');
+  // v1.3.2: the dial is the room's (callroom.dial); the session engine's dial went with the session engine
+  assert.ok(refuse < dial.indexOf('room.dial('), 'the refusal comes BEFORE the dial is sent');
 });
 
 test('item 7 (decision): a ring under the rest lock stays allowed — the callee\'s facts carry no lock', () => {

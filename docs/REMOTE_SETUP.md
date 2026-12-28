@@ -165,6 +165,17 @@ export const REMOTE_DB_URL = 'https://<שם-הפרויקט-שלכם>-default-rtd
 ⚠️ עם קוד שגיאה (למשל `HTTP 503` או `network`) בשורות של החוקים = הבדיקה עצמה לא הצליחה לרוץ,
 בדרך כלל בגלל הרשת. הריצו שוב.
 
+**שתי קבוצות נוספות, שאינן משמיעות צליל:** **התקן** (התראות, מצלמה ומיקרופון, מנהל המכשיר, מיקום, אסימון ההשכמה,
+סוללה וגרסת האפליקציה) ו**חיבורים** (חשבון Google Drive, מפתח YouTube וממסר ההשכמה). כל שורה שאינה ✅ כוללת הסבר קצר
+על מה לעשות. מפתח YouTube נבדק בבקשה אחת, שעולה יחידת מכסה אחת.
+
+**צליל והשכמה** הם שני כפתורים נפרדים, מתחת לאזהרה, והם היחידים שמשמיעים צליל: **"🔔 צלצול ניסיון"** מנגן את צליל
+השיחה כארבע שניות במכשיר הזה, בתקרת העוצמה של ההורה. **"📳 העירה למכשיר עצמו"** שולח השכמה דרך הממסר: יוצאים מהאפליקציה
+(כפתור הבית), וההתראה אמורה להופיע תוך שניות. "נשלחה" אומר שהממסר וגוגל קיבלו את הבקשה — ההתראה עצמה היא מה שבודקים.
+
+**הדוח:** **"📋 העתקת הדוח"** ו-**"📤 שיתוף הדוח"** מעתיקים או משתפים טקסט בלבד: כותרת, זמן, והשורות לפי קבוצה. הדוח לא
+כולל כתובות, סודות, מפתחות או אסימונים. אם שורה אינה ✅, שלחו את הדוח כמו שהוא.
+
 ---
 
 ## הודעה מוקלטת לילד
@@ -420,9 +431,11 @@ until the app is started again, and the tablet cannot be woken before then.
 
 ### 5. On the tablet: notifications and full-screen notifications
 
-- **Android 13+**: the wake's notification needs the notification permission. In this version the
-  app asks for it only when a parent turns on background playback; otherwise allow notifications
-  for the app in Android's settings.
+- **Android 13+**: the wake's notification needs the notification permission. The app asks for it when
+  a parent switches remote control on (in the same press) and when background playback is turned on;
+  if it was refused, allow notifications for the app in Android's settings. Without the permission a
+  call's ring still plays, but Android may not show the call's full-screen notification
+  (REMOTE_CONTROL.md §14.5).
 - **Android 14+**: to let the wake bring the app to the screen, allow **Full screen notifications**
   for the app: Settings → Apps → Special app access → Full screen notifications. Without it the
   wake arrives as an ordinary heads-up notification that waits for a tap.
@@ -460,3 +473,33 @@ On the tablet, in its remote tab, arming the peek (behind the parent code) asks 
 camera and the microphone. Refusing either leaves the peek off. Arming is off again after every
 restart of the app. On a parent's phone, the first press of the recorded message's camera button
 may also ask for the camera permission (CAMERA is declared since v1.3.0).
+
+## Updating the database rules (v1.3.2)
+
+Version 1.3.2 adds the standing request `fx` (the call-effects switch) to `firebase/database.rules.json`. A database
+that still runs the 1.3.1 rules refuses that request: the phone's switch is not stored, and the tablet never sees it.
+The self-check's row "אפקטים בשיחות מותרים בחוקים" says so, with the line "חוקי האבטחה לא מעודכנים — אפקטים בשיחות לא
+יישלחו. הדביקו מחדש את firebase/database.rules.json". To fix it, paste the whole `firebase/database.rules.json` of this
+version into the database's Rules tab and publish it, as in step 3 (the security rules), without changing a character.
+Nothing else changes: the relay is not affected, and the phone and the tablet both need the 1.3.2 app for the switch.
+
+## Updating an existing relay (v1.3.2)
+
+From version 1.3.2 the phone asks the relay for a call's wake with the kind `c: 'call'`, and the relay signs that
+kind. For a call from a parent's phone it also sends the label `p: 'parent'`, signed as `|parent`; the relay accepts
+that label only beside `c: 'call'`, and the tablet needs it to ring a call while the tablet is under a lock. A relay
+deployed before that answers `auth`, so the phone sends an ordinary wake instead and shows its line
+"נשלחה השכמה רגילה, בלי צליל שיחה…" (the phone's own text, in Hebrew). To get the call tune on a closed tablet,
+update the relay once:
+
+1. In the Apps Script project of step 3, replace the whole code with the current
+   [`tools/apps-script/wake-relay.gs`](../tools/apps-script/wake-relay.gs). Keep the Script Properties
+   (`WAKE_SECRET`, `SA_JSON`, and `FCM_PROJECT_ID` if you set it): they are not in the file.
+2. **Deploy** → **Manage deployments** → the pencil (**Edit**) on the existing web app → **Version** →
+   **New version** → **Deploy**. The URL stays the same, so the app needs no change.
+3. Do not choose **New deployment**. It creates a new URL; the app keeps sending to the old one, which still runs
+   the old code.
+4. Open the URL in a browser. It answers `{"ok":true,"code":"ok","status":200}`, as before.
+
+The tablet needs v1.3.2 as well: a tablet on an older version shows the ordinary notification for a call's wake,
+with no tune.

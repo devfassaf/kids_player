@@ -223,7 +223,11 @@ const SAFE_ON_TIE = {
   // verbatim: a tie that answers "off" costs a parent one tap, a tie that answers "on"
   // starts SOUND on a launch nobody asked to play, and this entry is load-bearing (the
   // string fallback's 't' > 'f' would answer true without it).
-  bootResume: false
+  bootResume: false,
+  // v1.3.2: "לאפשר שיחות וידאו" (per profile, ON unless written). FALSE on a tie: a tie that answers "off" costs a
+  // parent one tap, a tie that answers "on" lets a profile the parent switched off ring and dial. The generic string
+  // fallback would answer TRUE here ('t' > 'f'), which is the permissive side.
+  videoCalls: false
 };
 
 /**

@@ -8,12 +8,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCallSession, CALL_POLL_MS, CALL_LIVE_POLL_MS } from '../www/js/callsession.js';
 import {
-  CALL_RING_MS, CALL_CONNECT_MS, CALL_MAX_MS, CALL_OFFER, CALL_ANSWER, CALL_HANGUP,
+  CALL_RING_MS, CALL_CONNECT_MS, CALL_MAX_MS, CALL_REACH_MS, CALL_WAKE_WAIT_MS, CALL_OFFER, CALL_ANSWER, CALL_HANGUP,
   nextCallState, callBannerText, callLogLine
 } from '../www/js/calllogic.js';
 import { createCallMedia, CALL_CONSTRAINTS, CALL_GATHER_MAX_MS } from '../www/js/peek.js';
 
 const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
+/** Waits, a macrotask at a time, until a condition holds. A session's chain of awaits can be longer than one flush (the offer's own gathering is one more), so a fixed flush may end before it: this one ends when the condition holds, and fails if it never does. */
+const until = async (cond, what) => {
+  for (let i = 0; i < 200 && !cond(); i++) await flush();
+  assert.ok(cond(), 'never happened: ' + what);
+};
 
 function fakeClock() {
   let t = 1000;
@@ -111,7 +116,7 @@ function rig(o = {}) {
     setFilterCss(css) { media.filters.push(css); }
   };
   const ui = { log: [], banner: '' };
-  for (const k of ['showRing', 'hideRing', 'showCall', 'hideCall', 'attachLocal', 'attachRemote', 'addChat', 'showReaction']) {
+  for (const k of ['showRing', 'hideRing', 'showCall', 'hideCall', 'attachLocal', 'attachRemote', 'addChat', 'showReaction', 'stopNativeRing']) {
     ui[k] = (...a) => { ui.log.push([k, ...a]); };
   }
   ui.setBanner = (t) => { ui.banner = t; ui.log.push(['setBanner', t]); };
@@ -122,11 +127,13 @@ function rig(o = {}) {
     return o.reply ? o.reply(to, type, value) : { ok: true, code: 'ok' };
   };
   const logs = [];
-  const status = { native: false, on: true, hasCamera: true, foreground: true, busy: false, permitted: true, ...(o.status || {}) };
+  // v1.3.2: videoOn is the profile's own switch — a fixture is a profile that may ring
+  const status = { native: false, on: true, videoOn: true, hasCamera: true, foreground: true, busy: false, permitted: true, ...(o.status || {}) };
   const s = createCallSession({
     media, sig, send, clock, ui,
     log: (l) => logs.push(l),
     status: () => status,
+    wakeFor: o.wakeFor,
     selfName: o.selfName || 'הטאבלט של נועה',
     random: (n) => Uint8Array.from({ length: n }, (_, i) => (i * 7 + (o.seed || 1)) & 255)
   });
@@ -377,7 +384,9 @@ test('C7: the permission is read AGAIN at the tap — a grant revoked since the 
 test('the callee judges first (judgeRing), and opens NO lens before ACCEPT', async () => {
   const cases = [
     [{ on: false }, 'call-off'], [{ native: true }, 'native'], [{ hasCamera: false }, 'native'],
-    [{ foreground: false }, 'not-foreground'], [{ busy: true }, 'call-busy'], [{ permitted: false }, 'no-permission']
+    [{ foreground: false }, 'not-foreground'], [{ busy: true }, 'call-busy'], [{ permitted: false }, 'no-permission'],
+    // v1.3.2: the profile's own switch OFF refuses the ring, before anything rings or opens (no lens)
+    [{ videoOn: false }, 'video-off']
   ];
   for (const [status, code] of cases) {
     const r = rig({ status });
@@ -418,8 +427,9 @@ test('a ring nobody answers ends after CALL_RING_MS on both sides (timeout)', as
   keep(t.caller);
   keep(t.callee);
   assert.equal(t.caller.s.snapshot().reason, 'timeout');
-  // the caller's ring started first, so its withdrawal reaches the callee before its own timer
-  assert.equal(t.callee.s.snapshot().reason, 'cancelled');
+  // THE ORDER (v1.3.2): the callee's ring starts at its receipt, and the caller's only at the ack that follows it,
+  // so the callee's own timer runs out first and both ends time out; the caller's withdrawal finds nothing ringing
+  assert.equal(t.callee.s.snapshot().reason, 'timeout');
   assert.equal(t.caller.sent.filter((s) => s.value.action === 'cancel').length, 1, 'the caller withdrew its ring');
   assert.equal(t.callee.media.opens, 0);
   assert.equal(t.callee.media.closes, 0, 'the callee never had a lens to close');
@@ -435,6 +445,84 @@ test('a ring nobody answers ends after CALL_RING_MS on both sides (timeout)', as
   assert.equal(r.s.snapshot().reason, 'timeout');
   assert.deepEqual(r.store.get(SID + '/' + CALL_HANGUP), { reason: 'timeout' });
   assert.equal(r.media.opens + r.media.closes, 0);
+});
+
+test('a ring no tablet has taken gives up after CALL_REACH_MS, not after the ring length (v1.3.2)', async () => {
+  // the send itself waits: a closed tablet is being woken and brought online, which the reach window covers.
+  // Only the RING waits: the withdrawal that the timeout sends must not replace the ring's resolver.
+  const clock = fakeClock();
+  let answer = null;
+  const caller = rig({ tag: 'A', clock, reply: (to, type, value) => (value.action === 'ring' ? new Promise((r) => { answer = r; }) : { ok: true, code: 'ok' }) });
+  const dialing = caller.s.dial({ deviceId: DEV, name: 'x' });
+  await until(() => answer !== null, 'the ring was sent');
+  assert.equal(caller.s.snapshot().state, 'ringing-out');
+  await clock.advance(CALL_REACH_MS - 1);
+  assert.equal(caller.s.snapshot().reason, null, 'still waiting for the tablet inside the reach window');
+  await clock.advance(1);
+  assert.equal(caller.s.snapshot().reason, 'timeout', 'a ring nobody took ends at the reach window');
+  answer({ ok: false, code: 'unavailable' });
+  assert.equal((await dialing).ok, false);
+});
+
+test('a ring the tablet took at 60 s still rings CALL_RING_MS from the moment it was taken (v1.3.2)', async () => {
+  const clock = fakeClock();
+  let answer = null;
+  const caller = rig({ tag: 'A', clock, reply: () => new Promise((r) => { answer = r; }) });
+  const dialing = caller.s.dial({ deviceId: DEV, name: 'x' });
+  await flush();
+  await clock.advance(60000);
+  answer({ ok: true, code: 'ok' });
+  assert.equal((await dialing).ok, true);
+  assert.equal(caller.s.snapshot().state, 'ringing-out');
+  await clock.advance(CALL_RING_MS - 1);
+  assert.equal(caller.s.snapshot().reason, null, 'the taken ring rings its full length');
+  await clock.advance(1);
+  assert.equal(caller.s.snapshot().reason, 'timeout');
+});
+
+test('a tablet that is online but off the screen is woken ONCE for its ring, and the ring is asked again (v1.3.2)', async () => {
+  const wakes = [];
+  const t = pair({
+    callee: { status: { foreground: false } },
+    caller: {
+      wakeFor: async (deviceId) => { wakes.push(deviceId); t.callee.status.foreground = true; return { ok: true, code: 'ok' }; }
+    }
+  });
+  const dialing = t.caller.s.dial({ deviceId: DEV, name: 'אמא' });
+  await until(() => wakes.length === 1, 'the refused ring asked for its wake');
+  // one more turn, so the wait for the retry is on the clock before the test moves the clock
+  await flush();
+  assert.deepEqual(wakes, [DEV], 'the tablet is woken for its ring');
+  assert.equal(t.callee.s.snapshot().state, 'idle', 'the first ring was refused, so nothing rang');
+  await t.clock.advance(CALL_WAKE_WAIT_MS);
+  const d = await dialing;
+  assert.equal(d.ok, true, 'the ring is asked again once the wake had time to bring the app up');
+  assert.equal(t.callee.s.snapshot().state, 'ringing-in');
+  assert.equal(t.caller.sent.filter((s) => s.value.action === 'ring').length, 2, 'one refused ring and one retry');
+  assert.deepEqual(wakes, [DEV], 'one wake, never a second one for the same ring');
+});
+
+test("a refused ring with no wake to retry on ends with the tablet's reason, and nothing is asked again (v1.3.2)", async () => {
+  const t = pair({
+    callee: { status: { foreground: false } },
+    caller: { wakeFor: async () => ({ ok: false, code: 'unavailable' }) }
+  });
+  const d = await t.caller.s.dial({ deviceId: DEV, name: 'x' });
+  assert.equal(d.ok, false);
+  assert.equal(d.code, 'not-foreground');
+  assert.equal(t.caller.sent.filter((s) => s.value.action === 'ring').length, 1, 'no second ring without a wake');
+});
+
+test('a refused ring stops a native ring a wake began, EXCEPT an off-screen refusal, which is the ring the wake is for (v1.3.2)', async () => {
+  const offer = { type: 'offer', sdp: 'v=0 offer A' };
+  const busy = rig({ status: { busy: true } });
+  busy.store.set(SID + '/' + CALL_OFFER, offer);
+  assert.equal(await busy.s.ringIn({ session: SID, name: 'x' }), 'call-busy');
+  assert.equal(busy.ui.log.filter((l) => l[0] === 'stopNativeRing').length, 1, 'a final refusal stops the native ring');
+  const dark = rig({ status: { foreground: false } });
+  dark.store.set(SID + '/' + CALL_OFFER, offer);
+  assert.equal(await dark.s.ringIn({ session: SID, name: 'x' }), 'not-foreground');
+  assert.equal(dark.ui.log.filter((l) => l[0] === 'stopNativeRing').length, 0, 'the off-screen refusal leaves the native ring sounding');
 });
 
 test('a call that does not connect within CALL_CONNECT_MS ends (timeout), lens closed once', async () => {
@@ -688,7 +776,7 @@ function mediaRig(o = {}) {
   const doc = {
     createElement(tag) {
       if (tag === 'canvas') {
-        const ctx = { filter: o.noFilter ? undefined : 'none', draws: 0, drawImage() { this.draws++; } };
+        const ctx = { filter: o.noFilter ? undefined : 'none', draws: 0, filterAtDraw: null, drawImage() { this.draws++; this.filterAtDraw = this.filter; } };
         const c = { ctx, getContext: () => ctx, captureStream: o.noStream ? undefined : () => fakeStream([fakeTrack('video')]) };
         made.canvases.push(c);
         return c;
@@ -735,7 +823,7 @@ test('createCallMedia: the filter is drawn on the OUTGOING picture; without ctx.
   await m.clock.advance(200);
   const ctx = m.made.canvases[m.made.canvases.length - 1].ctx;
   assert.ok(ctx.draws > 0);
-  assert.equal(ctx.filter, 'grayscale(1)');
+  assert.equal(ctx.filterAtDraw, 'grayscale(1)', 'the camera picture is drawn through the filter (the tint and the overlay are not, pinned in callmedia.test.mjs)');
   assert.equal(m.media.closeLens(), true);
   assert.ok(m.raw.tracks.every((t) => t.stopped >= 1), 'camera and microphone stopped');
   assert.equal(m.media.closeLens(), false, 'idempotent');
@@ -773,4 +861,25 @@ test('createCallMedia: a close while the camera opens stops the late stream; the
   assert.ok(CALL_GATHER_MAX_MS > 300);
   assert.equal(peer.send({ k: 'chat', text: 'hi' }), true);
   assert.equal(pc.dc.sent[0], '{"k":"chat","text":"hi"}');
+});
+
+test('v1.3.2: a profile switched OFF ends a live call and a ringing one with its own reason; the lens closes once; the other side is told', async () => {
+  const t = await liveCall();
+  await t.caller.s.hangup('profile-off');
+  await flush();
+  keep(t.caller);
+  assert.equal(t.caller.s.snapshot().reason, 'profile-off');
+  assert.equal(t.caller.s.snapshot().state, 'idle');
+  assert.equal(t.caller.media.closes, 1, 'the lens closes once');
+  assert.deepEqual(t.caller.sig.puts.filter((p) => p.k === CALL_HANGUP).map((p) => p.v.reason), ['profile-off'], 'the other side is told why');
+  const r = pair();
+  await r.caller.s.dial({ deviceId: DEV, name: 'x' });
+  await r.callee.s.hangup('profile-off');
+  keep(r.callee);
+  assert.equal(r.callee.s.snapshot().reason, 'profile-off');
+  assert.equal(r.callee.s.snapshot().state, 'idle');
+  assert.equal(r.callee.media.opens, 0, 'a ring that was never answered opens no lens');
+  await r.clock.advance(CALL_POLL_MS);
+  keep(r.caller);
+  assert.equal(r.caller.s.snapshot().reason, 'peer-gone');
 });

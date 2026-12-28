@@ -112,7 +112,7 @@ export const FID_RE = /^[0-9a-f]{64}$/;
 export const KEY_RULES = Object.freeze({
   $dev: Object.freeze({ len: 20, re: /^d[0-9a-z]+$/ }),
   $cmd: Object.freeze({ len: 21, re: /^c[0-9a-z]+$/ }),
-  $name: Object.freeze({ oneOf: Object.freeze(['lock', 'contain', 'volmax', 'dim']) }),
+  $name: Object.freeze({ oneOf: Object.freeze(['lock', 'contain', 'volmax', 'dim', 'fx']) }),
   $session: Object.freeze({ len: 20, re: /^s[0-9a-z]+$/ }),
   $k: Object.freeze({ min: 8, max: 40, re: /^[a-z][0-9a-z]+$/ })
 });

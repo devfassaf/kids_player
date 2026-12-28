@@ -22,6 +22,9 @@ import java.util.Map;
  * opens the app; the opened app reads its mailbox and judges what it finds exactly as it
  * always does. Every other message is ignored.
  *
+ * v1.3.2: a call's wake carries one more word, { k: 'wake', c: 'call' }. It still carries no
+ * command: it asks for the call's ring (CallRingService) instead of the plain notification.
+ *
  * Firebase is OPTIONAL at build time (google-services.json is gitignored and the plugin is
  * applied only when the file exists). Without it Firebase never initialises, no token is
  * minted and this service is never called.
@@ -49,6 +52,14 @@ public class KidsMessagingService extends FirebaseMessagingService {
             if (message == null) return;
             Map<String, String> data = message.getData();
             if (data == null || !"wake".equals(data.get("k"))) return;
+            // a call's wake (v1.3.2, docs/REMOTE_CONTROL.md §14.4): the tablet rings the call with its own melody.
+            // Only a PARENT's call rings (B2): `p: "parent"` says the sender is a parent's device, and a call wake without it rings
+            // nothing — a child's call never rings a closed device. Under a lock only a parent's call rings (§14.5).
+            // CallRingService falls back to the plain wake if it cannot ring.
+            if ("call".equals(data.get("c"))) {
+                if ("parent".equals(data.get("p"))) CallRingService.start(this, true);
+                return;
+            }
             postWake();
         } catch (Throwable ignored) {}
     }

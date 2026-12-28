@@ -16,9 +16,9 @@ const throwing = new Proxy({}, { get() { throw new Error('boom'); }, has() { thr
 const getterThrows = Object.defineProperty({}, 'action', { get() { throw new Error('boom'); }, enumerable: true });
 const JUNK = [null, undefined, NaN, 0, 7, -1, Infinity, '', 'x', [], [1, 2], {}, true, false, throwing, getterThrows, () => 1, Symbol('s')];
 
-test('the module imports only remotelogic.js (its answer table, pure) and names no capture API', () => {
+test('the module imports only remotelogic.js (its answer table) and callfx.js (the filter table), both pure, and names no capture API', () => {
   const src = readFileSync(new URL('../www/js/calllogic.js', import.meta.url), 'utf8');
-  assert.deepEqual([...src.matchAll(/^\s*import\b[^'"]*['"]([^'"]+)['"]/gm)].map((m) => m[1]), ['./remotelogic.js']);
+  assert.deepEqual([...src.matchAll(/^\s*import\b[^'"]*['"]([^'"]+)['"]/gm)].map((m) => m[1]), ['./remotelogic.js', './callfx.js']);
   assert.doesNotMatch(src, /\bimport\s*\(/);
   for (const name of ['getUserMedia', 'MediaRecorder', 'RTCPeerConnection', 'RTCSessionDescription', 'RTCIceCandidate', 'captureStream', 'enumerateDevices', 'mediaDevices', 'geolocation']) {
     assert.ok(!src.includes(name), name);
@@ -66,14 +66,19 @@ test('the filter presets are exactly the five, in order, frozen; filterCss reads
   for (const j of [...JUNK, 'toString', '__proto__', 'constructor', 'BW', 'unknown']) assert.equal(C.filterCss(j), 'none');
 });
 
-test('readCallValue reads a ring and a cancel, clips the name, refuses the rest', () => {
-  assert.deepEqual(C.readCallValue({ action: 'ring', session: SESSION, name: 'אבא' }), { ok: true, value: { action: 'ring', session: SESSION, name: 'אבא' } });
-  assert.deepEqual(C.readCallValue({ action: 'ring', session: SESSION }), { ok: true, value: { action: 'ring', session: SESSION, name: '' } });
+test('readCallValue reads a ring, a cancel and a parent\'s mute, clips the name, refuses the rest', () => {
+  assert.deepEqual(C.readCallValue({ action: 'ring', session: SESSION, name: 'אבא' }), { ok: true, value: { action: 'ring', session: SESSION, name: 'אבא', room: SESSION } });
+  assert.deepEqual(C.readCallValue({ action: 'ring', session: SESSION }), { ok: true, value: { action: 'ring', session: SESSION, name: '', room: SESSION } });
+  // v1.3.2: a ring of a GROUP names the call it joins; a ring without one is a call of its own
+  const ROOM = 's' + 'b'.repeat(19);
+  assert.deepEqual(C.readCallValue({ action: 'ring', session: SESSION, name: 'אבא', room: ROOM }), { ok: true, value: { action: 'ring', session: SESSION, name: 'אבא', room: ROOM } });
   assert.deepEqual(C.readCallValue({ action: 'cancel', session: SESSION, name: 'x' }), { ok: true, value: { action: 'cancel', session: SESSION } });
+  // v1.3.2: a parent's mute of one device in the call; there is NO unmute on the wire (a child unmutes by a tap)
+  assert.deepEqual(C.readCallValue({ action: 'mute', session: SESSION }), { ok: true, value: { action: 'mute', session: SESSION } });
   const long = 'א'.repeat(60);
   assert.equal(C.readCallValue({ action: 'ring', session: SESSION, name: long }).value.name, 'א'.repeat(40));
   assert.equal(C.readCallValue({ action: 'ring', session: SESSION, name: '  a\u0001b  ' }).value.name, 'a b');
-  for (const bad of [{ action: 'ring' }, { action: 'ring', session: 'S0123456789abcdefghi' }, { action: 'ring', session: SESSION + 'x' }, { action: 'hangup', session: SESSION }, { session: SESSION }]) {
+  for (const bad of [{ action: 'ring' }, { action: 'ring', session: 'S0123456789abcdefghi' }, { action: 'ring', session: SESSION + 'x' }, { action: 'hangup', session: SESSION }, { session: SESSION }, { action: 'mute' }, { action: 'unmute', session: SESSION }, { action: 'ring', session: SESSION, room: 'junk' }, { action: 'ring', session: SESSION, room: 7 }]) {
     assert.deepEqual(C.readCallValue(bad), { ok: false });
   }
   for (const j of JUNK) assert.deepEqual(C.readCallValue(j), { ok: false });
@@ -85,6 +90,12 @@ test('readCallValue agrees exactly with remotelogic COMMANDS.call.read', () => {
   const inputs = [
     { action: 'ring', session: SESSION, name: 'אמא' },
     { action: 'ring', session: SESSION },
+    { action: 'ring', session: SESSION, name: 'אמא', room: 's' + 'b'.repeat(19) },
+    { action: 'ring', session: SESSION, room: 'junk' },
+    { action: 'ring', session: SESSION, room: 7 },
+    { action: 'mute', session: SESSION },
+    { action: 'mute' },
+    { action: 'unmute', session: SESSION },
     { action: 'ring', session: SESSION, name: 7 },
     { action: 'ring', session: SESSION, name: ['x'] },
     { action: 'ring', session: SESSION, name: '\u0000 ' + 'ב'.repeat(80) + '\u007f' },
@@ -103,7 +114,7 @@ test('readCallValue agrees exactly with remotelogic COMMANDS.call.read', () => {
 });
 
 test('judgeRing: each refusal alone, and nothing refused', () => {
-  const ok = { native: false, on: true, hasCamera: true, foreground: true, busy: false, permitted: true };
+  const ok = { native: false, on: true, videoOn: true, hasCamera: true, foreground: true, busy: false, permitted: true };
   assert.equal(C.judgeRing(ok), null);
   assert.equal(C.judgeRing({ ...ok, native: true }), 'native');
   assert.equal(C.judgeRing({ ...ok, on: false }), 'call-off');
@@ -111,11 +122,11 @@ test('judgeRing: each refusal alone, and nothing refused', () => {
   assert.equal(C.judgeRing({ ...ok, foreground: false }), 'not-foreground');
   assert.equal(C.judgeRing({ ...ok, busy: true }), 'call-busy');
   // a missing `native` and a missing `busy` do not refuse
-  assert.equal(C.judgeRing({ on: true, hasCamera: true, foreground: true, permitted: true }), null);
+  assert.equal(C.judgeRing({ on: true, videoOn: true, hasCamera: true, foreground: true, permitted: true }), null);
 });
 
 test('judgeRing (C7): a revoked camera or microphone grant refuses the ring — no prompt in front of the child', () => {
-  const ok = { native: false, on: true, hasCamera: true, foreground: true, busy: false, permitted: true };
+  const ok = { native: false, on: true, videoOn: true, hasCamera: true, foreground: true, busy: false, permitted: true };
   assert.equal(C.judgeRing({ ...ok, permitted: false }), 'no-permission');
   // a grant that was never read is no grant
   const { permitted, ...unread } = ok;
@@ -129,7 +140,7 @@ test('judgeRing (C7): a revoked camera or microphone grant refuses the ring — 
 });
 
 test('judgeRing: strict booleans — truthy is not true', () => {
-  const ok = { native: false, on: true, hasCamera: true, foreground: true, busy: false, permitted: true };
+  const ok = { native: false, on: true, videoOn: true, hasCamera: true, foreground: true, busy: false, permitted: true };
   for (const v of [1, 'true', {}, [], 'yes']) {
     assert.equal(C.judgeRing({ ...ok, on: v }), 'call-off');
     assert.equal(C.judgeRing({ ...ok, hasCamera: v }), 'native');
@@ -141,7 +152,7 @@ test('judgeRing: strict booleans — truthy is not true', () => {
 });
 
 test('judgeRing: the first failing check wins', () => {
-  const ok = { native: false, on: true, hasCamera: true, foreground: true, busy: false, permitted: true };
+  const ok = { native: false, on: true, videoOn: true, hasCamera: true, foreground: true, busy: false, permitted: true };
   assert.equal(C.judgeRing({ ...ok, native: true, on: false }), 'native');
   assert.equal(C.judgeRing({ ...ok, on: false, hasCamera: false }), 'call-off');
   assert.equal(C.judgeRing({ ...ok, hasCamera: false, foreground: false }), 'native');
@@ -158,7 +169,7 @@ test('judgeRing and judgeCancel are total, and their words are answer codes', ()
   }
   assert.equal(C.judgeRing(), 'call-off');
   assert.equal(C.judgeCancel(), 'no-ring');
-  assert.equal(C.judgeRing({ get native() { throw new Error('x'); }, on: true, hasCamera: true, foreground: true, permitted: true }), null);
+  assert.equal(C.judgeRing({ get native() { throw new Error('x'); }, on: true, videoOn: true, hasCamera: true, foreground: true, permitted: true }), null);
   assert.equal(C.judgeCancel({ ringing: true }), null);
   for (const v of [false, 1, 'true', null]) assert.equal(C.judgeCancel({ ringing: v }), 'no-ring');
   // every refusal word IS a key of remotelogic's answer table, so a refusal is never sent unnamed
@@ -252,7 +263,9 @@ test('endReasonText (C12): a locked callee\'s refusal shows its own text; the ca
 });
 
 test('refusedByCallee (C3): only the callee\'s own refusals mean that nothing rang', () => {
-  const own = ['native', 'call-off', 'not-foreground', 'call-busy', 'no-permission', 'bad', 'parent-screen', 'busy', 'locked', 'unsupported'];
+  // v1.3.2: 'room-full' joined the list — a full room refuses a join, so nothing rang (the joiner's answer, not a hang-up);
+  // 'video-off' too — the callee's profile switch refused the ring before anything rang
+  const own = ['native', 'call-off', 'not-foreground', 'call-busy', 'no-permission', 'bad', 'parent-screen', 'busy', 'locked', 'unsupported', 'room-full', 'video-off'];
   assert.deepEqual([...C.CALLEE_REFUSALS], own);
   for (const code of own) assert.equal(C.refusedByCallee(code), true, code);
   // every other answer may have left a ring up on the callee: no receipt, a failed write, a slow handler…
@@ -399,4 +412,42 @@ test('callLogLine', () => {
     assert.equal(C.callLogLine('ring-in', j), 'שיחה נכנסת ממכשיר אחר');
   }
   assert.equal(C.callLogLine('ended', { get reason() { throw new Error('x'); } }), 'שיחה נסגרה — השיחה הסתיימה');
+});
+
+// v1.3.2: the per-profile video-calls switch (docs/REMOTE_CONTROL.md §14.4)
+test('videoCallsAllowed: every profile that decides must be ON; an empty list allows; anything else refuses', () => {
+  assert.equal(C.videoCallsAllowed([]), true, 'no child profile: nothing to switch off');
+  assert.equal(C.videoCallsAllowed([true]), true);
+  assert.equal(C.videoCallsAllowed([true, true]), true);
+  assert.equal(C.videoCallsAllowed([true, false]), false, 'one OFF refuses');
+  assert.equal(C.videoCallsAllowed([false]), false);
+  for (const junk of ['true', 1, null, undefined, {}, 'yes']) assert.equal(C.videoCallsAllowed([junk]), false, String(junk));
+  for (const notAList of [undefined, null, true, 'x', {}]) assert.equal(C.videoCallsAllowed(notAList), false, 'not a list refuses');
+});
+
+test('videoDecidingIds: an open profile decides alone; the picker and a closed app read every profile; junk counts as OFF; an unreadable list is null', () => {
+  assert.deepEqual(C.videoDecidingIds('p1', null), ['p1']);
+  assert.deepEqual(C.videoDecidingIds('p1', [{ id: 'p2' }]), ['p1'], 'the open profile decides, not the list');
+  assert.deepEqual(C.videoDecidingIds(null, [{ id: 'p1' }, { id: 'p2' }]), ['p1', 'p2']);
+  assert.deepEqual(C.videoDecidingIds('', [{ id: 'p1' }]), ['p1'], 'an empty id is no open profile');
+  assert.deepEqual(C.videoDecidingIds(null, []), [], 'no profile at all: nothing decides');
+  assert.deepEqual(C.videoDecidingIds(null, [{ id: 'p1' }, null, { name: 'no id' }, { id: '' }]), ['p1', null, null, null],
+    'junk stays in the list as null, so it counts as OFF and never as absent');
+  for (const bad of [undefined, null, 'list', {}]) assert.equal(C.videoDecidingIds(null, bad), null, 'an unreadable list answers null');
+});
+
+test('judgeRing (v1.3.2): the profile\'s own switch comes after the device\'s, and only a stored true lets a ring in', () => {
+  const ok = { native: false, on: true, videoOn: true, hasCamera: true, foreground: true, busy: false, permitted: true };
+  assert.equal(C.judgeRing({ ...ok, videoOn: false }), 'video-off');
+  assert.equal(C.judgeRing({ ...ok, videoOn: undefined }), 'video-off', 'a switch that was not read refuses');
+  for (const v of ['true', 1, null, {}]) assert.equal(C.judgeRing({ ...ok, videoOn: v }), 'video-off', String(v));
+  assert.equal(C.judgeRing({ ...ok, on: false, videoOn: false }), 'call-off', 'the device switch is judged first');
+  assert.equal(C.judgeRing({ ...ok, native: true, videoOn: false }), 'native', 'a native call is judged before the switch');
+  assert.equal(C.judgeRing({ ...ok, videoOn: false, hasCamera: false }), 'video-off', 'the switch is judged before the camera');
+  assert.equal(C.judgeRing({ ...ok, videoOn: false, busy: true }), 'video-off', 'and before the busy check');
+});
+
+test('the two new sentences (v1.3.2): a ring the switch refused reads as a decline; a call the switch ended says so', () => {
+  assert.equal(C.endReasonText('video-off'), 'השיחה נדחתה');
+  assert.equal(C.endReasonText('profile-off'), 'השיחות כבויות לפרופיל הזה כרגע');
 });

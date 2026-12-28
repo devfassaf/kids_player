@@ -36,6 +36,8 @@ import {
   PEEK_MAX_MS, PEEK_CHIME_EVERY_MS, PEEK_ANSWER_WAIT_MS, PEEK_GATHER_MAX_MS, PEEK_OFFER, PEEK_ANSWER, PEEK_POLL_MS,
   judgePeek, indicatorPlan, clipFileName, isPeekSession, newPeekSession
 } from './peeklogic.js';
+import { CALL_STATS_MS, startQuality, nextQuality, readSample, mergeSamples, senderPlanOf, featureBubble, pictureMode } from './callquality.js';
+import { CALL_LOOK_DEFAULT, lookOf, filterCss, drawAvatar, drawTint, drawOverlay } from './callfx.js';
 
 /** The banner's element id. The stop path is the only code that removes it. */
 export const PEEK_BANNER_ID = 'peek-banner';
@@ -711,27 +713,41 @@ export const CALL_DISCONNECT_GRACE_MS = 5000;
 const CALL_MSG_MAX = 4096;
 
 /**
- * The media of a live call: the lens, the outgoing picture's filter, and the peer link. Its
- * caller is callsession.js (through deps — that module may not import this one), which decides
- * WHEN the lens opens: on the caller's own tap, and on the callee only after the child's tap on
- * ACCEPT. Nothing here decides anything; every page API is injected, defaulted lazily.
+ * The media of a live call: the lens (the camera and the microphone), the OUTGOING picture — the filter, the tint,
+ * the emoji overlay and the symbol avatar, or the camera as it is — the microphone's switch, the quality policy and the
+ * peer links. Its caller is callsession.js (through deps: that module may not import this one), which decides WHEN the
+ * lens opens; the room (callroom.js) decides who is in a call and whether the microphone is muted. Nothing here decides
+ * anything about the call; every page API is injected, defaulted lazily.
  *
- * @param deps  getUserMedia(c) · PeerConnection · doc · setTimer / clearTimer · supported() · iceServers()
- * @returns { supported, openLens(constraints?), closeLens(), setFilterCss(css), filterActive(),
- *            createPeer(), askGrants() }
+ * @returns { supported, openLens(constraints?), closeLens(), setFilterCss(css), setLook(look), setMuted(on), quality(),
+ *            onQuality(cb), filterActive(), createPeer(), askGrants() }
  *
- * THE FILTER is applied to the OUTGOING picture only: the camera's frames are drawn onto a
- * canvas with `ctx.filter`, and the canvas's own stream is what is sent (and previewed). Where
- * the platform has no `ctx.filter` (probed once) or no canvas stream, the RAW camera track is
- * sent instead and the filter chips change nothing — a picture without a filter is still a call,
- * and drawing the frames by hand per pixel would cost the "no lag" that was asked for.
+ * THE PICTURE is pictureMode's word (callquality.js). An AVATAR replaces the camera: the camera is switched OFF and the
+ * canvas draws the symbol, and an avatar is never shed. The FILTER, tint and overlay are drawn on the camera's frames, and
+ * the quality policy may shed that drawing, after which the camera AS IT IS is sent. Where the platform has no ctx.filter or
+ * no canvas stream, the raw camera track is sent — and an avatar there is BLACK: the camera is never sent behind an avatar.
+ * The camera's own indicator stays on while the lens is open; that is the call, not the avatar.
+ *
+ * THE MICROPHONE is a track switch (`enabled`): the mic stays open and the far side hears silence. A mute is in-call only:
+ * closing the lens forgets it.
+ *
+ * THE QUALITY POLICY reads every peer link's statistics every CALL_STATS_MS (getStats), takes one step with the pure
+ * nextQuality, and applies the level: the picture (replaceTrack) and the sender's limits (setParameters). The WORST link
+ * decides (mergeSamples), because one outgoing picture is sent to every peer.
  */
 export function createCallMedia(deps = {}) {
   const env = makeEnv(deps && typeof deps === 'object' ? deps : {});
-  let lens = null; // { raw, out, video, canvas, ctx, timer }
+  let lens = null; // { raw, out, video, canvas, ctx, sendCanvas, w, h, timer, drawing }
   let gen = 0; // bumped by every close: an open that resolves after a close is stopped at once
   let probed = null; // null = not probed; true/false = ctx.filter works and the canvas streams
-  let css = 'none';
+  let css = 'none'; // the filter's CSS, from look.filter
+  let look = CALL_LOOK_DEFAULT; // the child's look: filter, tint, overlay, avatar (callfx's ids)
+  let muted = false; // in-call only: forgotten when the lens closes
+  let qstate = startQuality(); // { level, bad, good, why }
+  let statsTimer = null;
+  let ticking = false;
+  const peers = new Set(); // { pc, video: the video RTCRtpSender or null, sent: the track it carries now }
+  const listeners = [];
 
   function supported() {
     const nav = globalThis.navigator;
@@ -756,19 +772,153 @@ export function createCallMedia(deps = {}) {
     return probed;
   }
 
+  function stopTrack(t) {
+    try { if (t && typeof t.stop === 'function') t.stop(); } catch { /* already stopped */ }
+  }
+
   function stopAll(stream) {
     try {
-      if (stream && typeof stream.getTracks === 'function') for (const t of stream.getTracks()) t.stop();
+      if (stream && typeof stream.getTracks === 'function') for (const t of stream.getTracks()) stopTrack(t);
     } catch { /* a dropped stream records nothing */ }
   }
 
-  /** The canvas pipeline around a raw camera stream, or the raw stream itself (no filter). */
+  /** The tracks of one kind of a stream (a stream that knows only getTracks is read too). */
+  function tracksOf(stream, kind) {
+    try {
+      if (!stream) return [];
+      if (kind === 'video' && typeof stream.getVideoTracks === 'function') return stream.getVideoTracks();
+      if (kind === 'audio' && typeof stream.getAudioTracks === 'function') return stream.getAudioTracks();
+      if (typeof stream.getTracks === 'function') return stream.getTracks().filter((t) => !!t && t.kind === kind);
+    } catch { /* unreadable: no track */ }
+    return [];
+  }
+
+  /** Whether the child chose a drawn look: the filter, the tint or the overlay (the avatar is not among them). */
+  function wantsFilter() {
+    if (look.avatar !== 'none') return false; // an avatar replaces the picture: the filter is not drawn at all
+    return look.filter !== 'none' || look.tint !== 'none' || look.overlay !== 'none';
+  }
+
+  /** The picture the call sends now: pictureMode of the look, the quality level and this device's canvas. */
+  function modeNow() {
+    return pictureMode({ avatar: look.avatar, level: qstate.level, canvasPath: !!(lens && lens.canvas) });
+  }
+
+  /** Whether the canvas draws the picture in this mode: the avatar, or the camera through the filter. */
+  function drawingNow(m) {
+    return (m === 'avatar' || m === 'filtered') && !!(lens && lens.canvas && lens.sendCanvas);
+  }
+
+  /** The video track the links send now: the canvas's when it draws, else the camera's own track. */
+  function sendVideoNow() {
+    const l = lens;
+    if (!l) return null;
+    return drawingNow(modeNow()) ? l.sendCanvas : (tracksOf(l.raw, 'video')[0] || null);
+  }
+
+  /** One frame: the avatar over the whole picture, or the camera through the filter, then the tint and the overlay. */
+  function paintFrame(l) {
+    const ctx = l.ctx;
+    const m = modeNow();
+    if (m === 'avatar') {
+      ctx.filter = 'none';
+      drawAvatar(ctx, look.avatar, l.w, l.h);
+      return;
+    }
+    if (m !== 'filtered' || l.video.readyState < 2) return; // no frame yet: the last one stays on the canvas
+    ctx.filter = css;
+    ctx.drawImage(l.video, 0, 0, l.w, l.h);
+    ctx.filter = 'none'; // the tint and the overlay are laid over the picture, not filtered with it
+    drawTint(ctx, look.tint, l.w, l.h);
+    drawOverlay(ctx, look.overlay, l.w, l.h);
+  }
+
+  /** The draw loop: one frame every 1000 / CALL_FPS ms while the canvas draws. A frame that fails is a frame skipped. */
+  function startDraw(l) {
+    if (l.timer !== null) return;
+    const frame = () => {
+      l.timer = null;
+      if (lens !== l || !l.drawing) return;
+      try { paintFrame(l); } catch { /* a frame skipped */ }
+      if (lens === l && l.drawing) l.timer = env.setTimer(frame, Math.round(1000 / CALL_FPS));
+    };
+    l.timer = env.setTimer(frame, 0);
+  }
+
+  function stopDraw(l) {
+    l.drawing = false;
+    if (l.timer !== null) {
+      env.clearTimer(l.timer);
+      l.timer = null;
+    }
+  }
+
+  /** Measures the link's video track again: the replaced track is the one the peer receives from now on. */
+  function swapVideo(r, track) {
+    if (!r || r.sent === track) return;
+    r.sent = track;
+    const s = r.video;
+    if (!s || typeof s.replaceTrack !== 'function') return;
+    try { Promise.resolve(s.replaceTrack(track)).catch(() => {}); } catch { /* a link that has closed keeps what it has */ }
+  }
+
+  /**
+   * Decides the outgoing picture again: the camera's switch, the draw loop, the preview's track and every link's video
+   * track. Called whenever the look, the quality level or the lens changes. Total: with no lens it does nothing.
+   */
+  function applyMode() {
+    const l = lens;
+    if (!l) return;
+    const m = modeNow();
+    const drawing = drawingNow(m);
+    const cam = tracksOf(l.raw, 'video')[0] || null;
+    if (cam) cam.enabled = m !== 'avatar' && m !== 'blank';
+    l.drawing = drawing;
+    if (drawing) startDraw(l); else stopDraw(l);
+    const sendV = drawing ? l.sendCanvas : cam;
+    if (l.out !== l.raw) {
+      // the preview shows the stream that is sent: exactly one video track, the one the links carry
+      const cur = tracksOf(l.out, 'video')[0] || null;
+      if (cur !== sendV) {
+        try {
+          if (cur) l.out.removeTrack(cur);
+          if (sendV) l.out.addTrack(sendV);
+        } catch { /* a stream that refuses the swap keeps the track it has */ }
+      }
+    }
+    for (const r of peers) swapVideo(r, sendV);
+  }
+
+  /** The sender's limits for the current level, on the one video encoding of a link. A link that refuses keeps its own. */
+  async function applyPlanTo(r) {
+    const s = r ? r.video : null;
+    if (!s || typeof s.getParameters !== 'function' || typeof s.setParameters !== 'function') return;
+    const plan = senderPlanOf(qstate.level);
+    try {
+      const params = s.getParameters();
+      if (!params || typeof params !== 'object') return;
+      if (!Array.isArray(params.encodings) || params.encodings.length === 0) params.encodings = [{}];
+      const enc = params.encodings[0];
+      enc.scaleResolutionDownBy = plan.scale;
+      enc.maxFramerate = plan.maxFps;
+      if (plan.maxBitrate > 0) enc.maxBitrate = plan.maxBitrate;
+      else delete enc.maxBitrate;
+      params.degradationPreference = 'balanced';
+      await s.setParameters(params);
+    } catch { /* a link that refuses the limit keeps the encoding it has */ }
+  }
+
+  function applyPlanToAll() {
+    for (const r of peers) applyPlanTo(r);
+  }
+
+  /** The canvas pipeline around a raw camera stream, or the raw stream itself (no canvas here). */
   function build(raw) {
-    const l = { raw, out: raw, video: null, canvas: null, ctx: null, timer: null };
-    if (!canFilter()) return l; // no ctx.filter here: the raw camera track is sent as it is
+    const plain = { raw, out: raw, video: null, canvas: null, ctx: null, sendCanvas: null, w: 0, h: 0, timer: null, drawing: false };
+    if (!canFilter()) return plain; // no ctx.filter here: the raw camera track is sent as it is
     try {
       const doc = env.doc;
-      const vt = raw.getVideoTracks()[0];
+      const vt = tracksOf(raw, 'video')[0];
       const s = vt && typeof vt.getSettings === 'function' ? vt.getSettings() : {};
       const w = s && s.width > 0 ? s.width : 640;
       const h = s && s.height > 0 ? s.height : 480;
@@ -783,27 +933,17 @@ export function createCallMedia(deps = {}) {
       canvas.height = h;
       const ctx = canvas.getContext('2d');
       const out = canvas.captureStream(CALL_FPS);
-      for (const t of raw.getAudioTracks()) out.addTrack(t);
-      Object.assign(l, { out, video, canvas, ctx });
-      const draw = () => {
-        if (lens !== l) return;
-        try {
-          if (video.readyState >= 2) {
-            ctx.filter = css;
-            ctx.drawImage(video, 0, 0, w, h);
-          }
-        } catch { /* a frame that did not draw is a frame skipped */ }
-        l.timer = env.setTimer(draw, Math.round(1000 / CALL_FPS));
-      };
-      l.timer = env.setTimer(draw, 0);
-      return l;
+      const sendCanvas = tracksOf(out, 'video')[0] || null;
+      if (!sendCanvas || !ctx) throw new Error('no canvas track');
+      for (const t of tracksOf(raw, 'audio')) out.addTrack(t);
+      return { raw, out, video, canvas, ctx, sendCanvas, w, h, timer: null, drawing: false };
     } catch {
       // the canvas path broke halfway: send the camera as it is
-      return { raw, out: raw, video: null, canvas: null, ctx: null, timer: null };
+      return plain;
     }
   }
 
-  /** Open the lens → the OUTGOING stream (filtered when the platform can). Rejects on refusal,
+  /** Open the lens → the OUTGOING stream (the canvas's when the platform can draw, else the camera). Rejects on refusal,
    *  on a camera slower than START_MEDIA_MS, or when a close came while it was opening. */
   async function openLens(constraints) {
     if (lens) return lens.out;
@@ -814,18 +954,30 @@ export function createCallMedia(deps = {}) {
       throw new Error('closed');
     }
     lens = build(raw);
+    qstate = startQuality();
+    applyMode();
+    for (const t of tracksOf(lens.raw, 'audio')) t.enabled = !muted;
+    scheduleStats();
     return lens.out;
   }
 
-  /** Close the lens: the draw loop, the canvas's track, the camera and the microphone. Also
-   *  cancels an open still in flight. Idempotent; → whether a lens was open. */
+  /** Close the lens: the draw loop, the canvas's track, the camera and the microphone, and the quality's clock. Also cancels
+   *  an open still in flight. Idempotent; → whether a lens was open. The microphone's mute is forgotten with it. */
   function closeLens() {
     gen++;
     const l = lens;
     lens = null;
+    muted = false;
+    qstate = startQuality();
+    if (statsTimer !== null) {
+      env.clearTimer(statsTimer);
+      statsTimer = null;
+    }
+    for (const r of peers) r.sent = null;
     if (!l) return false;
-    if (l.timer !== null) env.clearTimer(l.timer);
+    stopDraw(l);
     if (l.out !== l.raw) stopAll(l.out);
+    stopTrack(l.sendCanvas);
     stopAll(l.raw);
     try { if (l.video) l.video.srcObject = null; } catch { /* already detached */ }
     return true;
@@ -847,6 +999,92 @@ export function createCallMedia(deps = {}) {
     return canFilter();
   }
 
+  /** The child's look: the filter, the tint, the overlay and the avatar (callfx's ids; junk is the default look). Applied at
+   *  once on an open lens. → the look now. */
+  function setLook(next) {
+    look = lookOf(next);
+    css = filterCss(look.filter);
+    applyMode();
+    notify();
+    return look;
+  }
+
+  /** The microphone: `true` turns the outgoing audio OFF (the mic stays open, the far side hears silence), `false` turns it on.
+   *  Anything that is not a boolean changes nothing. → the state now. */
+  function setMuted(on) {
+    if (typeof on !== 'boolean') return muted;
+    muted = on;
+    if (lens) for (const t of tracksOf(lens.raw, 'audio')) t.enabled = !muted;
+    return muted;
+  }
+
+  /** What the call's screen reads: the quality level, the picture as it is sent, the child's sentence when a feature the
+   *  child chose is off because of the quality (an avatar never gets one), and the reason of the last step down. */
+  function quality() {
+    return {
+      level: qstate.level,
+      mode: modeNow(),
+      bubble: featureBubble(qstate.level, { stickers: false, filter: wantsFilter() }),
+      why: qstate.why
+    };
+  }
+
+  /** A listener of the quality state: told after every level change and every look change. A listener never breaks the policy. */
+  function onQuality(cb) {
+    if (typeof cb === 'function') listeners.push(cb);
+  }
+
+  function notify() {
+    if (listeners.length === 0) return;
+    const q = quality();
+    for (const f of listeners) {
+      try { f(q); } catch { /* a listener never breaks the policy */ }
+    }
+  }
+
+  function scheduleStats() {
+    if (statsTimer !== null || !lens) return;
+    statsTimer = env.setTimer(tickStats, CALL_STATS_MS);
+  }
+
+  /** One quality step: read every link, decide with the pure policy, apply a changed level, and schedule the next step.
+   *  Never throws, and the clock goes on whatever a link does. */
+  async function tickStats() {
+    statsTimer = null;
+    if (!lens || ticking) {
+      scheduleStats();
+      return;
+    }
+    ticking = true;
+    const my = gen;
+    try {
+      const list = [];
+      for (const r of [...peers]) {
+        const pc = r.pc;
+        if (!pc || typeof pc.getStats !== 'function') continue;
+        try {
+          const report = await withTimeout(env, pc.getStats(), CALL_STATS_MS);
+          const rows = [];
+          if (report && typeof report.forEach === 'function') report.forEach((row) => rows.push(row));
+          list.push(readSample(rows));
+        } catch { /* an unreadable link gives no sample */ }
+      }
+      if (my === gen && lens) {
+        const step = nextQuality(qstate, mergeSamples(list));
+        const before = qstate.level;
+        qstate = { level: step.level, bad: step.bad, good: step.good, why: step.why };
+        if (step.level !== before) {
+          applyMode();
+          applyPlanToAll();
+          notify();
+        }
+      }
+    } finally {
+      ticking = false;
+      scheduleStats();
+    }
+  }
+
   const filterActive = () => !!lens && lens.out !== lens.raw;
 
   /** The ICE servers of a CALL's peer link: what the caller's dependency offers, and only STUN. With no dependency,
@@ -865,21 +1103,32 @@ export function createCallMedia(deps = {}) {
    * network and nowhere else. With the family's experiment switch ON (callstun.js, through deps.iceServers) the one
    * public STUN server is added, so each device can learn its public address; the media still goes directly between
    * the two devices. The chat and the reactions share ONE negotiated data channel (id 0 on both sides), so neither
-   * side has to wait for the other to announce it.
+   * side has to wait for the other to announce it. The link carries the picture the mode says now, and the sender's
+   * limits of the quality level are applied when it connects.
    */
   function createPeer() {
     const pc = new env.PeerConnection({ iceServers: callServers() });
-    const out = lens ? lens.out : null;
-    if (out) for (const t of out.getTracks()) pc.addTrack(t, out);
+    const rec = { pc, video: null, sent: null };
+    const stream = lens ? lens.out : null;
+    if (stream) {
+      const sendV = sendVideoNow();
+      if (sendV) {
+        rec.video = pc.addTrack(sendV, stream) || null;
+        rec.sent = sendV;
+      }
+      for (const t of tracksOf(stream, 'audio')) pc.addTrack(t, stream);
+    }
     const dc = pc.createDataChannel('call', { negotiated: true, id: 0, ordered: true });
     const cbs = { connected: [], closed: [], remote: [], message: [] };
     const fire = (k, v) => { for (const f of cbs[k]) { try { f(v); } catch { /* a listener never breaks the link */ } } };
     let wasConnected = false;
     let ended = false;
     let grace = null;
+    peers.add(rec);
     const close = (why) => {
       if (ended) return;
       ended = true;
+      peers.delete(rec);
       if (grace !== null) env.clearTimer(grace);
       fire('closed', why);
     };
@@ -887,7 +1136,11 @@ export function createCallMedia(deps = {}) {
       const s = pc.connectionState;
       if (s === 'connected') {
         if (grace !== null) { env.clearTimer(grace); grace = null; }
-        if (!wasConnected) { wasConnected = true; fire('connected'); }
+        if (!wasConnected) {
+          wasConnected = true;
+          if (qstate.level > 0) applyPlanTo(rec);
+          fire('connected');
+        }
       } else if (s === 'failed') close('error');
       else if (s === 'closed') close('gone');
       else if (s === 'disconnected' && grace === null) {
@@ -938,6 +1191,7 @@ export function createCallMedia(deps = {}) {
       setFilterCss,
       close() {
         ended = true;
+        peers.delete(rec);
         if (grace !== null) { env.clearTimer(grace); grace = null; }
         try { dc.close(); } catch { /* closed already */ }
         try { pc.close(); } catch { /* closed already */ }
@@ -945,5 +1199,5 @@ export function createCallMedia(deps = {}) {
     };
   }
 
-  return { supported, openLens, closeLens, setFilterCss, filterActive, createPeer, askGrants };
+  return { supported, openLens, closeLens, setFilterCss, setLook, setMuted, quality, onQuality, filterActive, createPeer, askGrants };
 }

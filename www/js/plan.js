@@ -8,7 +8,8 @@ import { normalizeTitle, mergeVideoRecord, settleCuration, homeOf } from './norm
 import { sortKeyFor, compareForDisplay } from './order.js';
 import { MAX_ITEMS_PER_CHANNEL, MAX_ITEMS_TOTAL, SWIPE_MIN_PX, SWIPE_MAX_MS, SWIPE_RATIO,
   SWIPE_ARM_PX, SWIPE_COMMIT_RATIO, SWIPE_RUBBER, SWIPE_RUBBER_MAX,
-  RECENT_DEFAULT_LIMIT, RECENT_MAX_LIMIT, CACHE_MAX_AGE_MS, EMPTY_FOLDER_GRACE_MS } from './config.js';
+  RECENT_DEFAULT_LIMIT, RECENT_MAX_LIMIT, CACHE_MAX_AGE_MS, EMPTY_FOLDER_GRACE_MS, SCHED_LOCK_DEFAULT_DURATION_MIN } from './config.js';
+import { CALL_LOCK_FOREVER } from './remotelogic.js';
 
 /**
  * v1.0.37 — PURE: the caps a sync actually enforces.
@@ -904,6 +905,37 @@ export function evalIdleSleep({ now = Date.now(), lastInputAt = 0, promptAt = 0,
 export function scheduledLockDurationMs(durationMin, defMin = 20) {
   const n = Number(durationMin);
   return (Number.isFinite(n) && n > 0 ? n : (Number.isFinite(+defMin) && +defMin > 0 ? +defMin : 20)) * 60000;
+}
+
+/**
+ * PURE (v1.3.2, docs/REMOTE_CONTROL.md §14.5): the window the rest break holds on the tablet, for the call's native
+ * ring. A break that is ENTERED holds until its own end (`lockedUntil`). One that is COUNTING DOWN or DUE holds from its
+ * deadline for its length, predicted, because the app may be closed when the deadline passes. Off, idle, or one whose
+ * stamp has run out holds nothing. evalScheduledLock's 'locked' phase also reads an expired stamp, so the end is
+ * checked here before a window is given.
+ */
+export function scheduledLockWindow({ now = Date.now(), armedAt = 0, lockedUntil = 0, afterMin = 0, durationMin } = {}) {
+  if (!Number.isFinite(now)) return null;
+  const ev = evalScheduledLock({ now, armedAt, lockedUntil, afterMin, durationMin });
+  if (ev.phase === 'locked') {
+    const until = Number(lockedUntil) || 0;
+    return until > now ? { from: 0, until } : null;
+  }
+  if (ev.phase === 'counting' || ev.phase === 'due') {
+    const deadline = (Number(armedAt) || 0) + Number(afterMin) * 60000;
+    return { from: deadline, until: deadline + scheduledLockDurationMs(durationMin, SCHED_LOCK_DEFAULT_DURATION_MIN) };
+  }
+  return null;
+}
+
+/**
+ * PURE (v1.3.2): the window a folder, sites or site lock holds on the tablet, from now on until its end (`until` 0 is
+ * until released). An inactive or expired lock holds nothing: evalContainment decides which one is.
+ */
+export function containLockWindow({ now = Date.now(), mode = null, folderId = null, siteUrl = null, siteGrain = null, until = 0 } = {}) {
+  if (!evalContainment({ now, mode, folderId, siteUrl, siteGrain, until }).active) return null;
+  const u = Number(until) || 0;
+  return { from: 0, until: u > 0 ? u : CALL_LOCK_FOREVER };
 }
 
 /** v1.0.31 — PURE: a mm:ss countdown, never negative, never blank. */

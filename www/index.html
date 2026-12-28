@@ -796,6 +796,14 @@
           <span>המשך ניגון מהנקודה האחרונה בעת כניסה לאפליקציה<b id="boot-resume-owner" class="setting-owner"></b>
             <small class="setting-hint">בפתיחת האפליקציה הסרטון האחרון שנוגן יתחיל מנקודת העצירה, במסך הרגיל (לא במסך מלא). סרטון שנצפה עד הסוף לא יתנגן מחדש.</small></span>
         </label>
+        <!-- v1.3.2: calls per profile. ON by default, so a family that never opens this switch sees no change. OFF = this
+             profile neither rings nor dials, and its home call button is gone. Synced like "resume playback". The
+             device's own switch (remote tab) must be on too. -->
+        <label class="switch-row">
+          <input id="video-calls-toggle" type="checkbox" />
+          <span>לאפשר שיחות וידאו<b id="video-calls-owner" class="setting-owner"></b>
+            <small class="setting-hint">גם המתג "שיחות וידאו במכשיר הזה" צריך להיות פעיל.</small></span>
+        </label>
         <!-- v1.0.86: open-in-fullscreen. ON by default (checked) — today's behaviour, so a
              family that never opens this screen sees no change. Only the AUTOMATIC open is
              governed: ⛶ stays, so the child can always enlarge by hand (user decision
@@ -1176,12 +1184,23 @@
        for a tap and must be seen. The siren keeps sounding under them; its card is there again
        when the call's screens go. app.js routes BACK on them (BACK on the call = hang up). -->
   <div id="call-panel" class="call-panel hidden" role="dialog" aria-modal="true" aria-label="שיחת וידאו">
-    <video id="call-remote" class="call-remote" autoplay playsinline></video>
+    <!-- one picture per member of the room, made by ui/callpanel.js (v1.3.2): data-layout says how they share the screen -->
+    <div id="call-tiles" class="call-tiles" data-layout="none"></div>
     <video id="call-local" class="call-local" autoplay playsinline muted></video>
     <p id="call-status" class="call-status" role="status" aria-live="polite"></p>
+    <p id="call-bubble" class="call-bubble hidden" role="status" aria-live="polite"></p>
     <div id="call-floats" class="call-floats" aria-hidden="true"></div>
     <div id="call-chat-log" class="call-chat-log" aria-live="polite"></div>
+    <!-- the control tray (v1.3.2): it floats over the pictures and hides itself after a few seconds without a touch -->
+    <div id="call-tray" class="call-tray call-tray-off" role="toolbar" aria-label="כפתורי השיחה">
+      <button id="call-mute" class="call-tray-btn" type="button" aria-pressed="false">🎤 מיקרופון</button>
+      <button id="call-ask" class="call-tray-btn hidden" type="button">✋ לבקש לדבר</button>
+      <button id="call-nofilter" class="call-tray-btn" type="button">🚫 בלי פילטר</button>
+      <button id="call-look-open" class="call-tray-btn" type="button">✨ מראה</button>
+      <button id="call-add" class="call-tray-btn hidden" type="button">➕ הוספת מכשיר</button>
+    </div>
     <div class="call-controls">
+      <p id="call-fx-note" class="call-fx-note hidden"></p>
       <div id="call-filters" class="call-chips" role="group" aria-label="פילטר לתמונה שלי"></div>
       <div id="call-reactions" class="call-reactions" role="group" aria-label="תגובות"></div>
       <form id="call-chat-form" class="call-chat-form" autocomplete="off">
@@ -1204,11 +1223,20 @@
     </div>
   </div>
   <!-- the home picker: which device to call (opened by #home-call-btn) -->
+  <!-- the home picker; opened inside a call (add a device), ui/callpanel.js raises it above the call's screen -->
   <div id="call-picker" class="call-picker hidden" role="dialog" aria-modal="true" aria-labelledby="call-picker-title">
     <div class="call-picker-sheet">
       <h2 id="call-picker-title" class="call-picker-title">למי להתקשר?</h2>
       <div id="call-picker-list" class="call-picker-list"></div>
       <button id="call-picker-close" class="btn call-picker-close" type="button">ביטול</button>
+    </div>
+  </div>
+  <!-- the look sheet (v1.3.2): the tint, the emoji corner and the symbol avatar of this device's picture; opened from the tray -->
+  <div id="call-look" class="call-picker call-sheet-top hidden" role="dialog" aria-modal="true" aria-labelledby="call-look-title">
+    <div class="call-picker-sheet">
+      <h2 id="call-look-title" class="call-picker-title">המראה בשיחה</h2>
+      <div id="call-look-body" class="call-look-body"></div>
+      <button id="call-look-close" class="btn call-picker-close" type="button">סגירה</button>
     </div>
   </div>
   <!-- while a lens may be on: a banner nobody can dismiss (it takes no tap) -->

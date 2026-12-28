@@ -27,11 +27,22 @@ test('off the screen, only the silent verbs run: every other command and want wa
   // against itself, so a wrong verb in that list could never fail this test (review F8).
   const RUNS_OFF_SCREEN = ['volume', 'screen', 'volmax', 'dim'];
   const WAITS_OFF_SCREEN = ['ping', 'pause', 'resume', 'next', 'stop', 'home', 'exit', 'refresh', 'play', 'ring', 'say',
-    'media', 'peek', 'profile', 'rename', 'call', 'locate', 'lock', 'contain'];
+    'media', 'peek', 'profile', 'rename', 'call', 'look', 'locate', 'lock', 'contain', 'fx'];
   assert.deepEqual(Object.keys(L.COMMANDS).concat(Object.keys(L.WANTS)).sort(),
     [...RUNS_OFF_SCREEN, ...WAITS_OFF_SCREEN].sort(), 'the catalog is exactly these verbs: a new one is a decision');
   for (const type of RUNS_OFF_SCREEN) assert.equal(L.screenPlan({ type, screenOn: false }), 'run', type);
   for (const type of WAITS_OFF_SCREEN) assert.equal(L.screenPlan({ type, screenOn: false }), 'wait', type);
+});
+
+test('screenPlan (N3): a call CANCEL is silent — it wakes nobody — while a ring, a mute and junk still wait for the screen', () => {
+  const session = 's' + 'a'.repeat(19);
+  assert.equal(L.screenPlan({ type: 'call', value: { action: 'cancel', session }, screenOn: false }), 'run');
+  assert.equal(L.screenPlan({ type: 'call', value: { action: 'ring', session, name: 'x' }, screenOn: false }), 'wait');
+  assert.equal(L.screenPlan({ type: 'call', value: { action: 'mute', session, on: true }, screenOn: false }), 'wait');
+  assert.equal(L.screenPlan({ type: 'call', value: 'cancel', screenOn: false }), 'wait', 'a junk value is not a cancel');
+  assert.equal(L.screenPlan({ type: 'call', value: null, screenOn: false }), 'wait');
+  assert.equal(L.screenPlan({ type: 'ring', value: { action: 'cancel', session }, screenOn: false }), 'wait', 'only the call verb has a cancel');
+  assert.equal(L.screenPlan({ type: 'call', value: { action: 'ring', session, name: 'x' }, screenOn: true }), 'run', 'on the screen everything runs');
 });
 
 test('screenPlan: only an explicit "screen off" makes anything wait; an unknown screen state is "on"', () => {

@@ -142,8 +142,11 @@ export async function deriveFamily(familyKey) {
  * report is larger again.
  * From PAD_MAX up nothing is padded: only a status is that large, and padding there would
  * push it toward the ceiling the database rules enforce.
+ * 512, not 256 (v1.3.2): a group call's ring carries the group's room (a 20-character id)
+ * beside a name of up to 40 letters — 261 bytes, which a 256 bucket cannot hold, and the
+ * ring would then sit alone in a bigger bucket and name itself by its length.
  */
-export const PAD_BLOCK = 256;
+export const PAD_BLOCK = 512;
 export const PAD_MAX = 2048;
 
 /** The plaintext bytes, padded with spaces to their bucket (or as they are, from PAD_MAX up). */

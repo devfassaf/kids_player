@@ -1,5 +1,5 @@
-// ui/sound.js — the gift-unwrap jingle (F9) and, since v1.2.0, the "find the tablet"
-// siren. Web Audio SYNTHESIS, not a bundled file:
+// ui/sound.js — the gift-unwrap jingle (F9), since v1.2.0 the "find the tablet" siren and, since
+// v1.3.2, the incoming call's ring. Web Audio SYNTHESIS, not a bundled file:
 // the project deliberately ships zero binary assets, and file decode via the
 // https://localhost scheme has real failure modes for a decorative sound.
 // The AudioContext is created lazily INSIDE the tap handler (autoplay policy) and
@@ -7,6 +7,7 @@
 // unwrap is fine; a thrown error is not.
 
 import { onAppResume } from '../platform.js';
+import { callRingPlan } from '../calllogic.js';
 
 let ctx = null;
 let resumeHooked = false;
@@ -107,4 +108,64 @@ export function stopRing() {
   if (!r) return;
   try { r.osc.stop(); } catch {}
   try { r.gain.disconnect(); } catch {}
+}
+
+// v1.3.2 — the incoming call's ring: the tune the tablet's native ring also plays (calllogic.CALL_RING_NOTES),
+// as triangle notes scheduled up front, so it ENDS BY ITSELF when its ring time is up (the siren's rule). It
+// plays on the media stream, which is where the parent's volume ceiling applies.
+let callRing = null; // { nodes } of the call's ring sounding now
+
+/** Sound a call's ring for ringMs (the plan is capped at the ring's own length). → true when a note was started. */
+export function playCallRing(ringMs) {
+  stopCallRing();
+  try {
+    const c = ensureCtx();
+    if (!c) return false;
+    const t0 = c.currentTime + 0.05;
+    const nodes = [];
+    let span = 0; // the ring's own length in ms: its last note or rest ends here (callRingSounding reads it)
+    // no Number() here: callRingPlan is total and already answers an empty plan for anything but a positive number,
+    // so a string or an object is silence, the same as the pure rule says (a coercion would sound '40000')
+    for (const n of callRingPlan(ringMs)) {
+      span = Math.max(span, n.at + n.ms);
+      if (!(n.hz > 0)) continue; // a rest
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      const s = t0 + n.at / 1000;
+      const e = s + n.ms / 1000;
+      osc.type = 'triangle';
+      osc.frequency.value = n.hz;
+      gain.gain.setValueAtTime(0, s);
+      gain.gain.linearRampToValueAtTime(0.22, s + 0.01);
+      gain.gain.setValueAtTime(0.22, Math.max(s + 0.01, e - 0.03));
+      gain.gain.linearRampToValueAtTime(0, e);
+      osc.connect(gain);
+      gain.connect(c.destination);
+      osc.start(s);
+      osc.stop(e + 0.02);
+      nodes.push(osc, gain);
+    }
+    callRing = { nodes, until: Date.now() + span };
+    return nodes.length > 0;
+  } catch { callRing = null; return false; }
+}
+
+/**
+ * Whether a call's ring is sounding now: its notes are still due. A ring ends by itself (its notes are scheduled up
+ * front), so a ring that has played its whole length is NOT sounding. The self-check reads this before it rings, so
+ * that a test never silences a real call ring (A5). It creates no audio context: it only reads the record.
+ */
+export function callRingSounding() {
+  return callRing !== null && Date.now() < callRing.until;
+}
+
+/** Silence the call's ring now. Safe to call when nothing sounds. */
+export function stopCallRing() {
+  const r = callRing;
+  callRing = null;
+  if (!r) return;
+  for (const n of r.nodes) {
+    try { if (typeof n.stop === 'function') n.stop(); } catch {}
+    try { n.disconnect(); } catch {}
+  }
 }
