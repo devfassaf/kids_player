@@ -1,4 +1,4 @@
-# Remote control — design, as built (through v1.3.2, unreleased)
+# Remote control — design, as built (through v1.3.2, released 29.12.2026)
 
 > **Status.** The remote-control **foundation is implemented** in v1.2.0: the family key,
 > the encrypted mailbox, the transport, the engine, every foreground command and desired
@@ -12,7 +12,7 @@
 > parent's camera-app button (§7.1). The one location read is the `locate` command: one point per
 > command, behind the parent's own switch (§14.3). Phase 2 (the wake, the device-admin screen-off and the
 > location) is built in v1.3.0 (§14.3); Phase 3 (video calls) is built in v1.3.0 (§14.4); the group call,
-> the look and the call's ring while the app is closed are built in v1.3.2, which is unreleased (§14.4a,
+> the look and the call's ring while the app is closed are built in v1.3.2, released on 29.12.2026 (§14.4a,
 > §14.5). Nothing of v1.3.0 or v1.3.2 has run on a device yet: the device checklist is in TESTING.md, and
 > what is still open is in §16.
 >
@@ -835,7 +835,7 @@ the viewer.
 
 The site a remote card closes (§7, the cards) had the same fault: it came back on the page the viewer
 was opened on. `remoteCloseSiteForCard` reads the page before it closes the viewer now, with the same
-fallback, so the site returns where the child was (1.3.0 tree, not yet released).
+fallback, so the site returns where the child was (1.3.0 tree, released 27.12.2026).
 
 **On the tablet, under the lock.** The child lands on the websites screen with the locked site
 open. A tile tap on any other site opens the locked site instead. An approval of a blocked page
@@ -1546,7 +1546,7 @@ whose app is closed.
   the commands do today; the media path can only be driven in a browser and on devices,
   and the device checklist carries it.
 
-### 14.4a The group call, its controls and the look — built in v1.3.2 (unreleased), not yet run on a device
+### 14.4a The group call, its controls and the look — built in v1.3.2, released 29.12.2026, not yet run on a device
 
 - **The room.** Up to `ROOM_MAX` = 4 devices, the caller's own included (`callroomlogic.js`). It is a mesh: each device holds one pair connection (`callsession.js`) to every other member. The room id is the session of the first pair (`isRoomId`). A ring to a joiner names the room and carries a roster of up to `ROSTER_MAX` = 2 other members, so the joiner can dial them (`dialsFor`). `canInvite` counts the members of the caller's own room (`memberIds()`), so a device that is in a full room refuses its own dial with `room-full`. A device outside the room cannot count it: the member it rings answers `room-full` only when that member is in the room (`judgeJoin`, below).
 - **Joining.** "הוספת מכשיר" inside a call opens the picker of the devices that are not members (`callAddPicker`; `callableDevices` with the member ids excluded). The joining device rings first: its child taps the answer button. Then the joiner dials the other members of the roster, and each of them rings too: every ring waits for its child's tap, a parent's included. The approved "המצטרף בלבד" (only the joiner taps) was withdrawn on 28.12.2026 (V5), and the user confirmed V5 again on 29.12.2026. The picker lists the closed
@@ -1577,7 +1577,7 @@ finding 3). The look is kept on the device (`CALL_LOOK_KEY`). The parent's card 
 
 - **The picture's quality policy (v1.3.2, `callquality.js`).** The peer links' statistics are read every `CALL_STATS_MS` = 2 s and merged into one sample, the worst of the links. A sample is **bad** when the browser reports a CPU or a bandwidth limit on the outgoing video, a round trip above `QUALITY_RTT_BAD_MS` = 400 ms, or a loss above `QUALITY_LOSS_BAD_PCT` = 5 %. It is **good** when none of those holds, its round trip is at most `QUALITY_RTT_OK_MS` = 250 ms and its loss at most `QUALITY_LOSS_OK_PCT` = 2 %. A figure the browser has not reported yet counts as fine on its measure; a sample with no figure at all is unknown and changes nothing. Anything in between is grey: it holds the level and resets both streaks. Two bad samples in a row step the level DOWN one (`QUALITY_DOWN_SAMPLES`), and ten good ones in a row step it UP one (`QUALITY_UP_SAMPLES`), so the picture gives way in about 4 s and comes back in about 20 s, one level at a time; a flicker between the two never moves it. The seven levels are frozen in `QUALITY_LEVELS`: 0 is full; 1 turns the face stickers off; 2 turns the filter's drawing off, so the raw camera is sent; 3 scales the resolution by 1.5 at 12 fps; 4 scales by 2 at 10 fps; 5 keeps level 4 and caps the bitrate at 300 kbit/s; 6 scales by 2.5 at 8 fps with 150 kbit/s. Audio is never shed. Every threshold is an estimate marked TUNE and has not been measured on a device (TESTING.md, "Call quality (v1.3.2)"). Pinned by `test/callquality.test.mjs` (19 tests) and `test/callquality-bounds.test.mjs` (6 boundary tests). Planted regressions: 61 mutants, 57 red. The other 4 are equivalent and are not pinned: dropping `!cpu` or `!bw` from the good rule (a CPU or bandwidth sample is already bad before that rule runs), and dropping the `null` clause of the round trip or the loss (JavaScript reads `null` as 0, which passes the same comparison).
 
-### 14.4b The call-effects switch — built in v1.3.2 (unreleased), not yet run on a device
+### 14.4b The call-effects switch — built in v1.3.2, released 29.12.2026, not yet run on a device
 
 The parent's switch that turns the call effects off on one tablet. The decisions (28.12.2026): **device level**, not per profile; **default ON** (a device with no stored value allows the effects); set from the parent's phone as a **standing request**; scope "all". The pure rules are in `callfx.js` (`CALL_FX_OFF_VALUE`, `effectsOffOf`, `effectiveLook`, `fxOffRefusalCode`) and `remotelogic.js` (`WANTS.fx`, `FX_FROM`, `fxSupported`, `wantPending`, `fxSwitchView`, `ACK_CODES['fx-off']`, `ACK_CODES['fx-unread']`).
 
@@ -1606,7 +1606,7 @@ The parent's switch that turns the call effects off on one tablet. The decisions
   release-all sentence by its own word (`HELD_WORDS`: `fx` reads 'כיבוי האפקטים בשיחות'), so the parent sees what the
   release will end.
 
-### 14.5 The call's ring while the app is closed — built in v1.3.2 (unreleased), not yet run on a device
+### 14.5 The call's ring while the app is closed — built in v1.3.2, released 29.12.2026, not yet run on a device
 
 Until v1.3.2 a call rang only while the tablet's app was on the screen: a closed tablet was woken with the ordinary
 notification, and nothing rang. v1.3.2 makes a call ring the tablet the way a phone call does, with the same tune
@@ -1828,19 +1828,19 @@ What holds in the 1.3.1 tree (the review fixes of v1.3.0: §4.1, §7.2, §8.2, �
 - **Independent review**: none of the 1.3.1 diff. Its findings are those of the review of 1.3.0 (§15.1), each answered by a fix and a test.
 - **Decision**: released on the maintainer's go-ahead of 27.12.2026, with the device checklist, the planted regressions for every guard, the browser run and an independent review of this diff still open, as 1.2.0 and 1.3.0 were released with their gaps recorded here.
 
-### 15.3 v1.3.2 against the gate (not released)
+### 15.3 v1.3.2 against the gate (released 29.12.2026; items 6 and 7 open)
 
 What holds in the v1.3.2 working tree: the call-effects switch (§14.4b), the group call's controls and look and the picture's quality policy (§14.4a), the call's ring while the app is closed (§14.5), and the review fixes of the self-check and the native ring.
 
-1. **Documentation.** This file, TESTING.md (the device items of each v1.3.2 feature, and the planting numbers), REMOTE_SETUP.md ("Updating the database rules (v1.3.2)" and "Updating an existing relay (v1.3.2)"), and ARCHITECTURE.md (the new modules). **Not updated: CLAUDE.md.** Its v1.3.2 entry lacks the `fx` line, still gives the 15 s figure and the 1740-test count (the suite now has 1994). That edit awaits the maintainer's approval.
+1. **Documentation.** This file, TESTING.md (the device items of each v1.3.2 feature, and the planting numbers), REMOTE_SETUP.md ("Updating the database rules (v1.3.2)" and "Updating an existing relay (v1.3.2)"), and ARCHITECTURE.md (the new modules). **CLAUDE.md, partly updated.** On 28.12.2026 its v1.3.2 entry lacked the `fx` line and gave the 15 s figure and the 1740-test count. Its status line was updated on 29.12.2026 with the maintainer's OK; the `fx` line is still not in the entry, and that edit awaits the maintainer's approval.
 2. **Tests for new behaviour.** Every new behaviour has a test. The decisions are pure modules (`callfx.js`, `callquality.js`, `callroomlogic.js`, `calllogic.js`, and the rules in `remotelogic.js` and `selfchecklogic.js`); the wiring that node cannot run is pinned by source guards.
 3. **Planted regressions.** Every guard of this change was proven red on a planted regression. The screen word of the status (review B6, the fix of 28.12.2026) has three more, each red on the test that guards it: the tablet's publish, the reader and the phone's line. The final numbers are in TESTING.md: the review spec 24 of 24, the call-ring and wake spec 36 of 36, the self-check spec 13 of 13, and the picture's quality policy 57 of 61, where the other 4 are equivalent and not pinned. The first runs left 16 survivors: 4 real gaps (now pinned by new tests), 11 mutants that the sweep's own test lists did not name (corrected, and red in the files that pin them), and 1 mutation the runner refused (re-planted).
 4. **The whole suite green.** `npm test`: 1995 of 1995 on the working tree, run on 28.12.2026 after the B6 fix (the one new test is the status's screen word).
 5. **Browser verification.** Run on 28.12.2026 for the call-effects switch, in the two-origin rig of the dev server: a keyless copy of `www` taken BEFORE the B6 fix in item 3, the emulator under `/__rtdb`, a stubbed native bridge and a stubbed Drive. The family key was written into both devices' stores, so the backup's pairing was not run. Verified: (a) the release-all on the tablet sets the stored value back to `'0'`, the phone's switch shows on, and a reload does not apply the released request again; (b) an OFF request from the phone is applied on the tablet, and the phone's receipt reads "בוצע ✓✓"; (c) a look sent while OFF is refused with `fx-off`, and the phone's receipt says why; (d) a request sent while the tablet's screen is dark is held and not applied, and is applied once the screen is back. The screen was simulated through the engine's screen flag, not a real screen; (e) with the switch off, the call panel shows "האפקטים כבויים לפי בחירת ההורה" in place of the effects, hides the chips, the reactions and the look button, and keeps the mute, and the unread sentence renders too (a module-level render with a stub call, not a real call). The run found defect B6, the card's "send again" for a request the tablet was holding; it is fixed (§14.4b). Still open: the self-check press in the browser, and the group call's tray and look, which were not run.
 6. **Independent review.** Open. The user's gate requires an independent review of the final tree, and no reviewer has read it.
-7. **Release machine.** `npm run apk` passed for this tree on 2026-12-28: `app-debug.apk` (7.0 MB), versionName 1.3.1-dev, versionCode 10301, applicationId `com.assaf.kidsplayer.dev`. The packed assets equal `www`, apart from the Capacitor `cordova*.js` files. Open: the device checklists (TESTING.md, the v1.3.2 sections), the live database rules ("Updating the database rules (v1.3.2)" in REMOTE_SETUP.md), and the relay redeploy ("Updating an existing relay (v1.3.2)" in REMOTE_SETUP.md). The call-effects switch is offered only to a tablet that reports 1.3.2 or later (`FX_FROM`). This tree still reports 1.3.1, so a device check of the switch needs the version bump, which is part of the release decision.
+7. **Release machine.** `npm run apk` passed for this tree on 2026-12-28: `app-debug.apk` (7.0 MB), versionName 1.3.1-dev, versionCode 10301, applicationId `com.assaf.kidsplayer.dev`. The packed assets equal `www`, apart from the Capacitor `cordova*.js` files. Open: the device checklists (TESTING.md, the v1.3.2 sections), the live database rules ("Updating the database rules (v1.3.2)" in REMOTE_SETUP.md), and the relay redeploy ("Updating an existing relay (v1.3.2)" in REMOTE_SETUP.md). The call-effects switch is offered only to a tablet that reports 1.3.2 or later (`FX_FROM`). The release tree reports 1.3.2 (the bump in `package.json` was part of the release on 29.12.2026), so a device on that build is offered the switch.
 
-**Decision:** not released. `package.json` stays at 1.3.1; the bump, the tag and the push wait for the maintainer's go-ahead (§15).
+**Decision:** released on the maintainer's go-ahead of 29.12.2026. The device checklists, the database-rules paste and the relay redeploy (item 7) are not confirmed, and the independent review (item 6) is not done; this is the same kind of decision as v1.2.0 (§15). On the release tree: `npm test` 2005 of 2005, the signed APK verified with `apk:verify`, `versionCode` 10302, tag `v1.3.2` = `184f1d8`, `package.json` 1.3.2.
 
 ## 16. Handoff for the next session
 
