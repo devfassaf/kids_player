@@ -201,9 +201,13 @@ test('back on the family account: the key comes back to life without a new key b
 test('a LEGACY key (no binding yet) is never minted over and never uploaded unproven — and is claimed by the account\'s own document', async () => {
   const key = await keyNow();
   await putSetting(ACCOUNT, host.OWNER_SETTING, '');  // the state every key minted before owners is in
+  // The reset starts a refresh 50 ms later (a settings write does, remotehost.js). Until the proof below, the
+  // account's document holds NO key, so that refresh can only withhold the key, never claim it. A claim made in
+  // this window (a stalled event loop is enough) would make the checks below read a key that is already proven.
+  documentKey = '';
+  assert.equal(await host.familyKeyNeedsRemote(), true, 'an unproven key is read against the account\'s document first');
   // the account's own document holds that key (the device that minted it pushed it there): the push may claim it
   documentKey = key;
-  assert.equal(await host.familyKeyNeedsRemote(), true, 'an unproven key is read against the account\'s document first');
   const before = pushes;
   const r = await host.enableRemote();
   assert.equal(r.ok, true, 'switching on adopts the key that is there, it does not mint a second one');
