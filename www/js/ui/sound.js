@@ -2,24 +2,33 @@
 // v1.3.2, the incoming call's ring. Web Audio SYNTHESIS, not a bundled file:
 // the project deliberately ships zero binary assets, and file decode via the
 // https://localhost scheme has real failure modes for a decorative sound.
-// The AudioContext is created lazily INSIDE the tap handler (autoplay policy) and
-// resumed on app-foreground (Android suspends it). Everything try/catch — a silent
-// unwrap is fine; a thrown error is not.
+// The AudioContext is created lazily INSIDE the tap handler (autoplay policy), resumed on app-foreground (Android
+// suspends it), and SUSPENDED once nothing sounds: a running context keeps the device's audio output open, so a
+// call's end releases it (releaseWhenQuiet). Everything try/catch — a silent unwrap is fine; a thrown error is not.
 
 import { onAppResume } from '../platform.js';
 import { callRingPlan } from '../calllogic.js';
 
 let ctx = null;
 let resumeHooked = false;
+// true while this module has suspended the context itself (releaseWhenQuiet). The next sound resumes it; the app's
+// resume does not, so the audio output stays released while nothing sounds.
+let parked = false;
+// the gift jingle's end: a release never cuts a sound that is still due
+let jingleUntil = 0;
 
 function ensureCtx() {
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return null;
   if (!ctx) ctx = new AC();
-  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+  // a resume is queued AFTER a suspend that is still pending, so a sound that starts right after a release is not lost to it
+  if (parked || ctx.state === 'suspended') {
+    parked = false;
+    ctx.resume().catch(() => {});
+  }
   if (!resumeHooked) {
     resumeHooked = true;
-    onAppResume(() => { try { if (ctx && ctx.state === 'suspended') ctx.resume(); } catch {} });
+    onAppResume(() => { try { if (ctx && ctx.state === 'suspended' && !parked) ctx.resume(); } catch {} });
   }
   return ctx;
 }
@@ -61,6 +70,7 @@ export function playUnwrap() {
     ng.gain.value = 0.08;
     noise.connect(hp).connect(ng).connect(master);
     noise.start(t0 + 0.05);
+    jingleUntil = Date.now() + 1000; // the jingle is about half a second long: a release waits for it
   } catch { /* decorative */ }
 }
 
@@ -77,7 +87,7 @@ let ring = null; // { osc, gain } of the siren sounding now
 
 /** Sound the siren for `ms` (bounded 1..60 s). → true when a tone was actually started. */
 export function playRing(ms = 10000) {
-  stopRing();
+  silenceRing();
   try {
     const c = ensureCtx();
     if (!c) return false;
@@ -93,6 +103,7 @@ export function playRing(ms = 10000) {
     osc.onended = () => {
       try { gain.disconnect(); } catch {}
       if (ring && ring.osc === osc) ring = null;
+      releaseWhenQuiet(); // the siren ended by itself: release the output once nothing else sounds
     };
     osc.start(t0);
     osc.stop(t0 + total);
@@ -101,8 +112,14 @@ export function playRing(ms = 10000) {
   } catch { ring = null; return false; }
 }
 
-/** Silence the siren now. Safe to call when nothing sounds. */
+/** Silence the siren now, and release the audio output once nothing else sounds. Safe to call when nothing sounds. */
 export function stopRing() {
+  silenceRing();
+  releaseWhenQuiet();
+}
+
+/** The siren's silence alone: playRing starts a new siren right after it, so it must not release in between. */
+function silenceRing() {
   const r = ring;
   ring = null;
   if (!r) return;
@@ -117,7 +134,7 @@ let callRing = null; // { nodes } of the call's ring sounding now
 
 /** Sound a call's ring for ringMs (the plan is capped at the ring's own length). → true when a note was started. */
 export function playCallRing(ringMs) {
-  stopCallRing();
+  silenceCallRing();
   try {
     const c = ensureCtx();
     if (!c) return false;
@@ -159,8 +176,15 @@ export function callRingSounding() {
   return callRing !== null && Date.now() < callRing.until;
 }
 
-/** Silence the call's ring now. Safe to call when nothing sounds. */
+/** Silence the call's ring now, and release the audio output once nothing else sounds. The app calls it on EVERY end of
+ *  a call, ringing or not, so a context that an earlier sound left running is released there too. Safe to call when
+ *  nothing sounds. */
 export function stopCallRing() {
+  silenceCallRing();
+  releaseWhenQuiet();
+}
+
+function silenceCallRing() {
   const r = callRing;
   callRing = null;
   if (!r) return;
@@ -168,4 +192,29 @@ export function stopCallRing() {
     try { if (typeof n.stop === 'function') n.stop(); } catch {}
     try { n.disconnect(); } catch {}
   }
+}
+
+let releaseTimer = null;
+
+/**
+ * A running AudioContext keeps the device's audio output open even while it is silent, so the shared context is
+ * suspended once nothing sounds. A sound still due is never cut: the siren, the call's ring (its own length, by the
+ * clock), and the gift jingle (when it is still due, the check runs again when it ends). The next sound resumes the
+ * context (ensureCtx). The suspend is queued AFTER any resume still pending, so a sound that starts and stops at once
+ * still ends suspended.
+ */
+function releaseWhenQuiet() {
+  if (!ctx || ctx.state === 'closed') return;
+  if (ring !== null || callRingSounding()) return;
+  const wait = jingleUntil - Date.now();
+  if (wait > 0) {
+    if (releaseTimer !== null) clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => { releaseTimer = null; releaseWhenQuiet(); }, wait + 50);
+    return;
+  }
+  parked = true;
+  try {
+    const p = ctx.suspend();
+    if (p && typeof p.catch === 'function') p.catch(() => { parked = false; });
+  } catch { parked = false; }
 }

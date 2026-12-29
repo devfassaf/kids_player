@@ -160,6 +160,8 @@ an in-memory Drive inside its own test file.
 | `call-ring.test.mjs` | the native call ring as text, both java copies: the melody table equals the in-app table, the permission names, the foreground type, the finish timer re-armed rather than stacked (N4), the ceiling re-applied every 500 ms while the track plays (N5), the refused-start wake inside its own `try` (N6), a track released on every way out (N7) |
 | `wakeclient.test.mjs` | the phone's wake client: the bounded send, the one replay, and (E7) a late answer that arrives after the caller was answered `unavailable` posts nothing more |
 | `callroom.test.mjs` | the group call's room over an in-process mesh (two to five devices, a fake clock): the 1:1 call, the full mesh, the join and the roster (every ring waits for a member's tap; C1: the ring is answered at once, even while the member's answer waits for its ICE gathering), busy and room-full refusals, mute, leave and decline |
+| `callroom-end-release.test.mjs` | a call's END on every path (no tablet, timeout, decline, hang-up while ringing and while live, a camera that arrives late or is refused): the top banner is cleared once the room is idle (29.12.2026), the screens are down, every camera and microphone track is stopped and every peer link closed |
+| `sound-release.test.mjs` | the shared audio context of `ui/sound.js` (fake Web Audio): suspended once nothing sounds (a call's end, the siren's own end, the parent's stop); a call ring, the siren or the gift jingle still due is never cut; a sound started while the release is pending resumes the context; the app's resume does not wake a released one |
 | `remote-screen.test.mjs` | the screen rule's pure function `screenPlan`: the silent verbs and a call's `cancel` run with the screen off (N3); a ring, a mute and junk wait for the screen |
 | `remote-owner.test.mjs` | the family key's owner binding (REMOTE_CONTROL.md §4.1): the binding, the verdicts, the push plans, minting, switching off and a legacy key, driven against the in-memory database at the family's OWN address, which the test writes itself — so the file also passes in a checkout without the build's keys file |
 | `peeklogic.test.mjs` | the overt peek's pure rules (`peeklogic.js`): the session's shape, the refusal order (`judgePeek`), the banner's time, a clip's name and ownership (its tag AND its name), the retention plan (old clips of ours only, bounded, and it fails toward keeping), the Drive queries and the folder choice, the playback type read from the bytes, and the one list of end reasons |
@@ -1482,6 +1484,19 @@ Nothing here is ticked by a build. Each item says what to do and what to write d
 - [ ] **Stream close (item 13)**: not reproducible on demand on a device; the node test covers it. Write a note only if a command is seen to wait for a stream's backoff.
 - [ ] **PiP buttons (item 13c)**: the three buttons now name a non-exported receiver of this app. On a phone below Android 13 and on one at or above it, check that ⏮ ⏯ ⏭ in the PiP window still change the track or pause, and that the window still closes and reopens as before. Whether another app can reach the buttons is not checkable without adb: write down "not run" if that was not done.
 - [ ] **PiP X (item 11)**: unchanged in code; the v1.3.0 checklist above covers it.
+
+### Call end: the banner and the sound (29.12.2026, after v1.3.2) — device items (not run yet)
+
+The suite proves the JS model: after every end path the room is idle, the banner is cleared, every track is
+stopped and every peer link is closed; `sound.js` suspends its shared audio context once nothing sounds. Whether the
+device's own indicator goes off is NOT proven by any test — these items decide it. Write down which end path ran,
+whether the app was open or closed, and how long the indicator stayed on.
+
+- [ ] **No tablet answers** (the note "השיחה בוטלה" appears): the green top banner ("מתקשר…") disappears with the note.
+- [ ] **Same call:** the Android privacy indicator (the top-left pill with the camera and microphone icons) goes off within a few seconds. If it stays on, close the app and check again: still on → the cause is outside the app (write it down).
+- [ ] **A connected call ends by the caller's hang-up, then by the callee's:** both banners clear, and the indicator goes off on both tablets.
+- [ ] **After any call end:** a video played at once is heard (the output was released; the next sound resumes it).
+- [ ] **A "find the tablet" siren that ends by itself, then a video:** the video is heard.
 
 ### Call ring while the app is closed (v1.3.2) — device items (not run yet)
 

@@ -218,10 +218,16 @@ export function createCallRoom(rawDeps) {
     };
   }
 
-  /** The call screen follows the room: a ring card owns the screen and the video hold until it is answered. */
+  /** The call screen follows the room: a ring card owns the screen and the video hold until it is answered. An idle room
+   *  takes its banner down too: the banner is the room's own line (the pairs' setBanner is a no-op), so when a call ends
+   *  by itself nothing else clears "מתקשר…" or "מתחבר…". */
   function renderRoom(hideIfIdle, exclude = null) {
     const snap = roomView(exclude);
-    if (snap.state === 'idle') { if (hideIfIdle) callUi('hideCall'); return; }
+    if (snap.state === 'idle') {
+      callUi('setBanner', '');
+      if (hideIfIdle) callUi('hideCall');
+      return;
+    }
     if (snap.state === 'ringing-in') return;
     callUi('setBanner', snap.banner);
     callUi('showCall', snap);
