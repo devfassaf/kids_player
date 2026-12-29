@@ -1730,3 +1730,15 @@ Write down what each one showed; a failure is written here, not fixed on the spo
 - [ ] **Copy and share**: before any press, "📋 העתקת הדוח" says "עדיין אין דוח" and sends nothing. After a press, copy the
   report and paste it into a note: it starts "KidsPlayer — בדיקה עצמית", has the time and the groups in order, and carries
   no address, secret, key, token or other address-like text. "📤 שיתוף הדוח" opens the share sheet with the same text.
+
+## Call bubble (device items, not run on a device)
+Browser-checked on the dev server (the panel shown over the app, the app's own mount): the live screen shows the self-view,
+the bubble and the red hang-up only; the status line is empty once live; the bubble opens the menu; the menu closes 5 s after
+its last touch; a tap on the self-view closes it; a drag moves the self-view and keeps the menu open; typing keeps the menu up
+and it closes within 5 s of leaving the input. A device must still show:
+- [ ] **The corner and the drag**: the bubble and the red hang-up sit at the bottom-right on the tablet and on the phone, clear of
+  the system gesture bar; the self-view can be dragged to every corner and stays whole on the screen.
+- [ ] **The menu's timing**: a tap on the bubble opens the menu; it closes 5 s after the last touch, and a tap on a picture
+  closes it at once.
+- [ ] **The chat**: a line that arrives while the menu is closed puts the red dot on the bubble; opening the menu clears it.
+- [ ] **Hang-up from the bubble**: the red button ends the call from the closed screen, and the same call ends from the menu.

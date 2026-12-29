@@ -6,12 +6,18 @@
 //
 // IT OPENS NOTHING: no lens, no link, no page API of the kind the capture module owns. It only shows the streams it is handed
 // (a video element's srcObject) and reports taps. Its one import is the pure calllogic.js. Text goes in as textContent, never
-// as markup. The pictures take no tap of their own: a tap on the call's screen shows the tray, and nothing else.
+// as markup. The call's menu (the tray, the chips, the reactions, the chat, the hang-up) is behind a BUBBLE in the bottom-right
+// corner: a tap on the bubble opens it, it closes itself CALL_TRAY_MS after its last touch, and a tap on a picture closes it at
+// once. The child's own picture can be dragged anywhere on the screen. The screen shows nothing else while the call is live.
 
 import {
   CALL_EMOJI, CALL_CHAT_MAX, CALL_RING_MS, CALL_TRAY_MS, callableDevices, formatMmSs, readChatText,
-  trayVisible, tileLayoutOf, tileNameOf, memberBadgesOf, lookSheetSections, CALL_FILTERS, effectsOffLine
+  trayVisible, tileLayoutOf, tileNameOf, memberBadgesOf, lookSheetSections, CALL_FILTERS, effectsOffLine,
+  isCallTap, clampSelfView
 } from '../calllogic.js';
+
+/** The margin (px) the child's own picture keeps from every edge of the screen when it is dragged. */
+const SELF_MARGIN_PX = 8;
 
 /** How long a floating reaction stays up. */
 const FLOAT_MS = 2600;
@@ -84,6 +90,10 @@ export function mountCallPanel(root, deps = {}) {
   const pickerTitle = $('call-picker-title');
   const pickerList = $('call-picker-list');
   const pickerClose = $('call-picker-close');
+  const dock = $('call-dock');
+  const menuBtn = $('call-menu-btn');
+  const menuDot = $('call-menu-dot');
+  const dockHangBtn = $('call-dock-hangup');
 
   /* ---------------- the call overlay ---------------- */
 
@@ -133,6 +143,7 @@ export function mountCallPanel(root, deps = {}) {
       if (!t) return;
       call('onChat', t);
       if (chatInput) chatInput.value = '';
+      showTray();
     });
   }
   if (hangBtn) hangBtn.addEventListener('click', () => call('onHangup'));
@@ -242,32 +253,67 @@ export function mountCallPanel(root, deps = {}) {
     if (addBtn) { if (s.canAdd === true) show(addBtn); else hide(addBtn); }
   }
 
-  /** The tray stays up for CALL_TRAY_MS after its last touch, then hides; it never takes the pictures' room (it floats). */
+  /* The call's MENU — the tray, the chips, the reactions, the chat and the hang-up — is open only while a child touches it, and
+     closes CALL_TRAY_MS after its last touch. A chat line being typed keeps it open. The class on the panel is the one switch:
+     style.css hides the menu's parts while it is not there. */
   let trayTimer = null;
   let trayTouchedAt = null;
+  function menuOpen() {
+    return !!panel && panel.classList.contains('call-menu-open');
+  }
+  function typingNow() {
+    return !!chatInput && !!doc && doc.activeElement === chatInput;
+  }
   function stopTrayTimer() {
     if (trayTimer !== null) clock.clearTimeout(trayTimer);
     trayTimer = null;
   }
+  /** Sets the menu's state on screen: the tray, the panel's class, the bubble's words and the unread dot. */
+  function setMenu(up) {
+    if (tray) { if (up) tray.classList.remove('call-tray-off'); else tray.classList.add('call-tray-off'); }
+    if (panel) panel.classList.toggle('call-menu-open', up);
+    if (menuBtn) menuBtn.setAttribute('aria-expanded', up ? 'true' : 'false');
+    if (up && menuDot) hide(menuDot);
+  }
+  /** The check that closes the menu. While a line is being typed the menu stays up and the check runs again after CALL_TRAY_MS:
+   *  it does not depend on a blur event (none comes when the window lacks focus), so the menu closes on the first check after the
+   *  input lets go of focus. */
   function paintTrayVisibility() {
     trayTimer = null;
-    if (!tray) return;
-    const up = trayVisible(trayTouchedAt, clock.now());
-    if (up) tray.classList.remove('call-tray-off');
-    else tray.classList.add('call-tray-off');
+    const typing = typingNow();
+    setMenu(trayVisible(trayTouchedAt, clock.now()) || typing);
+    if (typing) trayTimer = clock.setTimeout(paintTrayVisibility, CALL_TRAY_MS);
   }
+  /** A touch on the menu, or on the bubble: the menu is up now and closes after CALL_TRAY_MS of quiet (not while typing). */
   function showTray() {
     trayTouchedAt = clock.now();
-    if (tray) tray.classList.remove('call-tray-off');
+    setMenu(true);
     stopTrayTimer();
     trayTimer = clock.setTimeout(paintTrayVisibility, CALL_TRAY_MS);
   }
+  /** The menu closes at once: a tap on a picture, the bubble's second tap, a call's end. */
   function hideTray() {
     stopTrayTimer();
     trayTouchedAt = null;
-    if (tray) tray.classList.add('call-tray-off');
+    setMenu(false);
   }
-  if (panel) panel.addEventListener('pointerdown', () => { if (!panel.classList.contains('hidden')) showTray(); });
+  if (panel) panel.addEventListener('pointerdown', (ev) => {
+    // a touch on the menu keeps it up; a touch anywhere else (a picture, the bubble, the self-view) is handled by its own listener
+    const t = ev && ev.target;
+    if (menuOpen() && t && isFn(t.closest) && t.closest('.call-controls, .call-tray, .call-chat-log')) showTray();
+  });
+  if (chatInput) {
+    chatInput.addEventListener('focus', () => showTray());
+    chatInput.addEventListener('blur', () => { if (menuOpen()) showTray(); });
+  }
+  if (menuBtn) menuBtn.addEventListener('click', () => { if (menuOpen()) hideTray(); else showTray(); });
+  if (dockHangBtn) dockHangBtn.addEventListener('click', () => call('onHangup'));
+  // a tap on a picture closes the menu; the mute button of a member's picture is a menu action, so it keeps the menu up
+  if (tiles) tiles.addEventListener('click', (ev) => {
+    const t = ev && ev.target;
+    if (t && isFn(t.closest) && t.closest('.call-tile-mute')) return;
+    hideTray();
+  });
 
   if (muteBtn) muteBtn.addEventListener('click', () => {
     showTray();
@@ -295,8 +341,10 @@ export function mountCallPanel(root, deps = {}) {
     const s = snap && typeof snap === 'object' ? snap : {};
     lastSnap = s;
     if (status) {
+      // the status line is for the calling and the connecting only: once the call is live it is gone (the banner stays — it is the
+      // camera's indicator)
       const name = typeof s.peerName === 'string' ? s.peerName : '';
-      if (s.state === 'live') status.textContent = (name ? name + ' · ' : '') + formatMmSs(s.elapsedMs);
+      if (s.state === 'live') status.textContent = '';
       else status.textContent = (STATUS[s.state] || '') + (name ? ' ' + name : '');
     }
     if (panel) panel.classList.toggle('call-live', s.state === 'live');
@@ -309,10 +357,8 @@ export function mountCallPanel(root, deps = {}) {
     paintBubble(s.bubble);
     paintTray(s);
     paintEffects(s);
-    const opening = !!panel && panel.classList.contains('hidden');
     show(panel);
-    // the tray is up when the call's screen opens (the child sees what can be done), then it hides by itself
-    if (opening) showTray();
+    // the call's screen opens with the menu CLOSED: the child sees the pictures, and the bubble is the way to the menu
   }
 
   function hideCall() {
@@ -325,6 +371,7 @@ export function mountCallPanel(root, deps = {}) {
     if (chatInput) chatInput.value = '';
     paintBubble('');
     hideTray();
+    if (menuDot) hide(menuDot);
     hidePicker();
     hideLook();
   }
@@ -338,6 +385,8 @@ export function mountCallPanel(root, deps = {}) {
     chatLog.appendChild(p);
     while (chatLog.childNodes.length > CHAT_KEEP) chatLog.removeChild(chatLog.firstChild);
     chatLog.scrollTop = chatLog.scrollHeight;
+    // a line that comes in while the menu is closed is marked on the bubble (the menu opens to read it)
+    if (!line.mine && !menuOpen() && menuDot) show(menuDot);
   }
 
   function showReaction(emoji, mine) {
@@ -494,6 +543,48 @@ export function mountCallPanel(root, deps = {}) {
     shownLook = next;
     if (typeof next.filter === 'string') markChip(next.filter);
     if (look && !look.classList.contains('hidden')) paintLook();
+  }
+
+  /* ---------------- the child's own picture: dragged anywhere on the screen; a tap on it closes the menu ---------------- */
+
+  /** The press in progress on the self-view: the pointer, where it started and where the picture was (null = none). */
+  let selfDrag = null;
+
+  /** Moves the self-view to (x, y), kept whole inside the screen. Junk or no screen size keeps its place. */
+  function moveSelfView(x, y) {
+    if (!localV) return;
+    const win = doc && doc.defaultView ? doc.defaultView : null;
+    const r = localV.getBoundingClientRect();
+    const p = clampSelfView(x, y, r.width, r.height, win ? win.innerWidth : 0, win ? win.innerHeight : 0, SELF_MARGIN_PX);
+    if (!p) return;
+    localV.style.left = p.x + 'px';
+    localV.style.top = p.y + 'px';
+    localV.style.right = 'auto';
+    localV.style.bottom = 'auto';
+  }
+
+  if (localV) {
+    localV.addEventListener('pointerdown', (ev) => {
+      const r = localV.getBoundingClientRect();
+      selfDrag = { id: ev.pointerId, x0: ev.clientX, y0: ev.clientY, left: r.left, top: r.top, moved: false };
+      if (isFn(localV.setPointerCapture)) { try { localV.setPointerCapture(ev.pointerId); } catch { /* not capturable: the drag still tracks */ } }
+    });
+    localV.addEventListener('pointermove', (ev) => {
+      if (!selfDrag || ev.pointerId !== selfDrag.id) return;
+      const dx = ev.clientX - selfDrag.x0;
+      const dy = ev.clientY - selfDrag.y0;
+      if (!selfDrag.moved && isCallTap(dx, dy)) return;
+      selfDrag.moved = true;
+      moveSelfView(selfDrag.left + dx, selfDrag.top + dy);
+    });
+    const endSelfDrag = (ev) => {
+      if (!selfDrag || ev.pointerId !== selfDrag.id) return;
+      const tapped = !selfDrag.moved && isCallTap(ev.clientX - selfDrag.x0, ev.clientY - selfDrag.y0);
+      selfDrag = null;
+      if (tapped) hideTray();
+    };
+    localV.addEventListener('pointerup', endSelfDrag);
+    localV.addEventListener('pointercancel', () => { selfDrag = null; });
   }
 
   function setHomeButton(visible) {

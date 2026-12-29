@@ -380,6 +380,29 @@ export function effectsOffLine(effectsOn, unread) {
   return unread === true ? EFFECTS_UNREAD_LINE : EFFECTS_OFF_LINE;
 }
 
+/** A press that moves less than this far (px, straight-line) is a tap; more is a drag (the child's own picture moves). */
+export const CALL_TAP_SLOP_PX = 10;
+
+/** Whether a press that moved (dx, dy) px was a tap. Total: junk is not a tap, so it never closes the menu by mistake. */
+export function isCallTap(dx, dy) {
+  if (typeof dx !== 'number' || typeof dy !== 'number') return false;
+  return Math.hypot(dx, dy) < CALL_TAP_SLOP_PX;
+}
+
+/**
+ * Where the child's own picture (the self-view) sits after a drag: its top-left corner, kept whole inside the screen with `margin`
+ * px to every edge. (x, y) is the corner the drag asked for; (w, h) the picture's size; (vw, vh) the screen. Returns null for any
+ * junk, so the caller keeps the place it had. Total.
+ */
+export function clampSelfView(x, y, w, h, vw, vh, margin) {
+  const nums = [x, y, w, h, vw, vh, margin];
+  if (nums.some((n) => typeof n !== 'number' || !Number.isFinite(n))) return null;
+  const m = Math.max(0, margin);
+  const maxX = Math.max(m, vw - w - m);
+  const maxY = Math.max(m, vh - h - m);
+  return { x: Math.min(maxX, Math.max(m, x)), y: Math.min(maxY, Math.max(m, y)) };
+}
+
 /**
  * How the other members' pictures share the call's screen: 'none' (no picture yet), 'solo' (one: all of it), 'pair' (two,
  * side by side) or 'grid' (three or four). A junk count is 'none'.

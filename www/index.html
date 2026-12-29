@@ -1191,7 +1191,7 @@
     <p id="call-bubble" class="call-bubble hidden" role="status" aria-live="polite"></p>
     <div id="call-floats" class="call-floats" aria-hidden="true"></div>
     <div id="call-chat-log" class="call-chat-log" aria-live="polite"></div>
-    <!-- the control tray (v1.3.2): it floats over the pictures and hides itself after a few seconds without a touch -->
+    <!-- the control tray (v1.3.2): part of the call's menu, which the bubble opens and which hides itself after a few seconds without a touch -->
     <div id="call-tray" class="call-tray call-tray-off" role="toolbar" aria-label="כפתורי השיחה">
       <button id="call-mute" class="call-tray-btn" type="button" aria-pressed="false">🎤 מיקרופון</button>
       <button id="call-ask" class="call-tray-btn hidden" type="button">✋ לבקש לדבר</button>
@@ -1208,6 +1208,12 @@
         <button id="call-chat-send" class="btn call-chat-send" type="submit">שליחה</button>
       </form>
       <button id="call-hangup" class="btn call-hangup" type="button">📵 ניתוק</button>
+    </div>
+    <!-- the call's bubble (ui/callpanel.js): a tap opens the menu above (the tray, the chips, the reactions, the chat, the hang-up),
+         which closes itself after a few seconds without a touch; the red button hangs up from the bubble at any time -->
+    <div id="call-dock" class="call-dock">
+      <button id="call-dock-hangup" class="call-dock-hangup" type="button" aria-label="ניתוק">📵</button>
+      <button id="call-menu-btn" class="call-menu-btn" type="button" aria-label="תפריט השיחה" aria-expanded="false"><span aria-hidden="true">🎛️</span><span id="call-menu-dot" class="call-menu-dot hidden" aria-label="הודעה חדשה"></span></button>
     </div>
   </div>
   <div id="call-ring" class="call-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="call-ring-title">
