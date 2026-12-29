@@ -540,7 +540,7 @@ test('the parent tab builds its DOM by hand, only READS the library, and says on
   // v1.3.2: selfchecklogic.js is PURE too (the self-check's judgement and report: no DOM, no device, no network).
   // v1.3.2: callfx.js is PURE too (the look's names and labels: data only, it imports nothing), so the tab may read the
   // looks it sends — the same tables the tablet reads, so a filter or a symbol cannot be named differently on the phone.
-  assert.deepEqual(importsOf(panel), ['../callfx.js', '../db.js', '../locationlogic.js', '../medialogic.js', '../remotehost.js', '../remotelogic.js', '../search.js', '../selfchecklogic.js', '../wakesettings.js', './modal.js', './toast.js'],
+  assert.deepEqual(importsOf(panel), ['../callfx.js', '../db.js', '../locationlogic.js', '../medialogic.js', '../remotehost.js', '../remotelogic.js', '../search.js', '../selfchecklogic.js', '../wakesettings.js', './dom.js', './modal.js', './toast.js'],
     'the parent tab imports a module outside its lane (app.js is a cycle; platform.js would let a view drive the device; ' +
     'drivemedia.js would let it talk to Drive — it is HANDED its three verbs)');
   // A device's NAME, a video's TITLE and a child's message come from other devices: as

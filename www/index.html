@@ -802,8 +802,19 @@
         <label class="switch-row">
           <input id="video-calls-toggle" type="checkbox" />
           <span>לאפשר שיחות וידאו<b id="video-calls-owner" class="setting-owner"></b>
-            <small class="setting-hint">גם המתג "שיחות וידאו במכשיר הזה" צריך להיות פעיל.</small></span>
+            <small class="setting-hint">גם המתג "שיחות וידאו במכשיר הזה" צריך להיות פעיל — הוא מופיע למטה, ב"מכשירים ושיחות".</small></span>
         </label>
+        <!-- v1.4.0: the add-ons of video calls (backgrounds and tint, filters, the corner overlay, the symbol avatar and the floating
+             reactions) — ONE switch per profile, synced like the calls switch. OFF = plain video calls with no effects at all. The
+             device's own effects switch (the device block below) must be on too. An absent value is ON, as before 1.4.0. -->
+        <label class="switch-row add-on-row">
+          <input id="video-effects-toggle" type="checkbox" />
+          <span>תוספות לשיחות וידאו<b id="video-effects-owner" class="setting-owner"></b>
+            <small class="setting-hint">רקעים וצביעה, פילטרים, מדבקה בפינה, דמות במקום התמונה ותגובות צפות. כשזה כבוי, שיחות הוידאו של הפרופיל הזה הן שיחות רגילות בלי שום תוספת. התוספות פועלות רק כשגם "אפקטים בשיחות" במכשיר פעיל.</small></span>
+        </label>
+        <!-- v1.4.0: the device block — the calls, effects and location switches of each device, the family's STUN switch and the
+             version note. Built by ui/settingsdevices.js; this markup is only its place. -->
+        <section id="settings-devices" class="settings-devices" aria-label="מכשירים ושיחות"></section>
         <!-- v1.0.86: open-in-fullscreen. ON by default (checked) — today's behaviour, so a
              family that never opens this screen sees no change. Only the AUTOMATIC open is
              governed: ⛶ stays, so the child can always enlarge by hand (user decision

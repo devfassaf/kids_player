@@ -569,7 +569,7 @@ test('chat reaches every live peer once; the sender shows its own line once', as
   assert.equal(A.room.sendChat('   '), false, 'an empty line is not sent');
 });
 
-test('v1.3.2 (effects switch): a device whose effects are OFF sends no reaction and shows none of its own; a reaction from a live peer still shows on it', async () => {
+test('v1.3.2 and v1.4.0 (effects switch): a device whose effects are OFF sends no reaction and shows none, its own or a peer reaction; back on, a peer reaction shows again', async () => {
   const m = mesh(['A', 'B']);
   const [A, B] = m.devs;
   await call1to1(m, A, B);
@@ -579,9 +579,13 @@ test('v1.3.2 (effects switch): a device whose effects are OFF sends no reaction 
   assert.equal(B.log.some((e) => e[0] === 'showReaction'), false, 'so nothing reached the peer');
   assert.equal(A.log.some((e) => e[0] === 'showReaction'), false, 'and nothing is shown on A for it either');
   assert.equal(B.room.sendReaction(CALL_EMOJI[0]), true, 'B, whose effects are on, sends its reaction');
-  await m.until(() => A.log.some((e) => e[0] === 'showReaction' && e[1] === CALL_EMOJI[0] && e[2] === false), 'a reaction from the peer shows on A, whose effects are off');
+  assert.equal(B.room.sendChat('after'), true, 'B sends a line AFTER its reaction: one link, in order, so the line on A means the reaction was judged first');
+  await m.until(() => A.log.some((e) => e[0] === 'addChat' && e[1].text === 'after'), 'the line after the reaction reached A');
+  assert.equal(A.log.some((e) => e[0] === 'showReaction'), false, 'the peer reaction is NOT shown on A, whose effects are off (v1.4.0: one switch for every add-on)');
   assert.equal(B.log.filter((e) => e[0] === 'showReaction' && e[2] === true).length, 1, 'B shows its own reaction once');
   A.room.setEffects(true);
+  assert.equal(B.room.sendReaction(CALL_EMOJI[0]), true, 'back on, B sends its reaction again');
+  await m.until(() => A.log.some((e) => e[0] === 'showReaction' && e[1] === CALL_EMOJI[0] && e[2] === false), 'back on, a peer reaction shows on A');
   assert.equal(A.room.sendReaction(CALL_EMOJI[0]), true, 'back on, A sends again');
 });
 

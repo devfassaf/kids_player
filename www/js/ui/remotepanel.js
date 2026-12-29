@@ -41,6 +41,7 @@ import { rankItems } from '../search.js';
 import { CALL_FILTERS, CALL_AVATARS } from '../callfx.js';
 import { confirmKid } from './modal.js';
 import { toast } from './toast.js';
+import { h, setText, setMsg, msgLine, showIf } from './dom.js';
 import { SELF_CHECK_GROUPS, READ_ONLY_GROUPS, runChecks, runOneCheck, checkLine, reportText, stampText, dbRunRow } from '../selfchecklogic.js';
 
 const PAINT_COALESCE_MS = 60;
@@ -180,37 +181,7 @@ const cards = new Map(); // deviceId → card
 const names = new Map(); // deviceId → name (for the activity log)
 let pickIndex = null;    // { pid, seq, videos } — the "play a video" picker's index
 
-/* ---------------- tiny DOM helpers ---------------- */
-
-function h(tag, props, kids) {
-  const n = document.createElement(tag);
-  if (props) {
-    for (const [k, v] of Object.entries(props)) {
-      if (v === undefined || v === null || v === false) continue;
-      if (k === 'class') n.className = v;
-      else if (k === 'text') n.textContent = v;
-      else if (k === 'data') { for (const [dk, dv] of Object.entries(v)) n.dataset[dk] = dv; }
-      else n.setAttribute(k, v === true ? '' : String(v));
-    }
-  }
-  if (kids) { for (const kid of [].concat(kids)) { if (kid) n.append(kid); } }
-  return n;
-}
-
-function setText(n, t) {
-  const s = t === null || t === undefined ? '' : String(t);
-  if (n.textContent !== s) n.textContent = s;
-}
-
-/** A { text, kind } answer from remotelogic into a .form-msg line. */
-function setMsg(n, t) {
-  setText(n, t && t.text);
-  const cls = 'form-msg rc-line' + (t && t.kind ? ' ' + t.kind : '');
-  if (n.className !== cls) n.className = cls;
-}
-
-const msgLine = () => h('div', { class: 'form-msg rc-line', role: 'status' });
-const showIf = (n, on) => n.classList.toggle('hidden', !on);
+/* the DOM helpers (h, setText, setMsg, msgLine, showIf) are imported from ./dom.js — one set of rules, shared with the settings' device block */
 
 function schedulePaint() {
   if (!visible || paintTimer !== null) return;

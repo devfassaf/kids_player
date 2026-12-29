@@ -43,15 +43,16 @@ test('the tablet keeps the switch on THIS device, reads it at boot, and reports 
   assert.match(APP, /let callFxOff = true;/, 'the in-memory mirror of the switch: OFF until the boot read answers (A2, v1.3.2 review B1)');
   assert.match(APP, /let callFxUnread = true;/, 'the mirror of WHY it is off: a read that failed, never a parent');
   assert.match(APP, /let callFxSet = false;/, 'a request or a release written here outranks a boot read that answers later (B3)');
-  assert.match(APP, /import \{ lookOf, readLookValue, fxOffAtBoot, fxUnreadAtBoot, fxOffRefusalCode, CALL_FX_OFF_VALUE \} from '\.\/callfx\.js';/);
+  assert.match(APP, /import \{ lookOf, readLookValue, fxOffAtBoot, fxUnreadAtBoot, fxSelfAtBoot, fxRefusalCode, heldFxFrom, CALL_FX_OFF_VALUE, CALL_FX_SELF_OFF_VALUE, effectsNow \} from '\.\/callfx\.js';/);
   assert.match(APP, /prefGet\(CALL_FX_OFF_KEY\)\.then\(\(raw\) => fxBoot\(\{ ok: true, raw \}\), \(\) => fxBoot\(\{ ok: false \}\)\);/,
     'read at boot, and a read that FAILED is OFF (A2: what could not be read is never taken for empty)');
-  assert.match(APP, /const fxBoot = \(read\) => \{\s*if \(callFxSet\) return;[\s\S]*?callFxOff = fxOffAtBoot\(read\); callFxUnread = fxUnreadAtBoot\(read\);\s*if \(callRoom\) callRoom\.setEffects\(!callFxOff, callFxUnread\);\s*try \{ remoteStatusChanged\(\); \} catch/,
+  // v1.4.0: the room's effects are ALWAYS given through applyCallEffects (the device's switch AND the profile's add-ons), never a bare setEffects
+  assert.match(APP, /const fxBoot = \(read\) => \{\s*if \(callFxSet\) return;[\s\S]*?callFxOff = fxOffAtBoot\(read\); callFxUnread = fxUnreadAtBoot\(read\); callFxSelf = fxSelfAtBoot\(read\);\s*applyCallEffects\(\);\s*try \{ remoteStatusChanged\(\); \} catch/,
     'the boot applies what the read says unless a request or a release came first; a room that is already built takes it at once; the phone is told (B2, B3)');
   // a room built later takes the switch when it is built (callRoomNow), next to the look kept on this device
   const now = fnBody(APP, 'function callRoomNow(');
-  assert.match(now, /callRoom\.setEffects\(!callFxOff, callFxUnread\);/, 'every new room starts with the device\'s state, and says why it is off');
-  assert.ok(now.indexOf('callRoom.setLook(callLookBoot)') < now.indexOf('callRoom.setEffects(!callFxOff, callFxUnread)'),
+  assert.match(now, /applyCallEffects\(\);/, 'every new room starts with the device\'s state and the profile\'s add-ons, and says why it is off');
+  assert.ok(now.indexOf('callRoom.setLook(callLookBoot)') < now.indexOf('applyCallEffects()'),
     'the state comes after the look, so the room is never left with the child\'s look on an off device');
   // the status the phone reads
   assert.match(APP, /out\.fx = callFxOff \? 'off' : 'on';/, 'the reported state is what the device really has');
@@ -63,10 +64,10 @@ test('a standing request for the switch is dispatched to a handler that checks i
   assert.ok(apply, 'applyRemoteFxWant exists');
   assert.match(apply, /if \(!plan \|\| plan\.kind !== 'set' \|\| typeof plan\.off !== 'boolean'\) return \{ ok: false, code: 'bad' \};/,
     'only a set with a true or a false is applied; anything else is refused');
-  assert.match(apply, /try \{ await prefSet\(CALL_FX_OFF_KEY, plan\.off \? CALL_FX_OFF_VALUE : '0'\); \} catch \{ return \{ ok: false, code: 'error' \}; \}/,
+  assert.match(apply, /try \{ await prefSet\(CALL_FX_OFF_KEY, stored\); \} catch \{ return \{ ok: false, code: 'error' \}; \}/,
     'a failed store is an error, never a silent "applied"');
   // stored FIRST, then the switch moves, then the room, then the status — and only then "applied"
-  const order = ['prefSet(CALL_FX_OFF_KEY', 'callFxOff = plan.off;', 'callFxUnread = false;', 'callRoom.setEffects(!callFxOff, false);', 'remoteStatusChanged();', 'return { ok: true };'];
+  const order = ['prefSet(CALL_FX_OFF_KEY', 'callFxOff = plan.off;', 'callFxUnread = false;', 'applyCallEffects();', 'remoteStatusChanged();', 'return { ok: true };'];
   let at = -1;
   for (const s of order) {
     const i = apply.indexOf(s);
@@ -102,21 +103,22 @@ test('B7a: a parent\'s card returns before the controlled part is built, and the
 
 test('the look sent while the switch is OFF is refused under its own code, before any look is applied', () => {
   const look = fnBody(APP, 'async function remoteLookCommand(');
-  assert.match(look, /if \(callFxOff\) return \{ ok: false, code: fxOffRefusalCode\(callFxUnread\) \};/);
-  assert.ok(look.indexOf('code: fxOffRefusalCode(callFxUnread)') < look.indexOf('callLookPick('), 'refused before a look is picked and applied');
+  // v1.4.0: the look is refused while EITHER the device's switch OR the profile's add-ons are OFF — one answer, callEffectsNow
+  assert.match(look, /const fxNow = callEffectsNow\(\);\s*if \(!fxNow\.on\) return \{ ok: false, code: fxRefusalCode\(\{ off: callFxOff, unread: callFxUnread \}, \{ off: callProfileFxOff, unread: callProfileFxUnread \}\) \};/);
+  assert.ok(look.indexOf('code: fxRefusalCode(') < look.indexOf('callLookPick('), 'refused before a look is picked and applied');
   assert.match(RLOGIC, /'fx-off': 'האפקטים כבויים במכשיר הזה לפי בחירת ההורה'/, 'a parent is told why, in one sentence');
   assert.match(RLOGIC, /'fx-unread': 'האפקטים כבויים במכשיר הזה כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו'/, 'an OFF nobody chose is told so, in its own sentence');
 });
 
 test('release-all on the tablet releases the switch too, behind the parent code, and writes the request as released', () => {
   // the release list the parent code walks: a switch a phone set OFF is a restriction held here, so it is named; an OFF nobody chose (unread) is not
-  assert.match(APP, /if \(callFxOff\) out\.push\(callFxUnread \? 'fx-unread' : 'fx'\);/, 'the tablet\'s own list names an OFF a phone set as fx, and an OFF nobody chose as fx-unread (B5)');
+  assert.match(APP, /const fx = heldFxFrom\(\{ off: callFxOff, unread: callFxUnread, self: callFxSelf \}\);\s*if \(fx\) out\.push\(fx\);/, 'the tablet\'s own list names an OFF a phone set as fx, and an OFF nobody chose as fx-unread (B5)');
   const rel = fnBody(APP, 'async function remoteLocalRelease(');
   assert.ok(rel, 'remoteLocalRelease exists');
   const at0 = "if (held.includes('fx') || callFxUnread) {";
   assert.ok(rel.indexOf(at0) > 0, 'the switch goes back on when a phone held it, and when nobody chose it (unread)');
   const block = rel.slice(rel.indexOf(at0));
-  const steps = ["prefSet(CALL_FX_OFF_KEY, '0')", 'callFxSet = true;', 'callFxOff = false;', 'callFxUnread = false;', 'callRoom.setEffects(true);', "remoteWantEnded('fx', 'released');"];
+  const steps = ["prefSet(CALL_FX_OFF_KEY, '0')", 'callFxSet = true;', 'callFxOff = false;', 'callFxUnread = false;', 'applyCallEffects();', "remoteWantEnded('fx', 'released');"];
   let at = -1;
   for (const s of steps) {
     const i = block.indexOf(s);

@@ -60,6 +60,7 @@ import { normalizeTitle, homeOf } from './normalize.js';
 import { burst } from './ui/confetti.js';
 import { playUnwrap, playRing, stopRing, playCallRing, stopCallRing } from './ui/sound.js';
 import { mountRemotePanel } from './ui/remotepanel.js';
+import { mountSettingsDevices } from './ui/settingsdevices.js';
 import { selfCheckProbes } from './selfcheck.js';
 import { configureRemote, remoteForeground, remoteQuit, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch, remoteWakeFor, remoteWakeNow } from './remotehost.js';
 import { makeDriveMedia } from './drivemedia.js';
@@ -69,8 +70,8 @@ import { createPeekCapture, createPeekViewer, createCallMedia } from './peek.js'
 // the live call (v1.3.0; v1.3.2: a room of pair controllers): its screens and its pure rules, wired below runRemoteCommand
 import { createCallRoom } from './callroom.js';
 import { mountCallPanel } from './ui/callpanel.js';
-import { judgeRing, readCallValue, callableDevices, callCapableRecords, endReasonText, muteRefusedText, CALL_ACK_WAIT_MS, videoCallsAllowed, videoDecidingIds, VIDEO_CALLS_KEY } from './calllogic.js';
-import { lookOf, readLookValue, fxOffAtBoot, fxUnreadAtBoot, fxOffRefusalCode, CALL_FX_OFF_VALUE } from './callfx.js';
+import { judgeRing, readCallValue, callableDevices, callCapableRecords, endReasonText, muteRefusedText, CALL_ACK_WAIT_MS, videoCallsAllowed, videoDecidingIds, VIDEO_CALLS_KEY, VIDEO_EFFECTS_KEY, profileEffectsRead } from './calllogic.js';
+import { lookOf, readLookValue, fxOffAtBoot, fxUnreadAtBoot, fxSelfAtBoot, fxRefusalCode, heldFxFrom, CALL_FX_OFF_VALUE, CALL_FX_SELF_OFF_VALUE, effectsNow } from './callfx.js';
 import { restEdge } from './callroomlogic.js';
 import { readPeekValue, peekClipType, peekKeepUntil } from './peeklogic.js';
 import {
@@ -1334,7 +1335,7 @@ async function onProfileChip() {
 async function labelProfileSettings() {
   const p = await getActiveProfile();
   const who = p ? ` — ${p.name}` : '';
-  for (const id of ['exit-lock-owner', 'share-approval-owner', 'autoplay-owner', 'resume-owner', 'boot-resume-owner', 'video-calls-owner', 'fullscreen-owner', 'bgplay-owner', 'pip-owner', 'sched-lock-owner', 'screen-off-owner', 'keep-newest-owner', 'recent-limit-owner']) {
+  for (const id of ['exit-lock-owner', 'share-approval-owner', 'autoplay-owner', 'resume-owner', 'boot-resume-owner', 'video-calls-owner', 'video-effects-owner', 'fullscreen-owner', 'bgplay-owner', 'pip-owner', 'sched-lock-owner', 'screen-off-owner', 'keep-newest-owner', 'recent-limit-owner']) {
     const el = $(id);
     if (el) el.textContent = who;
   }
@@ -5537,6 +5538,9 @@ async function refreshParent() {
   $('boot-resume-toggle').checked = (await getSetting(activeProfileId, 'bootResume', false)) === true;
   // v1.3.2: the profile's call switch, read STRICTLY like the gate: an unreadable store shows OFF
   try { $('video-calls-toggle').checked = (await getSettingStrict(activeProfileId, VIDEO_CALLS_KEY, true)) === true; } catch { $('video-calls-toggle').checked = false; }
+  // v1.4.0: the profile's add-ons switch, read the same way; the device block shows the devices' own switches
+  try { $('video-effects-toggle').checked = (await getSettingStrict(activeProfileId, VIDEO_EFFECTS_KEY, true)) === true; } catch { $('video-effects-toggle').checked = false; }
+  refreshSettingsDevices();
   // v1.0.86: ON unless explicitly written off — the shareApproval direction, because the
   // default is today's behaviour and only a parent's explicit answer may change it.
   $('fullscreen-toggle').checked = (await getSetting(activeProfileId, 'openFullscreen', true)) !== false;
@@ -10221,6 +10225,20 @@ function wire() {
     maybeSchedulePush();
     await refreshCallVideo();
   });
+  // v1.4.0: the add-ons of video calls, per profile and SYNCED (the videoCalls shape). OFF = plain video calls with no effects at all;
+  // the device's own effects switch must be on too. A live call takes the change at once (its effects drop, the call goes on).
+  $('video-effects-toggle').addEventListener('change', async (e) => {
+    const want = e.target.checked;
+    try { await putSetting(activeProfileId, VIDEO_EFFECTS_KEY, want); }
+    catch { e.target.checked = !want; toast('השינוי לא נשמר, נסו שוב', 'err'); return; }
+    maybeSchedulePush();
+    await refreshCallVideo();
+    const msg = $('settings-msg');
+    msg.textContent = want
+      ? 'תוספות לשיחות וידאו הופעלו לפרופיל הזה ✅ — הן פועלות כשגם "אפקטים בשיחות" במכשיר פעיל'
+      : 'תוספות לשיחות וידאו כובו לפרופיל הזה — שיחות הוידאו שלו יהיו שיחות רגילות בלי שום אפקט';
+    msg.className = 'form-msg ok';
+  });
   // v1.0.86: open-in-fullscreen — per-profile and SYNCED. The cache is what openWatch reads
   // inside the tap gesture (the v1.0.2 no-await rule), so it must be updated HERE too, or
   // the toggle takes effect only at the next home render.
@@ -10606,6 +10624,7 @@ let remoteMediaPick = null;    // (the parent's side) the answer owed to the pic
 let remoteLockEdge = null;     // one-shot timer for the exact moment a counted lock starts
 let remoteLandOwed = false;    // a folder lock was set under a dialog / a parent's hands: land the child when it clears
 let remotePanelRefresh = null; // set by the parent tab (ui/remotepanel.js) while it is mounted
+let settingsDevices = null;   // ui/settingsdevices.js — the settings' device block, mounted once at boot (v1.4.0)
 let remotePanel = null;        // { show, hide, refresh } — mounted once at boot
 
 const remoteSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -11184,6 +11203,13 @@ let callLookBoot = null; // the look kept on this device (prefs), read at boot a
 // until the boot read answers the switch is OFF and UNREAD: what could not be read is never taken for empty (A2, §14.4b; v1.3.2 review, B1)
 let callFxOff = true;   // the call-effects switch of this device (CALL_FX_OFF_KEY, WANTS.fx): true = no effect of any kind is sent
 let callFxUnread = true; // true only while callFxOff comes from a boot read that FAILED (fxUnreadAtBoot): no parent chose it, and the call's screen says so
+// v1.4.0: true only while callFxOff is the parent's OWN choice at this device (the settings' device block, CALL_FX_SELF_OFF_VALUE). Release-all
+// leaves it: it is not a restriction set from afar (heldFxFrom)
+let callFxSelf = false;
+// v1.4.0: the profile's add-ons switch (calllogic.VIDEO_EFFECTS_KEY) as the room last read it, for the profiles that decide NOW.
+// Starts OFF and UNREAD, like the device's switch: the room gets effects only once a read has answered (applyCallEffects).
+let callProfileFxOff = true;
+let callProfileFxUnread = true;
 let callFxSet = false;   // a parent's request or a release was written on this device: a boot read that answers later is older, and does not apply (B3)
 let callAckWait = null; // the receipt wait of a ring in flight (C10): its AbortController, stopped when the card closes
 
@@ -11318,7 +11344,7 @@ function callRoomNow() {
     locked: () => callLockedHereNow()
   });
   if (callLookBoot) callRoom.setLook(callLookBoot); // the look kept on this device reaches every new room
-  callRoom.setEffects(!callFxOff, callFxUnread); // ...and so does the call-effects switch (WANTS.fx): a new room starts with the device's state
+  applyCallEffects(); // ...and so do the call-effects switch (WANTS.fx) and the profile's add-ons (v1.4.0): a new room starts with both
   return callRoom;
 }
 
@@ -11433,8 +11459,10 @@ async function remoteLookCommand(x) {
     const v = readLookValue(x);
     if (!v.ok) return { ok: false, code: 'bad' };
     // the call-effects switch is OFF on this device: the look is not applied here, and the parent is told why (never a success over a plain picture);
-    // an OFF nobody chose (the boot read failed) says so in its own sentence (fx-unread)
-    if (callFxOff) return { ok: false, code: fxOffRefusalCode(callFxUnread) };
+    // an OFF nobody chose (the boot read failed) says so in its own sentence (fx-unread, fx-profile-unread)
+    // (v1.4.0) the profile's add-ons are part of the same switch: OFF by either one refuses the look, and the sentence names the one that is OFF
+    const fxNow = callEffectsNow();
+    if (!fxNow.on) return { ok: false, code: fxRefusalCode({ off: callFxOff, unread: callFxUnread }, { off: callProfileFxOff, unread: callProfileFxUnread }) };
     const look = callLookPick(v.value.what === 'filter' ? { filter: v.value.id } : { avatar: v.value.id });
     return look ? { ok: true, code: 'ok' } : { ok: false, code: 'native' };
   } catch {
@@ -11522,6 +11550,63 @@ async function allProfilesAllowed() {
   try { return await videoAllowedFor(videoDecidingIds(null, await getProfilesStrict())); } catch { return false; }
 }
 
+/** v1.4.0: one profile's add-ons switch (calllogic.VIDEO_EFFECTS_KEY), read STRICTLY like its calls switch: an absent value is ON.
+ *  A store that cannot be read gives null — UNREAD, never taken for ON or for OFF (what could not be read is never taken for empty). */
+async function profileEffectsState(pid) {
+  try { return (await getSettingStrict(pid, VIDEO_EFFECTS_KEY, true)) === true; } catch { return null; }
+}
+
+/** The add-ons switches that decide NOW — the same profiles as the calls switch (the active profile, or every profile at the
+ *  picker) — read fresh, and answered by profileEffectsRead. An unreadable profile list is unread. */
+async function profileEffectsNow() {
+  let ids = null;
+  try { ids = videoDecidingIds(activeProfileId, activeProfileId ? null : await getProfilesStrict()); } catch { ids = null; }
+  if (!ids) return profileEffectsRead(null);
+  const states = [];
+  for (const id of ids) states.push(id === null ? false : await profileEffectsState(id));
+  return profileEffectsRead(states);
+}
+
+/** The device's switch and the profile's add-ons, as one answer (callfx.effectsNow): BOTH must be ON for a call's effects. */
+function callEffectsNow() {
+  return effectsNow({ device: { off: callFxOff, unread: callFxUnread }, profile: { off: callProfileFxOff, unread: callProfileFxUnread } });
+}
+
+/** Gives the room the effects it gets NOW (a new room, a boot read, either switch, a release). A live call keeps going: only the
+ *  effects change. Then the settings device block repaints, since its switches may have moved. */
+function applyCallEffects() {
+  if (callRoom) {
+    const e = callEffectsNow();
+    try { callRoom.setEffects(e.on, e.unread); } catch { /* the room keeps what it had */ }
+  }
+  refreshSettingsDevices();
+}
+
+/** Re-reads the profile's add-ons switch, then applies it to the room. Unread until a read answers: the effects stay off meanwhile. */
+async function refreshCallEffects() {
+  let read = { on: false, unread: true };
+  try { read = await profileEffectsNow(); } catch { /* stays unread */ }
+  callProfileFxOff = read.on !== true;
+  callProfileFxUnread = read.unread === true;
+  applyCallEffects();
+}
+
+/** The parent screen's add-ons switch for the active profile, read again after a settings write (like the calls switch). */
+async function paintVideoEffectsToggleNow() {
+  try { $('video-effects-toggle').checked = (await getSettingStrict(activeProfileId, VIDEO_EFFECTS_KEY, true)) === true; } catch { $('video-effects-toggle').checked = false; }
+}
+
+/** The device's call-effects switch, set from THIS device's settings block by the parent (behind the parent code): the same write a
+ *  parent's standing request makes (applyRemoteFxWant) → {ok, code}. */
+function setSelfCallFx(on) {
+  return applyRemoteFxWant({ kind: 'set', off: on !== true, self: true });
+}
+
+/** Repaints the settings device block, when it is mounted (a failed mount leaves the parent screen as it was). */
+function refreshSettingsDevices() {
+  if (settingsDevices) { try { settingsDevices.refresh(); } catch { /* a repaint */ } }
+}
+
 /** The switches of the ids videoDecidingIds chose, each read strictly; `null` (an unreadable list) answers OFF. */
 async function videoAllowedFor(ids) {
   if (!ids) return false;
@@ -11562,6 +11647,7 @@ async function refreshCallVideo() {
   try { ok = await callProfilesAllowed(); } catch { ok = false; }
   callVideoOk = ok;
   if (!ok && callRoom && callActive()) callRoom.hangup('profile-off').catch(() => {});
+  void refreshCallEffects(); // v1.4.0: the add-ons of the same profiles, on the same triggers (a live call takes the change at once)
   refreshCallHome();
   void pushCallSwitch();
 }
@@ -11703,15 +11789,15 @@ function initCalls() {
     // A read that FAILED is OFF (fxOffAtBoot): what could not be read is never taken for empty (A2 / C2 review finding)
     const fxBoot = (read) => {
       if (callFxSet) return; // a request or a release written before this read answered is newer than the value the read holds (B3)
-      callFxOff = fxOffAtBoot(read); callFxUnread = fxUnreadAtBoot(read);
-      if (callRoom) callRoom.setEffects(!callFxOff, callFxUnread);
+      callFxOff = fxOffAtBoot(read); callFxUnread = fxUnreadAtBoot(read); callFxSelf = fxSelfAtBoot(read);
+      applyCallEffects();
       try { remoteStatusChanged(); } catch { /* a status nudge: the phone reads the state this tablet reports (B2) */ }
     };
     prefGet(CALL_FX_OFF_KEY).then((raw) => fxBoot({ ok: true, raw }), () => fxBoot({ ok: false }));
     // the family's experiment switch: read at boot, and again after every settings write or Drive pull (onSettingsWritten
     // notifies after the store, never waits, and never fails a write)
     refreshCallStun();
-    onSettingsWritten(() => { refreshCallStun(); void refreshCallVideo(); void paintVideoCallsToggleNow(); });
+    onSettingsWritten(() => { refreshCallStun(); void refreshCallVideo(); void paintVideoCallsToggleNow(); void paintVideoEffectsToggleNow(); refreshSettingsDevices(); });
     // the registry is READ every 5 min (CALL_HOME_EVERY_MS) while the home screen is up in the foreground (callReadDevices
     // gates it); in the background only the memory is looked at
     setInterval(() => {
@@ -12418,16 +12504,20 @@ async function applyRemoteDevicePolicy() {
 }
 
 /** THE CALL-EFFECTS SWITCH (WANTS.fx, v1.3.2, docs/REMOTE_CONTROL.md §14.4b): the parent's standing request. Kept on THIS device
- *  only (CALL_FX_OFF_KEY: '1' = off, anything else = allowed) and reported in the status (`fx`). Applied at once: the room drops or
- *  restores every picture effect, and a reaction, a bubble or a look sent under it follows the switch. A storage failure is an
- *  error, never a silent "applied". */
+ *  only (CALL_FX_OFF_KEY: '1' = off by a phone's request, '2' = off by the parent at this device, anything else = allowed) and reported
+ *  in the status (`fx`). Applied at once: the room drops or restores every picture effect, and a reaction, a bubble or a look sent under
+ *  it follows the switch. A storage failure is an error, never a silent "applied". */
 async function applyRemoteFxWant(plan) {
   if (!plan || plan.kind !== 'set' || typeof plan.off !== 'boolean') return { ok: false, code: 'bad' };
-  try { await prefSet(CALL_FX_OFF_KEY, plan.off ? CALL_FX_OFF_VALUE : '0'); } catch { return { ok: false, code: 'error' }; }
+  // `self` is the parent's own switch in the settings' device block: stored apart from a phone's request, so release-all leaves it (heldFxFrom)
+  const atDevice = plan.off === true && plan.self === true;
+  const stored = plan.off ? (atDevice ? CALL_FX_SELF_OFF_VALUE : CALL_FX_OFF_VALUE) : '0';
+  try { await prefSet(CALL_FX_OFF_KEY, stored); } catch { return { ok: false, code: 'error' }; }
   callFxOff = plan.off;
+  callFxSelf = atDevice;
   callFxUnread = false; // a parent's request is never an OFF that nobody chose
   callFxSet = true;     // ...and a boot read that answers later does not undo it (B3)
-  if (callRoom) callRoom.setEffects(!callFxOff, false);
+  applyCallEffects();
   remoteStatusChanged();
   return { ok: true };
 }
@@ -12439,9 +12529,11 @@ async function remoteLocalRestrictions() {
   const pol = await readRemotePref(REMOTE_VOLPOLICY_KEY);
   if (pol && typeof pol === 'object' && (Number(pol.max) < 100 || pol.lockKeys === true)) out.push('volume');
   if (remoteDimPct > 0) out.push('dim');
-  // an OFF nobody chose (callFxUnread: the boot read failed) is listed as 'fx-unread', never as 'fx': no phone set it, and its own
-  // word lets the tablet's release button reach it (localHeldText words it; v1.3.2 review, B5)
-  if (callFxOff) out.push(callFxUnread ? 'fx-unread' : 'fx');
+  // a phone's OFF is 'fx' (released from afar, and told to the phone); an OFF nobody chose (the boot read failed) is 'fx-unread' (nobody is
+  // told, and its word lets the tablet's release button reach it: localHeldText, v1.3.2 review B5); the parent's own OFF at this device is
+  // no restriction from afar, so nothing is listed for it (heldFxFrom, v1.4.0)
+  const fx = heldFxFrom({ off: callFxOff, unread: callFxUnread, self: callFxSelf });
+  if (fx) out.push(fx);
   return out;
 }
 
@@ -12476,7 +12568,7 @@ async function remoteLocalRelease() {
     callFxSet = true;
     callFxOff = false;
     callFxUnread = false;
-    if (callRoom) callRoom.setEffects(true);
+    applyCallEffects();
     // the request it had applied stays consumed (its stamp), so the copy still in the mailbox does not apply again
     if (fromPhone) remoteWantEnded('fx', 'released');
   }
@@ -12692,7 +12784,7 @@ function initRemote() {
         // the outcome of a wake, and of a command held for it, is shown to the parent (§14.3)
         log: (line, ok) => { try { toast(String(line), ok === true ? 'ok' : 'warn', 6500); } catch { /* a message never stops a command */ } }
       }, // the wake before a command to a closed app (§14.3)
-      onChange: (kind) => { if (typeof remotePanelRefresh === 'function') { try { remotePanelRefresh(kind); } catch { /* a repaint */ } } }
+      onChange: (kind) => { if (typeof remotePanelRefresh === 'function') { try { remotePanelRefresh(kind); } catch { /* a repaint */ } } refreshSettingsDevices(); }
     });
     // In its OWN try: the tab is a view of the feature. If it cannot be built, this device
     // must still obey a lock and still show a message — everything below this block.
@@ -12720,6 +12812,19 @@ function initRemote() {
       });
       remotePanelRefresh = remotePanel.refresh;
     } catch { remotePanel = null; remotePanelRefresh = null; }
+    // v1.4.0: the settings' device block — this device's switches (calls, effects, location) and the family's STUN switch, plus the
+    // other tablets' effects switch through the engine. Its own try: a block that cannot be built leaves the parent screen as it was.
+    try {
+      settingsDevices = mountSettingsDevices($('settings-devices'), {
+        engine: () => remoteNow(),
+        self: {
+          calls: { on: () => callsOn === true, setOn: (on) => setCallsOn(on), grants: () => callGrantsNow() },
+          fx: { on: () => !callFxOff, unread: () => callFxUnread === true, setOn: (on) => setSelfCallFx(on) },
+          location: phase2.location
+        },
+        stun: { on: () => callStun === true, setOn: (on) => setCallStun(on) }
+      });
+    } catch { settingsDevices = null; }
     $('rc-msg-ok').addEventListener('click', dismissRemoteMsg);
     $('rc-ring-ok').addEventListener('click', () => { stopRemoteRing().catch(() => {}); });
     $('rc-media-play').addEventListener('click', playRemoteMedia);

@@ -90,7 +90,7 @@ test('app.js hands the switch over as a getter read at each peer link, loads it 
   assert.equal(count(app, 'refreshCallStun();'), 2, 'the boot read and the settings listener');
   // v1.3.2: the same listener also re-reads the profile's call switch (refreshCallVideo), so a pull can end a call at once,
   // and repaints the parent screen's switch (paintVideoCallsToggleNow, v1.3.2 review B5)
-  assert.equal(count(app, 'onSettingsWritten(() => { refreshCallStun(); void refreshCallVideo(); void paintVideoCallsToggleNow(); });'), 1);
+  assert.equal(count(app, 'onSettingsWritten(() => { refreshCallStun(); void refreshCallVideo(); void paintVideoCallsToggleNow(); void paintVideoEffectsToggleNow(); refreshSettingsDevices(); });'), 1);
   assert.equal(count(app, 'putSetting(ACCOUNT, CALL_STUN_KEY,'), 1);
   assert.equal(count(app, 'stun: { on: () => callStun, setOn: (on) => setCallStun(on), refresh: () => refreshCallStun() }'), 1);
   assert.equal(count(app, "putSetting(ACCOUNT, CALL_STUN_KEY, want ? 'on' : 'off');"), 1, 'the switch is written as exactly on or off');

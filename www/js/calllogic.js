@@ -196,6 +196,25 @@ export function videoCallsAllowed(states) {
   return states.every((s) => s === true);
 }
 
+/** The per-profile switch "תוספות לשיחות וידאו" (v1.4.0, docs/REMOTE_CONTROL.md §14.4c): every add-on of a video call — the
+ *  background and its tint, the filters, the corner overlay, the symbol avatar and the floating reactions — in ONE switch.
+ *  Its settings name. An absent value is ON (what every device did before 1.4.0); a stored `false` is OFF; junk reads as OFF. */
+export const VIDEO_EFFECTS_KEY = 'videoEffects';
+
+/**
+ * The add-ons' switch of the profiles that decide NOW (v1.4.0): `states` holds one entry per deciding profile — true (ON), false
+ * (OFF) or null (its switch could not be READ). Any OFF is a parent's choice and refuses the add-ons, as videoCallsAllowed refuses a
+ * call. An unread switch refuses them too, but it is reported as UNREAD, never as a choice nobody made, and a choice wins over it.
+ * An empty list (no child profile) has nothing to switch off and allows. A list that is not a list is unread. TOTAL.
+ */
+export function profileEffectsRead(states) {
+  if (!Array.isArray(states)) return { on: false, unread: true };
+  if (states.length === 0) return { on: true, unread: false };
+  if (states.some((s) => s === false)) return { on: false, unread: false };
+  if (states.some((s) => s !== true)) return { on: false, unread: true };
+  return { on: true, unread: false };
+}
+
 /**
  * The profiles whose switches are read for a decision (v1.3.2), as the ids to read — in the order given. An active
  * profile decides alone. With none open (the picker, and a CLOSED app, which has none either) every profile on the
@@ -357,29 +376,6 @@ export function trayVisible(lastTouchAt, now) {
   return now >= lastTouchAt && now - lastTouchAt < CALL_TRAY_MS;
 }
 
-/**
- * The line the call's screen shows while the device's call-effects switch is OFF (v1.3.2, docs/REMOTE_CONTROL.md §14.4b). It tells
- * the child WHY the effects controls are not there. It speaks of the switch and never of the picture: the quality bubble stays
- * empty while OFF (callroom.js), so this line is the only text a switch-off adds to the call's screen.
- */
-export const EFFECTS_OFF_LINE = 'האפקטים כבויים לפי בחירת ההורה';
-
-/**
- * The same kind of line for an OFF that no parent chose: the boot read of the switch FAILED (callfx.fxUnreadAtBoot), so the device is
- * OFF by its fail-closed default. It says that the setting could not be read, and never that a parent chose it.
- */
-export const EFFECTS_UNREAD_LINE = 'האפקטים כבויים כרגע, כי לא הצלחנו לקרוא את ההגדרה במכשיר';
-
-/**
- * The line for a call snapshot's `effects` value and its `effectsUnread` flag. Only an explicit `false` is OFF (the rule callfx.js's
- * effectiveLook uses): anything else is '' and an absent value keeps the controls and says nothing. An OFF whose `unread` is true
- * says EFFECTS_UNREAD_LINE; any other OFF says EFFECTS_OFF_LINE. Total.
- */
-export function effectsOffLine(effectsOn, unread) {
-  if (effectsOn !== false) return '';
-  return unread === true ? EFFECTS_UNREAD_LINE : EFFECTS_OFF_LINE;
-}
-
 /** A press that moves less than this far (px, straight-line) is a tap; more is a drag (the child's own picture moves). */
 export const CALL_TAP_SLOP_PX = 10;
 
@@ -401,6 +397,29 @@ export function clampSelfView(x, y, w, h, vw, vh, margin) {
   const maxX = Math.max(m, vw - w - m);
   const maxY = Math.max(m, vh - h - m);
   return { x: Math.min(maxX, Math.max(m, x)), y: Math.min(maxY, Math.max(m, y)) };
+}
+
+/**
+ * The line the call's screen shows while the device's call-effects switch is OFF (v1.3.2, docs/REMOTE_CONTROL.md §14.4b). It tells
+ * the child WHY the effects controls are not there. It speaks of the switch and never of the picture: the quality bubble stays
+ * empty while OFF (callroom.js), so this line is the only text a switch-off adds to the call's screen.
+ */
+export const EFFECTS_OFF_LINE = 'האפקטים כבויים לפי בחירת ההורה';
+
+/**
+ * The same kind of line for an OFF that no parent chose: the boot read of the switch FAILED (callfx.fxUnreadAtBoot), so the device is
+ * OFF by its fail-closed default. It says that the setting could not be read, and never that a parent chose it.
+ */
+export const EFFECTS_UNREAD_LINE = 'האפקטים כבויים כרגע, כי לא הצלחנו לקרוא את ההגדרה במכשיר';
+
+/**
+ * The line for a call snapshot's `effects` value and its `effectsUnread` flag. Only an explicit `false` is OFF (the rule callfx.js's
+ * effectiveLook uses): anything else is '' and an absent value keeps the controls and says nothing. An OFF whose `unread` is true
+ * says EFFECTS_UNREAD_LINE; any other OFF says EFFECTS_OFF_LINE. Total.
+ */
+export function effectsOffLine(effectsOn, unread) {
+  if (effectsOn !== false) return '';
+  return unread === true ? EFFECTS_UNREAD_LINE : EFFECTS_OFF_LINE;
 }
 
 /**

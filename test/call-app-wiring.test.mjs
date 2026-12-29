@@ -400,8 +400,8 @@ test('the flag reaches every door a call can come in or go out by: the judge, th
 test('B5/B6 and the strict profile list: the parent screen repaints its switch on every settings write, a write that does not land is reverted and said, and the switch reads the profile list strictly (v1.3.2 review)', () => {
   assert.match(APP, /import \{[^}]*\bgetProfilesStrict\b[^}]*\} from '\.\/store\.js';/, 'the strict profile list is not imported from store.js');
   assert.match(APP, /async function paintVideoCallsToggleNow\(\) \{/, 'the parent screen has no repaint of its switch');
-  assert.match(APP, /onSettingsWritten\(\(\) => \{ refreshCallStun\(\); void refreshCallVideo\(\); void paintVideoCallsToggleNow\(\); \}\);/,
-    'a settings write (a pull among them) does not repaint the switch while the parent screen is open');
+  assert.match(APP, /onSettingsWritten\(\(\) => \{ refreshCallStun\(\); void refreshCallVideo\(\); void paintVideoCallsToggleNow\(\); void paintVideoEffectsToggleNow\(\); refreshSettingsDevices\(\); \}\);/,
+    'a settings write (a pull among them) does not repaint the switches while the parent screen is open (v1.4.0: the add-ons switch and the device block too)');
   assert.match(APP, /catch \{ e\.target\.checked = !want; toast\('השינוי לא נשמר, נסו שוב', 'err'\); return; \}/,
     'a write that did not land leaves the box on what is stored, and says so');
 });
@@ -419,6 +419,6 @@ test('the parent screen\'s switch is per profile: OFF until read, read STRICTLY,
   assert.match(HTML_CODE, /<input id="video-calls-toggle" type="checkbox" \/>/, 'the markup default is not UNCHECKED — the screen would show ON before the read');
   assert.match(HTML_CODE, /<b id="video-calls-owner" class="setting-owner"><\/b>/, 'the owner line is missing from the row');
   assert.match(HTML_CODE, /<span>לאפשר שיחות וידאו<b/, 'the row is not labelled as the approved sentence');
-  assert.match(HTML_CODE, /<small class="setting-hint">גם המתג "שיחות וידאו במכשיר הזה" צריך להיות פעיל\.<\/small>/,
+  assert.match(HTML_CODE, /<small class="setting-hint">גם המתג "שיחות וידאו במכשיר הזה" צריך להיות פעיל — הוא מופיע למטה, ב"מכשירים ושיחות"\.<\/small>/,
     'the hint does not name the device switch by its label on the screen');
 });

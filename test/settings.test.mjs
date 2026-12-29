@@ -254,6 +254,9 @@ test('an exact tie resolves the SAFE way, and never by argument order', () => {
   // The SAFE_ON_TIE entry answers OFF, in both orders: a profile the parent switched off must not ring or dial on a tie.
   assert.equal(mergeSettingEntry('videoCalls', e(true, 7), e(false, 7)).v, false, 'no video calls on a tie');
   assert.equal(mergeSettingEntry('videoCalls', e(false, 7), e(true, 7)).v, false);
+  // v1.4.0: "תוספות לשיחות וידאו" has the same shape: OFF on a tie, in both orders (the add-ons of a video call are never started on a tie)
+  assert.equal(mergeSettingEntry('videoEffects', e(true, 7), e(false, 7)).v, false, 'no video add-ons on a tie');
+  assert.equal(mergeSettingEntry('videoEffects', e(false, 7), e(true, 7)).v, false);
   // v1.0.86: open-in-fullscreen — no safety asymmetry either way, so the tie keeps the
   // shipped behaviour (fullscreen, the default) instead of surprising a family windowed.
   // ⚠️ These two assertions pin the BEHAVIOUR, not the SAFE_ON_TIE entry: the generic

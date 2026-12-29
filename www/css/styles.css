@@ -742,6 +742,8 @@ html.tv .np-channel { font-size: 18px; }
 .switch-row input { width: 24px; height: 24px; accent-color: var(--brand-2); }
 /* v1.0.25: names the child a per-profile setting belongs to, next to its label */
 .setting-owner { color: var(--brand-2); font-weight: 800; }
+/* v1.4.0: a row whose hint sits UNDER its label (the device block's rows and the add-ons switch): without a block the hint ran into the label */
+.sd-row .setting-hint, .add-on-row .setting-hint { display: block; margin-top: 4px; }
 .parent-list .li-ok {
   border: none; background: #e7f8ee; color: var(--green);
   border-radius: 12px; width: 46px; height: 46px; font-size: 20px; cursor: pointer; flex: 0 0 auto;

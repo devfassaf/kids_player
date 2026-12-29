@@ -227,7 +227,10 @@ const SAFE_ON_TIE = {
   // v1.3.2: "לאפשר שיחות וידאו" (per profile, ON unless written). FALSE on a tie: a tie that answers "off" costs a
   // parent one tap, a tie that answers "on" lets a profile the parent switched off ring and dial. The generic string
   // fallback would answer TRUE here ('t' > 'f'), which is the permissive side.
-  videoCalls: false
+  videoCalls: false,
+  // v1.4.0: "תוספות לשיחות וידאו" (per profile, ON unless written — the videoCalls shape). FALSE on a tie: a tie that answers
+  // "off" costs a parent one tap, a tie that answers "on" gives a profile the parent switched off its backgrounds and reactions.
+  videoEffects: false
 };
 
 /**

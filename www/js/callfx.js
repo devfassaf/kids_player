@@ -172,8 +172,11 @@ export function lookOf(x) {
  * allowed, the device's default. TOTAL.
  */
 export const CALL_FX_OFF_VALUE = '1';
+/** v1.4.0: the same OFF, set by the parent AT THIS DEVICE (the settings' device block), not by a phone. Kept apart so that "release all
+ *  restrictions" releases what a remote parent left and never the parent's own choice here (heldFxFrom). Both values read as OFF. */
+export const CALL_FX_SELF_OFF_VALUE = '2';
 export function effectsOffOf(stored) {
-  return stored === CALL_FX_OFF_VALUE;
+  return stored === CALL_FX_OFF_VALUE || stored === CALL_FX_SELF_OFF_VALUE;
 }
 
 /**
@@ -194,6 +197,24 @@ export function fxUnreadAtBoot(read) {
   return !(isObj(read) && read.ok === true);
 }
 
+/** Whether the stored OFF is the parent's own choice at this device (CALL_FX_SELF_OFF_VALUE). TOTAL: anything else, an unread read
+ *  included, is not. An unread OFF is never a self choice: nobody chose it. */
+export function fxSelfAtBoot(read) {
+  return isObj(read) && read.ok === true && read.raw === CALL_FX_SELF_OFF_VALUE;
+}
+
+/**
+ * What the parent's "release all restrictions" on this device lists for the effects switch (app.js remoteLocalRestrictions):
+ * 'fx' for an OFF a remote parent left, 'fx-unread' for an OFF nobody chose (the boot read failed), and nothing for an ON or for
+ * the parent's own OFF at this device, which is not a restriction from afar. TOTAL: only an explicit `off: true` is an OFF, and
+ * only an explicit `self: true` is the parent's own choice.
+ */
+export function heldFxFrom(state) {
+  const s = isObj(state) ? state : {};
+  if (s.off !== true || s.self === true) return null;
+  return s.unread === true ? 'fx-unread' : 'fx';
+}
+
 /**
  * The code a LOOK sent while the switch is OFF is refused under (v1.3.2, WANTS.fx). An OFF that nobody chose (unread: the boot
  * read failed) gets its own code and its own sentence, `fx-unread`, so the parent is never told that a choice was made which
@@ -201,6 +222,22 @@ export function fxUnreadAtBoot(read) {
  */
 export function fxOffRefusalCode(unread) {
   return unread === true ? 'fx-unread' : 'fx-off';
+}
+
+/**
+ * The code a LOOK sent while the effects are OFF is refused under, for BOTH switches (v1.4.0): the device's own switch first, then the
+ * profile's add-ons switch. A switch a parent chose says so (fx-off / fx-profile); one nobody chose (its read failed) says so too
+ * (fx-unread / fx-profile-unread). A chosen OFF beats an unread one, the order effectsNow uses. `device` and `profile` are { off, unread },
+ * read as effectsNow reads them: only an explicit `false` turns a side ON. Called for an OFF; the profile's code answers when both are ON.
+ */
+export function fxRefusalCode(device, profile) {
+  const side = (x) => (isObj(x) ? { off: x.off !== false, unread: x.unread !== false } : { off: true, unread: true });
+  const d = side(device);
+  const p = side(profile);
+  if (d.off && !d.unread) return 'fx-off';
+  if (p.off && !p.unread) return 'fx-profile';
+  if (d.off) return 'fx-unread';
+  return p.unread ? 'fx-profile-unread' : 'fx-profile';
 }
 
 /**
@@ -212,6 +249,25 @@ export function fxOffRefusalCode(unread) {
  */
 export function effectiveLook(look, effectsOn) {
   return effectsOn === false ? { ...CALL_LOOK_DEFAULT } : lookOf(look);
+}
+
+/**
+ * Whether a call's picture effects are ON NOW, and whether an OFF that nobody chose is the reason (v1.4.0, docs/REMOTE_CONTROL.md
+ * §14.4c). BOTH switches must be ON: the device's call-effects switch (`device`, WANTS.fx) and the profile's add-ons switch
+ * (`profile`, calllogic.profileEffectsRead). Each is { off, unread }: `off` must be an explicit `false` to be ON (anything else
+ * is OFF), and `unread` must be an explicit `false` for an OFF a parent CHOSE. Any other OFF is one whose cause could not be
+ * read (a read that failed, or a value that was not said), and `unread` is reported only when no switch is a parent's choice.
+ * TOTAL: a switch that is not an object is OFF and unread.
+ */
+export function effectsNow(input) {
+  const { device, profile } = isObj(input) ? input : {};
+  const side = (x) => (isObj(x) ? { off: x.off !== false, unread: x.unread !== false } : { off: true, unread: true });
+  const d = side(device);
+  const p = side(profile);
+  const on = !d.off && !p.off;
+  // An OFF that no switch chose is unread. It needs no separate test: when nothing is ON and no OFF is a choice, every OFF is unread.
+  const chosenOff = (d.off && !d.unread) || (p.off && !p.unread);
+  return { on, unread: !on && !chosenOff };
 }
 
 /**

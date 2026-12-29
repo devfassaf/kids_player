@@ -260,7 +260,8 @@ export function createCallRoom(rawDeps) {
       // name, no words and no mute button until the next paint, so the stream repaints the room at once
       attachRemote: (s) => { callUi('attachRemote', s, rec.peerId); renderRoom(false); },
       addChat: (m) => callUi('addChat', { ...(isObj(m) ? m : {}), peerId: rec.peerId }),
-      showReaction: (e, mine) => callUi('showReaction', e, mine),
+      // v1.4.0 (decision of 29.12.2026): an OFF device shows no reaction from the other side either, the same as none of its own
+      showReaction: (e, mine) => { if (effects) callUi('showReaction', e, mine); },
       stopNativeRing: () => callUi('stopNativeRing')
     };
   }

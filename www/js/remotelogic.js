@@ -650,6 +650,9 @@ export const ACK_CODES = Object.freeze({
   'fx-off': 'האפקטים כבויים במכשיר הזה לפי בחירת ההורה',
   // the same OFF when no parent chose it (the boot read of the switch failed): its own sentence, never "by the parent's choice"
   'fx-unread': 'האפקטים כבויים במכשיר הזה כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה שלו',
+  // v1.4.0: the same refusal when the PROFILE's add-ons switch is the OFF (the device's own switch is ON): a parent's choice, or one nobody made
+  'fx-profile': 'האפקטים כבויים לפרופיל הזה לפי בחירת ההורה',
+  'fx-profile-unread': 'האפקטים כבויים כרגע, כי המכשיר לא הצליח לקרוא את ההגדרה של הפרופיל',
   native: 'לא נתמך במכשיר הזה',
   // the overt peek (v1.3.0): every refusal the tablet can give a start, in the order it judges
   'not-armed': 'ההצצה לא מאושרת במכשיר — ההורים צריכים להפעיל אותה בטאבלט עם קוד ההורים',
@@ -1477,6 +1480,12 @@ export function locateSupported(appVersion) { return versionAtLeast(appVersion, 
  *  older than this and is NOT offered the switch. An unknown version is not offered it either. */
 export const FX_FROM = '1.3.2';
 export function fxSupported(appVersion) { return versionAtLeast(appVersion, FX_FROM); }
+
+/** The first app version that honours the profile's add-ons switch (calllogic.VIDEO_EFFECTS_KEY, docs/REMOTE_CONTROL.md §14.4c).
+ *  A tablet below it never reads that switch, so its calls keep the device's own effects switch alone: the parent's settings
+ *  say so for each such tablet. An unknown version is not known to honour it either. */
+export const ADDONS_FROM = '1.4.0';
+export function addonsSupported(appVersion) { return versionAtLeast(appVersion, ADDONS_FROM); }
 
 /** Is `appVersion` (x.y.z) at least `minVersion`? A version that cannot be read is at least nothing. */
 function versionAtLeast(appVersion, minVersion) {
