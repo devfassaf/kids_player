@@ -26,3 +26,6 @@ www/js/keys.local.js
 *.log
 .idea/
 .vscode/
+
+# Firebase CLI local cache
+.firebase/
