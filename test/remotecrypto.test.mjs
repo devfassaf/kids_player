@@ -67,8 +67,10 @@ test('seal → open returns the value, with a fresh nonce every time', async () 
   assert.notEqual(a.n, b.n, 'a repeated nonce under one key breaks GCM outright');
   assert.notEqual(a.c, b.c);
   assert.deepEqual(await open(encKey, 'kp1/cmd/dabc/c123', a), value);
-  // the plaintext is not sitting in the envelope in any readable form
-  assert.equal(JSON.stringify(a).includes('say'), false);
+  // the plaintext is not sitting in the envelope in any readable form. Base64 has no quotes and no
+  // Hebrew, so these two can only match a leak (a bare 'say' matched random base64 now and then)
+  assert.equal(JSON.stringify(a).includes('"say"'), false);
+  assert.equal(JSON.stringify(a).includes('בואו'), false);
   // null is a real value and must not be confused with "could not open"
   assert.equal(await open(encKey, 'x', await seal(encKey, 'x', null)), null);
 });
