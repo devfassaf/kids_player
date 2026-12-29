@@ -1,4 +1,4 @@
-# Remote control — design, as built (through v1.3.2, released 29.12.2026)
+# Remote control — design, as built (through v1.3.3, released 29.12.2026)
 
 > **Status.** The remote-control **foundation is implemented** in v1.2.0: the family key,
 > the encrypted mailbox, the transport, the engine, every foreground command and desired
@@ -13,8 +13,9 @@
 > command, behind the parent's own switch (§14.3). Phase 2 (the wake, the device-admin screen-off and the
 > location) is built in v1.3.0 (§14.3); Phase 3 (video calls) is built in v1.3.0 (§14.4); the group call,
 > the look and the call's ring while the app is closed are built in v1.3.2, released on 29.12.2026 (§14.4a,
-> §14.5). Nothing of v1.3.0 or v1.3.2 has run on a device yet: the device checklist is in TESTING.md, and
-> what is still open is in §16.
+> §14.5). v1.3.3, released on 29.12.2026 (tag `v1.3.3` = `59094eb`), fixes a call's end: the banner clears,
+> and the shared audio is suspended once it is quiet (§14.4). Nothing of v1.3.0, v1.3.2 or v1.3.3 has run on a
+> device yet: the device checklist is in TESTING.md, and what is still open is in §16.
 >
 > Companions: [REMOTE_SETUP.md](REMOTE_SETUP.md) (the one-time database setup),
 > [ARCHITECTURE.md](../ARCHITECTURE.md) (module map), [TESTING.md](TESTING.md) (what is
@@ -1843,6 +1844,8 @@ What holds in the v1.3.2 working tree: the call-effects switch (§14.4b), the gr
 **Decision:** released on the maintainer's go-ahead of 29.12.2026. The device checklists, the database-rules paste and the relay redeploy (item 7) are not confirmed, and the independent review (item 6) is not done; this is the same kind of decision as v1.2.0 (§15). On the release tree: `npm test` 2005 of 2005, the signed APK verified with `apk:verify`, `versionCode` 10302, tag `v1.3.2` = `184f1d8`, `package.json` 1.3.2.
 
 ## 16. Handoff for the next session
+
+Released since the v1.3.2 handoff: v1.3.3 (29.12.2026, tag `v1.3.3` = `59094eb`, fix commit `ae03730`). Its device items are in TESTING.md, "Call end: the banner and the sound"; the microphone indicator and the sound after a call are not proven here.
 
 The release tag v1.3.0 (not pushed until the user approves the release) carries the permanent service and the screen rule (§8.2). Nothing of it has
 run on a device, and it is the first device run to do: start with TESTING.md, "Permanent service and the
