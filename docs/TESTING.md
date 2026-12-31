@@ -1667,6 +1667,20 @@ Built and tested in node (REMOTE_CONTROL.md §14.4c); not run on a device. Check
 8. **Release-all keeps this device's own OFF.** Switch "אפקטים בשיחות במכשיר הזה" OFF in the device block. Press "שחרור כל ההגבלות במכשיר הזה" on the tablet's remote tab (behind the parent code): the switch stays OFF and the picture stays plain. A phone's OFF (another phone's standing request) is released by the same press: the tablet's effects come back ON.
 9. **A refusal names the switch that is OFF.** During a call on the tablet, with the profile's "תוספות לשיחות וידאו" OFF and this device's switch ON, a look sent from the phone is refused with "האפקטים כבויים לפרופיל הזה לפי בחירת ההורה", never with "במכשיר הזה".
 
+### Collapsed device list (v1.4.3) — device items (not run yet)
+
+On the parent's phone, tab "שליטה מרחוק", with at least two children's devices in the family:
+
+- [ ] Every device is one row: dot, name, one status line and "מחובר" / "לא מחובר" / "הורה". Connected devices are first, the parents' devices last.
+- [ ] A press on a row opens that device's controls under the list; a press on another row closes the first; a second press on the open row closes it.
+- [ ] Close a tablet's app while the tab is open: its dot and word change within about a minute, and NO row moves.
+- [ ] Leave the tab and come back: the list is collapsed, and the tablet that went offline is now below the connected ones.
+- [ ] Open a device, record a message with the camera button, come back from the camera app: the same device is still open and the recording is still chosen.
+- [ ] Choose a recording, open another device: the first row says "📎 הקלטה ממתינה"; open it again and the recording is still chosen.
+- [ ] A long device name is cut with "…" and the status word stays on the row (portrait, a narrow phone).
+- [ ] With ONE child's device in the family, it is open when the tab comes on screen; after closing it by hand it stays closed for that visit.
+- [ ] TV remote / keyboard: a row takes the focus and OK opens it.
+
 ### Call-effects switch (v1.3.2) — browser run (28.12.2026), then the device items (not run yet)
 
 Needs the parent's phone and the child's tablet on the same family, the tablet on app 1.3.2 (a 1.3.1 tablet shows no

@@ -2206,6 +2206,52 @@ export function cardLeaves({ listed, whole } = {}) {
   return listed === false && whole === true;
 }
 
+/* ---------------- the parent's tab: the collapsed device list (v1.4.3) ---------------- */
+
+/** Where a device's row stands: a connected child's device, a child's device that is not connected, a parent's device. */
+export function deviceRowRank(d) {
+  if (!isObj(d) || d.role !== 'controlled') return 2;
+  return d.online === true ? 0 : 1;
+}
+
+/**
+ * The order of the rows in the parent's tab → [id]. `list` is [{ id, role, online, name }].
+ * With no settled order: connected first, then not connected, then the parents' devices; by name
+ * inside each group. `settled` is the order this VISIT already showed: A ROW THAT WAS SHOWN NEVER
+ * MOVES. A status arrives every few seconds, and a row that jumps as a finger comes down sends the
+ * lock to another child's tablet. Only the dot and the word on the row follow the connection. A
+ * device that joins later goes below the rows already shown.
+ */
+export function deviceRowOrder(list, settled) {
+  const rows = (Array.isArray(list) ? list : []).filter((d) => isObj(d) && typeof d.id === 'string' && d.id);
+  const name = (d) => (typeof d.name === 'string' ? d.name : '');
+  const fresh = (a, b) => deviceRowRank(a) - deviceRowRank(b) || name(a).localeCompare(name(b)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const have = new Set(rows.map((d) => d.id));
+  const kept = [];
+  for (const id of Array.isArray(settled) ? settled : []) {
+    if (have.has(id) && !kept.includes(id)) kept.push(id);
+  }
+  const late = rows.filter((d) => !kept.includes(d.id)).sort(fresh).map((d) => d.id);
+  return [...new Set([...kept, ...late])];
+}
+
+/**
+ * The device that opens by itself → its id | null. Only when the list is WHOLE, the parent has not
+ * opened or closed a device in this visit, and the family has exactly ONE device to control: there
+ * is nothing to choose between. Every doubt opens nothing.
+ */
+export function deviceAutoOpen({ list, whole, chosen } = {}) {
+  if (whole !== true || chosen !== false) return null;
+  const mine = (Array.isArray(list) ? list : []).filter((d) => isObj(d) && d.role === 'controlled' && typeof d.id === 'string' && d.id);
+  return mine.length === 1 ? mine[0].id : null;
+}
+
+/** The word at the end of a row, and its look. A device that is not heard from is never "connected". */
+export function deviceRowState({ role, online } = {}) {
+  if (role !== 'controlled') return { word: 'הורה', kind: 'parent' };
+  return online === true ? { word: 'מחובר', kind: 'on' } : { word: 'לא מחובר', kind: 'off' };
+}
+
 const CONTAIN_WORDS = Object.freeze({
   app: 'נעול בתוך האפליקציה', folder: 'נעול בתיקייה', sites: 'נעול באתרי האינטרנט', site: 'נעול באתר'
 });
