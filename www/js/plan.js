@@ -1715,7 +1715,7 @@ export function attentionDot({ pending = 0, updateReady = false } = {}) {
 
 /** The parent screen's tabs, in order. app.js renders from this list.
  *  v1.2.0 — 'remote' (שליטה מרחוק) is LAST on purpose: every older tab keeps its place. */
-export const PARENT_TAB_IDS = ['about', 'approve', 'add', 'sources', 'sites', 'settings', 'remote'];
+export const PARENT_TAB_IDS = ['about', 'approve', 'add', 'sources', 'order', 'sites', 'settings', 'remote'];
 
 /**
  * v1.0.24 — PURE: which parent-screen tab opens?
@@ -3241,12 +3241,19 @@ export function deleteLocalChoice({ total = 0, local = 0, bytes = 0 } = {}) {
  *    from ever picking up a disc added later (the user's decision 2026-08-30: keep it).
  *  - A folder created MINUTES ago. The picker creates the row before the add finishes, and
  *    a parent who is still choosing a picture would watch their new folder vanish.
+ * v1.5.0 adds two more: a folder that holds a nested CHANNEL (`nested`), and a folder the
+ * parent made in the order tab (`keepEmpty`).
  */
 export function planEmptyFolderSweep({ folders = [], counts = null, now = Date.now(),
-  graceMs = EMPTY_FOLDER_GRACE_MS } = {}) {
+  graceMs = EMPTY_FOLDER_GRACE_MS, nested = [] } = {}) {
   const by = counts instanceof Map ? counts : new Map(Object.entries(counts || {}));
   const kids = new Set();
   for (const f of folders || []) if (f && f.parentFolderId) kids.add(f.parentFolderId);
+  // v1.5.0 — A FOLDER THAT HOLDS A CHANNEL IS NOT EMPTY. `nested` is every subscription row
+  // filed in a folder (the parent's "תיקיות וסדר" tab): it holds no videos OF ITS OWN and no
+  // child folder row, so without this the sweep deleted the folder the parent had just
+  // filled, on every device. Only `parentFolderId` is read — these are never candidates.
+  for (const n of nested || []) if (n && n.parentFolderId) kids.add(n.parentFolderId);
   const out = [];
   for (const f of folders || []) {
     if (!f || !f.folderId) continue;
@@ -3260,6 +3267,11 @@ export function planEmptyFolderSweep({ folders = [], counts = null, now = Date.n
     // a NEW folderId — the sweep and the refresh would write a tombstone and mint a row
     // against each other forever, against the Drive document, on every device.
     if (f.driveFolderId) continue;
+    // v1.5.0 — A FOLDER MADE IN THE "תיקיות וסדר" TAB STAYS UNTIL THE PARENT DELETES IT (the
+    // user's decision 2026-12-31, which narrows the v1.0.58 rule above): it is made EMPTY on
+    // purpose, to be filled by dragging channels into it, and ten minutes is not a promise a
+    // parent can work against. A folder made while adding a video keeps the old rule.
+    if (f.keepEmpty) continue;
     const born = Number(f.createdAt) || Number(f.order) || 0;
     if (born && now - born < graceMs) continue;           // the parent is still working
     out.push(f.folderId);

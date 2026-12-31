@@ -55,6 +55,10 @@ import { attachSwipePager } from './ui/swipe.js';
 import * as loading from './ui/loading.js';
 import * as nav from './nav.js';
 import * as db from './db.js';
+import {
+  folderPos, channelPos, channelTileId, folderTreeRows, settleHomeTiles, orderNodes, planBulkDelete, KEEP_FOLDER_BORN
+} from './orderlogic.js';
+import { mountOrderPanel } from './ui/orderpanel.js';
 import { syncLibrary, shouldSync } from './sync2.js';
 import { normalizeTitle, homeOf } from './normalize.js';
 import { burst } from './ui/confetti.js';
@@ -148,6 +152,10 @@ let singleGroups = new Map();         // channelId -> records of its grouped sin
 let absorbedSingles = new Map();      // channelId -> singles shown inside its 📺 folder
 let looseSingles = [];                // what stayed in the flat "סרטונים נוספים" list
 let customFolderRows = [];            // v1.0.61: the raw cf: rows — the ancestry walk's input
+// v1.5.0 — the rows EVERY ancestry test walks: the cf: rows plus one {folderId, parentFolderId}
+// per channel the parent filed in a folder (orderlogic.folderTreeRows). The folder lock reads
+// THIS, never customFolderRows: a channel inside the locked folder is inside the lock.
+let lockTreeRows = [];
 let watchCtx = { scope: null, folderId: null }; // which folder the watch grid pages
 
 // PIN flow state
@@ -1663,7 +1671,9 @@ async function sweepEmptyFolders() {
     const home = rec && rec.homeFolderId;
     if (home && counts.has(home)) counts.set(home, (counts.get(home) || 0) + 1);
   }
-  const gone = planEmptyFolderSweep({ folders: rows, counts });
+  // v1.5.0 — a folder holding only CHANNELS has no videos of its own and no child folder row
+  const nested = await db.listLibraryChannels(scope).catch(() => []);
+  const gone = planEmptyFolderSweep({ folders: rows, counts, nested });
   for (const folderId of gone) await db.deleteCustomFolder(scope, folderId);
   if (gone.length) maybeSchedulePush();
   return gone.length;
@@ -3184,6 +3194,7 @@ async function buildFolders() {
     absorbedSingles = cache.absorbedSingles;
     looseSingles = cache.looseSingles;
     customFolderRows = cache.customFolderRows;
+    lockTreeRows = cache.lockTreeRows;
     return cache.folders.slice();
   }
   const seq = db.dataVersion();
@@ -3195,6 +3206,7 @@ async function buildFolders() {
   const pid = activeProfileId;
   const out = [];
   let cfRows = [];   // published with the rest only if this profile is still current
+  let treeRows = [];
   if (!pid) return out;
   const giftCount = await db.countGifts(pid);
   if (giftCount > 0) out.push({ id: 'new', title: 'חדשים', emoji: '🎁', count: giftCount, isNew: true });
@@ -3217,12 +3229,14 @@ async function buildFolders() {
 
   const src = await db.getSources(pid);
   const lib = (src && src.libraryId) || null;
-  // v1.0.56 — PARENT-CREATED FOLDERS, third: after 🎁/⭐ (the app's own two views) and
-  // BEFORE the channels, because a parent who made a folder by hand put exactly what they
-  // wanted in it. Ordered among themselves by `order` (creation time, ASCENDING — the ⭐
-  // rule: a 5-year-old navigates by POSITION, so a new folder appends instead of pushing
-  // every known tile sideways). Hidden at zero, like every other folder (v1.0.21) — the
-  // ROW survives, so the parent can still see it, rename it and file videos into it.
+  // v1.0.56 — PARENT-CREATED FOLDERS, after 🎁/⭐/🕒 (the app's own views). Hidden at zero,
+  // like every other folder (v1.0.21) — the ROW survives, so the parent can still see it,
+  // rename it and file videos into it.
+  // v1.5.0 — THEIR PLACE IS THE PARENT'S NOW. The order below (folders by creation, then
+  // the channels) is only what a row WITHOUT a stored `pos` derives — orderlogic.folderPos /
+  // channelPos reproduce it exactly, so an update moves nothing — and `settleHomeTiles`
+  // sorts the lot at the end. The position rule is unchanged: a 5-year-old navigates by
+  // POSITION, so a new tile lands at the END instead of pushing every known tile sideways.
   if (lib) {
     const custom = (await db.listCustomFolders(lib)).slice()
       .sort((a, b) => (a.order || 0) - (b.order || 0));
@@ -3231,22 +3245,19 @@ async function buildFolders() {
     // even with no songs of its own: it is the row a parent taps to reach 32 discs, and
     // hiding it at zero (the v1.0.21 rule) would hide the whole collection — which is the
     // bug this feature exists to fix.
-    const childrenOf = new Map();
-    for (const cf of custom) {
-      if (!cf.parentFolderId) continue;
-      childrenOf.set(cf.parentFolderId, (childrenOf.get(cf.parentFolderId) || 0) + 1);
-    }
+    // v1.5.0 — EVERY row is a candidate here and `children` is settled further down
+    // (settleFolderTiles), once the channel tiles exist: a folder may now hold CHANNELS, and
+    // "is this folder empty" can no longer be answered from the folder rows alone.
     for (const cf of custom) {
       const count = await db.countFolder(lib, cf.folderId);
-      const children = childrenOf.get(cf.folderId) || 0;
-      if (!count && !children) continue;
       out.push({
         id: cf.folderId, scope: lib, title: cf.title || 'תיקיה',
         emoji: cf.emoji || '📁', count, custom: true,
         // v1.0.61 — a tile that opens FOLDERS counts folders, not songs. "32 תיקיות" says
         // what the tap gives you; "751" describes something a pre-reader will never see on
         // one screen, and would be the only number on the home not matching its grid.
-        children, parentFolderId: cf.parentFolderId || null,
+        children: 0, parentFolderId: cf.parentFolderId || null,
+        pos: folderPos(cf),   // v1.5.0 — the parent's order (derived from `order` until moved)
         // the parent-picked picture rides the thumbs byte cache like a channel logo
         // (v1.0.32), so it renders offline and survives a dead source URL
         artThumbId: cf.artThumbId || null, artSrcUrl: cf.artSrcUrl || null
@@ -3263,6 +3274,15 @@ async function buildFolders() {
   if (lib) {
     const libChannels = await db.listLibraryChannels(lib); // read ONCE — this used
     const subscribedIds = new Set(libChannels.map((c) => c.channelId)); // to run twice
+    // v1.5.0 — where the parent put each subscription: its place among the tiles, and the
+    // hand-made folder it sits in. A folder that no longer exists reads as the home.
+    treeRows = folderTreeRows({ folders: cfRows, channels: libChannels });
+    const cfIds = new Set(cfRows.map((r) => r.folderId));
+    const placeOf = (lc) => ({
+      pos: channelPos(lc),
+      parentFolderId: lc && lc.parentFolderId && cfIds.has(lc.parentFolderId) ? lc.parentFolderId : null
+    });
+    const lcById = new Map(libChannels.map((c) => [c.channelId, c]));
     for (const lc of libChannels) {
       if (lc.hidden) continue;
       const ch = (await db.getChannel(lc.channelId)) || {};
@@ -3283,7 +3303,8 @@ async function buildFolders() {
         // v1.0.24: channelId rides along so a tile whose image FAILS TO LOAD can say so
         // (noteLogoFailure) — that failure is otherwise invisible and permanent.
         channelId: lc.channelId,
-        logoUrl: ch.logoUrl || ch.fallbackThumbUrl || '', emoji: isPl ? '🎵' : '📺', count
+        logoUrl: ch.logoUrl || ch.fallbackThumbUrl || '', emoji: isPl ? '🎵' : '📺', count,
+        ...placeOf(lc)
       });
     }
     // v1.0.12: loose single links from the SAME channel collapse into one 🎞️ folder
@@ -3306,7 +3327,8 @@ async function buildFolders() {
       const ch = (await db.getChannel(chId)) || {};
       out.push({
         id: 'ch:' + chId, scope: lib, title: ch.title || 'ערוץ', channelId: chId,
-        logoUrl: ch.logoUrl || ch.fallbackThumbUrl || '', emoji: '📺', count: recs.length
+        logoUrl: ch.logoUrl || ch.fallbackThumbUrl || '', emoji: '📺', count: recs.length,
+        ...placeOf(lcById.get(chId))
       });
     }
     for (const g of grouping.groups) {
@@ -3334,6 +3356,8 @@ async function buildFolders() {
       });
     }
   }
+  // v1.5.0 — the parent's order, and which folders have anything to show (pure, tested)
+  { const settled = settleHomeTiles(out); out.length = 0; out.push(...settled); }
   // legacy safety: pre-absorb profile-scope items (e.g. before the first sync creates
   // sources) stay reachable until absorbMineIntoShared picks them up
   const mineCount = await db.countFolder(db.profScope(pid), 'mine');
@@ -3346,12 +3370,14 @@ async function buildFolders() {
   absorbedSingles = absorbed;
   looseSingles = loose;
   customFolderRows = cfRows;
+  lockTreeRows = treeRows;
   // Cache against the write counter AND the profile READ AT ENTRY: if anything committed
   // while we were deriving, `seq` is already stale and the next render redoes the work
   // (never serves a list that never matched the store).
   foldersCache = {
     seq, profileId: pid, recentLimit, libScope: lib, folders: out.slice(),
-    singleGroups: groups, absorbedSingles: absorbed, looseSingles: loose, customFolderRows: cfRows
+    singleGroups: groups, absorbedSingles: absorbed, looseSingles: loose, customFolderRows: cfRows,
+    lockTreeRows: treeRows
   };
   return out;
 }
@@ -3715,7 +3741,12 @@ async function buildSearchIndex() {
  */
 async function buildFolderSearchIndex(fid) {
   const locked = !!(containState.active && containState.mode === 'folder');
-  const customRows = libScope ? await db.listCustomFolders(libScope).catch(() => []) : [];
+  // v1.5.0 — the SAME tree the lock walks: a search started in a folder reaches the channels
+  // the parent filed in it, and one started in such a channel reaches its folder.
+  const customRows = libScope ? folderTreeRows({
+    folders: await db.listCustomFolders(libScope).catch(() => []),
+    channels: await db.listLibraryChannels(libScope).catch(() => [])
+  }) : [];
   const ids = folderSearchScope({ folderId: fid, customRows, locked });
   const seen = new Set();
   const videos = [];
@@ -3884,7 +3915,7 @@ async function openFolder(fid) {
   // able to open the discs inside it, and nothing else. `folderWithinLock` errs strict — an
   // unknown folder is out of bounds — so a stale id still lands back on the locked folder.
   if (containState.active && containState.mode === 'folder' && containState.folderId
-      && !folderWithinLock(fid, containState.folderId, customFolderRows)) {
+      && !folderWithinLock(fid, containState.folderId, lockTreeRows)) {
     fid = containState.folderId;
   }
   folderId = fid;
@@ -5280,6 +5311,7 @@ function setParentTab(name) {
     $('panel-' + t).classList.toggle('hidden', t !== name);
   }
   syncRemotePanel(); // v1.2.0 — the remote tab watches the family only while it is the open tab
+  if (name === 'order') refreshFoldersList().catch(() => {}); // v1.5.0 — painted when opened
 }
 
 /**
@@ -6229,91 +6261,167 @@ async function decideNewChannel(lc) {
  * who emptied a folder could never reach it again to rename, re-picture or delete it.
  */
 async function refreshFoldersList() {
-  const ul = $('folders-list');
-  ul.innerHTML = '';
-  $('folders-count').textContent = 'תיקיות';
-  if (!libScope) return;
-  const rows = (await db.listCustomFolders(libScope)).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
-  $('folders-count').textContent = rows.length ? `תיקיות (${rows.length})` : 'תיקיות';
-  // v1.0.61 — THE LIST SHOWS THE TREE. 34 flat rows for one imported collection is the same
-  // clutter the child's home just stopped having, and it hides which folder a disc belongs
-  // to — which is exactly what a parent about to DELETE one needs to see. Children are
-  // listed under their parent and indented; an orphan (a peer's row whose parent has not
-  // arrived) is listed at the top level rather than dropped.
-  const kidsOf = new Map();
-  const ids = new Set(rows.map((r) => r.folderId));
-  for (const r of rows) {
-    const parent = r.parentFolderId && ids.has(r.parentFolderId) ? r.parentFolderId : null;
-    if (!parent) continue;
-    if (!kidsOf.has(parent)) kidsOf.set(parent, []);
-    kidsOf.get(parent).push(r);
-  }
-  const emit = async (cf, depth) => {
-    ul.appendChild(await customFolderRow(cf, depth, (kidsOf.get(cf.folderId) || []).length));
-    for (const kid of kidsOf.get(cf.folderId) || []) await emit(kid, depth + 1);
-  };
-  for (const cf of rows) {
-    if (cf.parentFolderId && ids.has(cf.parentFolderId)) continue; // emitted under its parent
-    await emit(cf, 0);
-  }
+  // v1.5.0 — THE LIST MOVED to the "תיקיות וסדר" tab (ui/orderpanel.js), where it also orders
+  // and nests. Every caller that used to repaint the sources tab's folder list still calls
+  // this, so the tab can never show a tree the database no longer holds — but only while it
+  // is the OPEN tab: it reads a count per folder and per channel, and a sync that lands
+  // while the parent is elsewhere must not pay for a list nobody is looking at.
+  if (!orderPanel || parentTab !== 'order') return;
+  await orderPanel.refresh();
 }
 
-async function customFolderRow(cf, depth = 0, children = 0) {
-  const li = document.createElement('li');
-  if (depth) li.style.paddingInlineStart = Math.min(depth, 3) * 18 + 'px';
-  const ico = document.createElement('span');
-  ico.className = 'fp-ico';
-  mountCustomArt(ico, cf.artThumbId, cf.emoji || '📁', cf.artSrcUrl);
-  const body = document.createElement('div');
-  body.className = 'li-body';
-  const title = document.createElement('div');
-  title.className = 'li-title';
-  title.textContent = cf.title || 'תיקיה';
-  const sub = document.createElement('div');
-  sub.className = 'li-note';
-  const count = await db.countFolder(libScope, cf.folderId);
-  // v1.0.61 — a folder that holds FOLDERS is neither empty nor hidden from the child, and
-  // the old note said both. Measured on the real 32-disc collection: the row for the
-  // collection itself read "ריקה — לא מוצגת לילד" while it sat on the child's home.
-  const kids = children ? (children === 1 ? 'תיקיה אחת' : `${children} תיקיות`) : '';
-  sub.textContent = kids && count ? `${kids} · ${count} סרטונים`
-    : kids ? kids
-    : count ? `${count} סרטונים`
-    : 'ריקה — לא מוצגת לילד עד שיהיה בה תוכן';
-  // v1.0.94 — a folder the app REBUILT says so, and says how to get the real one back: its
-  // name was guessed from its songs, and the Drive link restores the original name and tree.
-  if (cf.placeholder) {
-    sub.textContent += ' · שוחזרה אוטומטית (השם נוחש מהשירים). אם היא מגוגל דרייב — הדביקו שוב את הקישור לתיקיה בלשונית "הוספה" כדי להחזיר את השם והמבנה המקוריים';
+let orderPanel = null;
+
+/** What the order tab lists: every folder row and every subscription, with its video count
+ *  and the name the parent knows it by. null without a library (nothing to order yet). */
+async function loadOrderData() {
+  const scope = libScope || await currentLibScope();
+  if (!scope) return null;
+  const folders = await db.listCustomFolders(scope);
+  // a `hidden` subscription has no tile on the home, so it has no place to give
+  const channels = (await db.listLibraryChannels(scope)).filter((c) => c && !c.hidden);
+  const counts = new Map();
+  const titles = new Map();
+  for (const cf of folders) {
+    counts.set(cf.folderId, await db.countFolder(scope, cf.folderId).catch(() => 0));
+    titles.set(cf.folderId, cf.title || 'תיקיה');
   }
-  body.appendChild(title);
-  body.appendChild(sub);
+  for (const lc of channels) {
+    const id = channelTileId(lc);
+    const ch = (await db.getChannel(lc.channelId)) || {};
+    counts.set(id, await db.countFolder(scope, id).catch(() => 0));
+    titles.set(id, lc.titleOverride || ch.title || (lc.kind === 'playlist' ? 'רשימת השמעה' : 'ערוץ'));
+  }
+  return { scope, folders, channels, counts, titles };
+}
 
-  const rename = document.createElement('button');
-  rename.className = 'btn btn-small';
-  rename.type = 'button';
-  rename.textContent = '✏️ שם';
-  rename.addEventListener('click', () => renameCustomFolder(cf).catch(() => {}));
-  // v1.0.58 — CHANGE THE PICTURE (user request). It sits beside the rename because they are
-  // the same kind of act: the folder exists, and this is how the parent adjusts it.
-  const art = document.createElement('button');
-  art.className = 'btn btn-small';
-  art.type = 'button';
-  art.textContent = '🖼️ תמונה';
-  art.addEventListener('click', () => openFolderArtEditor(cf).catch(() => {}));
+/**
+ * Carries out a move the order tab planned (pure `orderlogic.planMove`): ONE row per write,
+ * patched onto the row as it is NOW (a sync may be rewriting it at this moment).
+ *
+ * ⚠️ A FOLDER THAT RECEIVES SOMETHING IS STAMPED TO STAY. An app before v1.5.0 on the same
+ * account sweeps a hand-made folder with no videos and no child FOLDERS, on every device —
+ * and it cannot see a channel filed inside. `KEEP_FOLDER_BORN` is the one thing its sweep
+ * respects; `keepEmpty` is this version's own word for the same promise.
+ */
+async function applyOrderPlan(plan) {
+  const scope = libScope || await currentLibScope();
+  if (!scope || !plan || !plan.ok) return;
+  for (const w of plan.writes) {
+    const patch = { pos: w.pos, parentFolderId: w.parentId || null };
+    if (isCustomFolder(w.id)) await db.updateCustomFolder(scope, w.id, patch);
+    else await db.updateLibraryChannel(scope, w.id.slice(3), patch);
+  }
+  for (const parent of new Set(plan.writes.map((w) => w.parentId).filter(Boolean))) {
+    await keepFolderWhileEmpty(scope, parent);
+  }
+  renderHome();
+  maybeSchedulePush();
+}
 
-  const del = document.createElement('button');
-  del.className = 'li-del';
-  del.type = 'button';
-  del.textContent = '🗑️';
-  del.setAttribute('aria-label', 'מחיקת התיקיה');
-  del.addEventListener('click', () => deleteCustomFolderFlow(cf).catch(() => {}));
+/** Marks a folder as one the sweep never deletes (see applyOrderPlan). Written once. */
+async function keepFolderWhileEmpty(scope, folderId) {
+  await db.updateCustomFolder(scope, folderId, (cur) => (
+    cur.keepEmpty && cur.createdAt === KEEP_FOLDER_BORN ? null : { keepEmpty: true, createdAt: KEEP_FOLDER_BORN }
+  ));
+}
 
-  li.appendChild(ico);
-  li.appendChild(body);
-  li.appendChild(rename);
-  li.appendChild(art);
-  li.appendChild(del);
-  return li;
+/** "＋ תיקיה חדשה" in the order tab: the SAME picker the add flow uses, opened on its create
+ *  form. The folder is EMPTY on purpose — it is filled by dragging — so it is kept. */
+async function newFolderFromOrderTab() {
+  const scope = (await ensureSources()).libraryId;
+  const before = new Set((await db.listCustomFolders(scope)).map((r) => r.folderId));
+  const fid = await askFolderDestination({
+    title: 'תיקיה חדשה', sub: 'אחרי היצירה גוררים לתוכה ערוצים ותיקיות, או מוסיפים סרטונים מכפתור 📁 שליד כל סרטון'
+  });
+  if (!fid || fid === 'sheet') return;
+  if (!before.has(fid)) await keepFolderWhileEmpty(scope, fid);
+  renderHome();
+  maybeSchedulePush();
+}
+
+/** ✏️ on a row. A folder keeps its own flow; a channel or a playlist gets a DISPLAY name
+ *  (`titleOverride`) — the subscription is untouched, and an empty name restores YouTube's. */
+async function renameFromOrderTab(node) {
+  if (node.kind === 'folder') { await renameCustomFolder(node.row); return; }
+  const lc = node.row;
+  const ch = (await db.getChannel(lc.channelId)) || {};
+  const raw = window.prompt('שם שיוצג לילד (ריק = השם המקורי)', lc.titleOverride || ch.title || '');
+  if (raw == null) return;                                   // cancelled
+  const next = normalizeFolderTitle(raw);
+  if (next === (lc.titleOverride || '')) return;
+  await db.updateLibraryChannel(libScope, lc.channelId, { titleOverride: next });
+  await refreshChannelsList();
+  renderHome();
+  maybeSchedulePush();
+  toast(next ? 'השם עודכן ✅' : 'השם המקורי הוחזר ✅');
+}
+
+/**
+ * 🗑️ in the order tab, for everything the parent ticked. -> true when something was deleted.
+ *
+ * ONE question for the whole selection (pure `orderlogic.planBulkDelete` writes it). The
+ * rules are the single-folder flow's, applied to many: the videos MOVE by default and a purge
+ * needs a second yes; every folder row gets its own tombstone, children first; and a channel
+ * is unsubscribed ONLY when it was ticked itself — one that merely sits in a deleted folder
+ * keeps its row and falls back to the home (its `parentFolderId` now names nothing, which
+ * every reader treats as the home; clearing it would restamp a row nobody asked to change).
+ */
+async function deleteFromOrderTab(ids) {
+  const data = await loadOrderData();
+  if (!data) return false;
+  const nodes = orderNodes(data);
+  const plan = planBulkDelete({ selected: ids, nodes, counts: data.counts });
+  if (plan.empty) return false;
+  if (plan.folders.length === 1 && !plan.channels.length && !plan.released.length) {
+    // one folder and nothing else: the flow that names it, asks about its videos and cascades
+    const cf = data.folders.find((r) => r.folderId === plan.folders[0]);
+    const had = (await db.listCustomFolders(data.scope)).length;
+    await deleteCustomFolderFlow(cf);
+    return (await db.listCustomFolders(data.scope)).length < had;
+  }
+  const scope = data.scope;
+  let purge = false;
+  if (!plan.needsChoice) {
+    if (!(await confirmKid({ emoji: '🗑️', title: 'מחיקת הפריטים שנבחרו', text: plan.text, ok: 'מחיקה', cancel: 'ביטול', danger: true }))) return false;
+  } else {
+    const answer = await askKid({
+      emoji: '🗑️', title: 'מחיקת הפריטים שנבחרו', text: plan.text,
+      ok: 'העברה ומחיקה', cancel: 'ביטול', third: 'מחיקת הסרטונים לצמיתות'
+    });
+    if (answer === 'cancel' || answer === 'dismiss') return false;
+    if (answer === 'third') {
+      if (!(await confirmKid({ emoji: '⚠️', title: 'למחוק לצמיתות?', text: plan.purgeText, ok: 'כן, למחוק', cancel: 'ביטול', danger: true }))) return false;
+      purge = true;
+    }
+  }
+  if (plan.folderIds.length) {
+    if (purge) {
+      const inFolders = new Set(plan.folderIds);
+      const recs = [...(await db.loadMergeIndex(scope)).values()]
+        .filter((r) => inFolders.has(r.folderId === '~pending' || r.folderId === '~rejected' ? r.homeFolderId : r.folderId));
+      const localChoice = await askDeleteLocalCopies(recs);
+      if (localChoice === 'cancel') return false;
+      await applyDeleteLocalCopies(recs, localChoice);
+      // WITH tombstones (the v1.0.39 rule): a raw delete is absence, and a peer re-pushes it
+      await db.deleteVideosWithTombstones(scope, recs.map((r) => r.key), 'folder-delete');
+    } else {
+      for (const id of plan.folderIds) await db.moveFolderVideos(scope, id, 'sheet');
+    }
+    // children FIRST, each with its own `cfDel:` tombstone (planBulkDelete lists parents first)
+    for (const id of plan.folderIds.slice().reverse()) await db.deleteCustomFolder(scope, id);
+  }
+  if (plan.channels.length) {
+    // the subscription and everything it orphans; db.deleteLibraryChannel writes the tombstone
+    const { removeSubscription } = await import('./sync2.js');
+    for (const id of plan.channels) await removeSubscription(scope, id.slice(3));
+    await loadGiftStates();
+  }
+  await Promise.all([refreshChannelsList(), refreshPendingList(), refreshParentList()]);
+  renderHome();
+  maybeSchedulePush();
+  toast('נמחק ✅');
+  return true;
 }
 
 async function renameCustomFolder(cf) {
@@ -7814,7 +7922,9 @@ async function createCustomFolder(scope, rawTitle) {
     scopeId: scope, folderId, title,
     emoji: fpEmojiChoice || '📁',
     artThumbId, artSrcUrl: (fpArtChoice && fpArtChoice.thumbUrl) || null,
-    order: now, createdAt: now
+    // v1.5.0 — `pos: now`: a new tile lands at the END of the home, after the channels too
+    // (the order is the parent's now, and a tile that jumps into the middle moves the rest)
+    order: now, createdAt: now, pos: now
   });
   maybeSchedulePush();
   return folderId;
@@ -9380,7 +9490,7 @@ async function maybeBootResume() {
     }
     if (!rec) return;
     if (containState.active && containState.mode === 'folder'
-        && !folderWithinLock(rec.homeFolderId || rec.folderId, containState.folderId, customFolderRows)) return;
+        && !folderWithinLock(rec.homeFolderId || rec.folderId, containState.folderId, lockTreeRows)) return;
     const st = giftStates.get(rec.key);
     if (st && st.giftRank && !st.unwrappedAt) return;
     const startAt = resumeStartAt({ enabled: true, posSec: st && st.posSec, durSec: st && st.durSec });
@@ -10088,12 +10198,21 @@ function wire() {
   // The sources tab's "＋ תיקיה חדשה": the SAME picker, opened straight on its create
   // form. It resolves a folderId nothing is filed into — creating a folder up front is a
   // legitimate act (fill it later from any video's 📁 button).
-  $('folder-new').addEventListener('click', async () => {
-    const fid = await askFolderDestination({
-      title: 'תיקיה חדשה', sub: 'אפשר להוסיף אליה סרטונים אחר כך מכפתור 📁 שליד כל סרטון'
-    });
-    if (fid && fid !== 'sheet') { await refreshFoldersList(); renderHome(); }
+  // v1.5.0 — the button moved, with the list it belonged to, into the "תיקיות וסדר" tab.
+  orderPanel = mountOrderPanel($('panel-order'), {
+    load: loadOrderData,
+    applyMove: applyOrderPlan,
+    rename: renameFromOrderTab,
+    editArt: (cf) => openFolderArtEditor(cf),
+    newFolder: newFolderFromOrderTab,
+    remove: deleteFromOrderTab,
+    mountIcon: (el, n) => {
+      if (n.kind === 'folder') mountCustomArt(el, n.row.artThumbId, n.row.emoji || '📁', n.row.artSrcUrl);
+      else el.textContent = n.kind === 'playlist' ? '🎵' : '📺';
+    },
+    toast
   });
+  $('folders-goto').addEventListener('click', () => setParentTab('order'));
   $('fp-cancel').addEventListener('click', () => { if (nav.isActive('folderpick')) nav.back(); });
   $('fp-art-search').addEventListener('click', () => { searchFolderArt().catch(() => {}); });
   $('fp-art-url-go').addEventListener('click', () => { addFolderArtFromUrl().catch(() => {}); });
@@ -10847,7 +10966,7 @@ async function remotePlay(key) {
   if (containState.active) {
     if (containState.mode === 'sites' || containState.mode === 'site') return { ok: false, code: 'outside-lock' };
     if (containState.mode === 'folder'
-        && !folderWithinLock(rec.homeFolderId || rec.folderId, containState.folderId, customFolderRows)) {
+        && !folderWithinLock(rec.homeFolderId || rec.folderId, containState.folderId, lockTreeRows)) {
       return { ok: false, code: 'outside-lock' };
     }
   }
@@ -12446,9 +12565,9 @@ async function settleRemoteLanding() {
     return;
   }
   const lock = containState.folderId;
-  const inside = (nav.isActive('folder') && folderWithinLock(folderId, lock, customFolderRows))
+  const inside = (nav.isActive('folder') && folderWithinLock(folderId, lock, lockTreeRows))
     || (nav.isActive('watch') && !!currentWatch
-        && folderWithinLock(currentWatch.homeFolderId || currentWatch.folderId, lock, customFolderRows));
+        && folderWithinLock(currentWatch.homeFolderId || currentWatch.folderId, lock, lockTreeRows));
   if (inside) return;
   exitAnyFullscreen(); // a video outside the lock ends here — not its fullscreen, by itself
   teardownMini();

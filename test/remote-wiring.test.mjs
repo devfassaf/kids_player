@@ -694,7 +694,7 @@ test('a command is judged against the screen BEFORE it runs, and a late one is j
     'a remote play can open a gift the child has not unwrapped');
   assert.match(play, /containState\.mode === 'sites' \|\| containState\.mode === 'site'\) return \{ ok: false, code: 'outside-lock' \};/,
     'a remote play walks out of a websites lock');
-  assert.match(play, /!folderWithinLock\(rec\.homeFolderId \|\| rec\.folderId, containState\.folderId, customFolderRows\)/,
+  assert.match(play, /!folderWithinLock\(rec\.homeFolderId \|\| rec\.folderId, containState\.folderId, lockTreeRows\)/,
     'a remote play walks out of a folder lock');
   assert.ok(open < at(play, 'armBootPlayNudge(rec.key);', 'remotePlay', 'a remotely opened video can stay paused for ever (no play nudge)'),
     'the play nudge is armed before the video it watches exists');

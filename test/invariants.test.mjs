@@ -2904,7 +2904,7 @@ test('boot resume is wired end to end, and NOTHING plays without a usable stop p
     'a scheduled break no longer silences the hook — sound would start behind the lock screen');
   assert.match(hook, /containState\.mode === 'sites' \|\| containState\.mode === 'site'/,
     'a site containment no longer silences the hook');
-  assert.match(hook, /folderWithinLock\(rec\.homeFolderId \|\| rec\.folderId, containState\.folderId, customFolderRows\)/,
+  assert.match(hook, /folderWithinLock\(rec\.homeFolderId \|\| rec\.folderId, containState\.folderId, lockTreeRows\)/,
     'a folder lock no longer bounds the candidate — a video from OUTSIDE the lock would open');
   assert.match(hook, /bootResumeTarget\(giftStates\)\.slice\(0, BOOT_RESUME_SCAN_MAX\)/,
     'the walk is unbounded, or stopped routing through the pure order');
@@ -6022,7 +6022,8 @@ test('v1.0.94 — a folder picture reaches the other devices, and a rebuilt fold
   assert.equal(withSrc, calls, 'a mountCustomArt call site does not pass the picture URL');
   assert.match(fnSlice(app, 'async function renameCustomFolder('), /placeholder: false/,
     'a folder the parent named is still treated as a guess');
-  assert.match(fnSlice(app, 'async function customFolderRow('), /cf\.placeholder/,
+  // v1.5.0 — the row moved to the order tab; its words are pure (orderlogic.orderRowNote)
+  assert.match(fnSlice(CODE.get('www/js/orderlogic.js'), 'export function orderRowNote('), /n\.placeholder/,
     'a rebuilt folder does not tell the parent how to restore the real one');
   // a search result is the SAME tile as the home's, so it must carry the child count too
   for (const builder of ['async function buildSearchIndex(', 'async function buildFolderSearchIndex(']) {

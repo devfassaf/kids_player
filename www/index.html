@@ -481,6 +481,7 @@
         <button id="tab-approve" class="mode-btn" type="button">ממתינים <span id="pending-badge" class="tab-badge hidden">0</span></button>
         <button id="tab-add" class="mode-btn" type="button">הוספה</button>
         <button id="tab-sources" class="mode-btn" type="button">מקורות</button>
+        <button id="tab-order" class="mode-btn" type="button">תיקיות וסדר</button>
         <button id="tab-sites" class="mode-btn" type="button">אתרים</button>
         <button id="tab-settings" class="mode-btn" type="button">הגדרות</button>
         <button id="tab-remote" class="mode-btn" type="button">שליטה מרחוק</button>
@@ -683,14 +684,11 @@
           <ul id="channels-list" class="parent-list"></ul>
         </details>
 
-        <!-- v1.0.56 — parent-created folders. Folded like the channel list (v1.0.28), and
-             ALWAYS listing every folder, including the empty ones that the child's home
-             hides: this is where a parent renames one, changes its picture, or deletes it. -->
-        <details id="folders-box" class="library-box">
-          <summary class="list-head library-summary"><span id="folders-count" class="list-count">תיקיות</span></summary>
-          <ul id="folders-list" class="parent-list"></ul>
-          <button id="folder-new" class="btn btn-small" type="button">＋ תיקיה חדשה</button>
-        </details>
+        <!-- v1.5.0 — the folder list moved to its own tab, "תיקיות וסדר", together with the
+             order of the home tiles. What stays here is the way there. -->
+        <div class="row-btns">
+          <button id="folders-goto" class="btn btn-small" type="button">📁 תיקיות וסדר המסך הראשי</button>
+        </div>
 
         <!-- v1.0.28: the YouTube-API-key form is gone (parent's decision): the target
              user cannot mint a Google Cloud key, so the form only added jargon. A key
@@ -704,6 +702,10 @@
           <button id="clear-cache" class="btn btn-small" type="button">🧹 ניקוי קבצים שהורדו (פינוי מקום)</button>
         </div>
       </div>
+
+      <!-- v1.5.0 — "תיקיות וסדר": the order of the home tiles, nesting, rename, bulk delete.
+           Built by ui/orderpanel.js (every title is a text node). -->
+      <div id="panel-order" class="panel hidden"></div>
 
       <!-- Approved websites (v1.0.45).
            TWO lists, and the split is the whole feature: a SHORTCUT is what the child

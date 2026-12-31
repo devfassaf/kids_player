@@ -1844,3 +1844,29 @@ html.pip, html.pip body { overflow: hidden; }
   .call-float { animation-duration: 0.01s; }
   .call-ring-emoji { animation: none; }
 }
+
+/* ---------- v1.5.0 — the parent's "תיקיות וסדר" tab (ui/orderpanel.js) ---------- */
+.ord-list li.ord-row { flex-wrap: wrap; gap: 8px; border: 2px solid transparent; }
+.ord-list li.ord-folder { background: #f6f4ff; }
+.ord-tick { width: 24px; height: 24px; flex: 0 0 auto; accent-color: var(--brand-2); }
+/* THE ONLY PLACE A DRAG STARTS. touch-action:none lives here and nowhere else in the list,
+   so a thumb anywhere else on a row still scrolls it. 44px: a handle a parent can hit. */
+.ord-grip {
+  flex: 0 0 auto; width: 44px; height: 44px; display: grid; place-items: center;
+  font-size: 24px; color: var(--muted); cursor: grab; touch-action: none; user-select: none;
+  -webkit-user-select: none; border-radius: 10px; background: #efeef8;
+}
+.ord-list .li-body { flex: 1 1 140px; }
+.ord-acts { display: flex; gap: 6px; flex-wrap: wrap; flex: 0 1 auto; }
+.ord-btn { min-width: 44px; }
+.ord-row.ord-dragging { opacity: 0.45; }
+.ord-live .ord-row { transition: none; }
+.ord-row.ord-before { border-top-color: var(--brand-2); }
+.ord-row.ord-after { border-bottom-color: var(--brand-2); }
+.ord-row.ord-into { border-color: var(--brand-2); background: #e6f6ee; }
+.ord-bar {
+  position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: #fff; border-radius: 14px; padding: 8px 12px; margin: 8px 0; box-shadow: var(--shadow);
+}
+.ord-bar .ord-del { background: #fff0f0; color: var(--danger); }
+.ord-move-text { flex: 1 1 200px; font-weight: 700; }

@@ -468,3 +468,49 @@ test('a manual add is a placement, so it carries the stamp (v1.0.94)', () => {
   const r = manualVideoRecord({ row: { key: 'yt:abc', type: 'youtube', id: 'abc' }, scope: LIB, now: 4242 });
   assert.equal(r.placedAt, 4242);
 });
+
+/* ==================== v1.5.0 — the parent's order travels ==================== */
+
+test('the order fields ride the document on both row kinds, and survive the merge (v1.5.0)', () => {
+  // `pos`, `parentFolderId` on a subscription and `keepEmpty` are ROW fields on purpose: a
+  // library-level key would be dropped by every app that does not know it, on every merge.
+  const lc = { libraryId: LIB, channelId: 'UC1', order: 5, pos: 123.5, parentFolderId: 'cf:mine', titleOverride: 'דובים', updatedAt: 200 };
+  const folder = row('cf:mine', { pos: -7, keepEmpty: true, createdAt: 4102444800000 });
+  const local = { libraries: { [LIB]: libOf({ libraryChannels: [lc], customFolders: [folder] }) } };
+  const pushed = parseDb(serializeDb(local)).libraries[LIB];
+  assert.deepEqual(pushed.libraryChannels[0], lc, 'a subscription lost its place on the way to Drive');
+  assert.equal(pushed.customFolders[0].pos, -7);
+  assert.equal(pushed.customFolders[0].keepEmpty, true);
+  assert.equal(pushed.customFolders[0].createdAt, 4102444800000, 'the stamp an older app respects did not travel');
+  // merged against a peer holding OLDER copies of both rows (no order fields at all)
+  const peer = docOf({ [LIB]: libOf({
+    libraryChannels: [{ libraryId: LIB, channelId: 'UC1', order: 5, updatedAt: 100 }],
+    customFolders: [row('cf:mine', { updatedAt: 50 })]
+  }) });
+  for (const merged of [mergeDbFiles(docOf({ [LIB]: pushed }), peer), mergeDbFiles(peer, docOf({ [LIB]: pushed }))]) {
+    const m = merged.libraries[LIB];
+    assert.equal(m.libraryChannels[0].pos, 123.5);
+    assert.equal(m.libraryChannels[0].parentFolderId, 'cf:mine');
+    assert.equal(m.customFolders[0].pos, -7);
+    assert.equal(m.customFolders[0].keepEmpty, true);
+  }
+});
+
+test('a move is one row, so a channel deleted on another device stays deleted (v1.5.0)', () => {
+  // WHY the order is a number per row and a move writes one row: a row outlives its
+  // tombstone when its updatedAt is newer. Tablet A reorders at t=300 and touches ONLY the
+  // row it moved (UC1); tablet B deleted UC2 at t=250. Had the reorder restamped every
+  // sibling, UC2 (300 > 250) would have come back on every device.
+  const plan = planChannelApply({
+    localRows: [{ channelId: 'UC1', pos: 9, updatedAt: 300 }, { channelId: 'UC2', updatedAt: 100 }],
+    remoteRows: [],
+    localTombs: {},
+    remoteTombs: { UC2: 250 }
+  });
+  assert.deepEqual(plan.deletes, ['UC2']);
+  const restamped = planChannelApply({
+    localRows: [{ channelId: 'UC1', pos: 9, updatedAt: 300 }, { channelId: 'UC2', pos: 10, updatedAt: 300 }],
+    remoteRows: [], localTombs: {}, remoteTombs: { UC2: 250 }
+  });
+  assert.deepEqual(restamped.deletes, [], 'the premise is gone: a restamped row no longer outlives its tombstone');
+});

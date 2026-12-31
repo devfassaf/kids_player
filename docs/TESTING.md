@@ -995,6 +995,35 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
 - [ ] TV: the picker's rows, the create form and the emoji row are all reachable with the
       D-pad (they are real `<button>`s), and the folder tile shows its focus ring.
 
+### Folders and order (v1.5.0 — the browser proved the list, the writes and the child's home; these need a device)
+- [ ] **Touch drag on a real tablet**: in "תיקיות וסדר", press the ⠿ handle and drag a row →
+      the row dims, a line shows where it will land, and the list does NOT scroll while the
+      finger is on the handle. Release → the row is there, and the child's home matches.
+- [ ] **The list still scrolls**: with 20+ rows, swipe anywhere on a row EXCEPT the handle →
+      the list scrolls and nothing starts dragging.
+- [ ] **Auto-scroll**: drag a row to the top / bottom edge of the screen and hold → the list
+      scrolls under the finger and the drop lands on the row under it.
+- [ ] **Drop into a folder**: drag a channel onto the middle of a folder you made → a green
+      frame, and after the release the channel is indented under it. On the child's home the
+      channel is gone from the home and appears inside the folder.
+- [ ] **TV remote**: every row's ↑ ↓ 📂 ✏️ buttons and the tick box are reachable with the
+      D-pad and show a focus ring; "📂 העברה" → "📥 לכאן" on a folder moves the row; the handle
+      is skipped.
+- [ ] **A folder with only a channel survives the sweep**: file a channel in a NEW empty
+      folder, wait 15 minutes with the app open (or reopen it) → the folder is still there.
+- [ ] **Two devices, both on 1.5.0** (one account): reorder on the phone → after the tablet's
+      next pull its home shows the same order.
+- [ ] **Two devices, one still on 1.4.x**: make an empty folder in the tab on the new one and
+      file a channel in it → after both have synced, wait 15 minutes on the OLD device → the
+      folder still exists on both (the `KEEP_FOLDER_BORN` stamp). The old device shows the
+      channel on its home — expected.
+- [ ] **A delete crosses devices**: tick a folder and a channel on the phone, delete → after a
+      pull the tablet has neither, and they do not come back after the tablet's next push.
+- [ ] **A folder lock holds a nested channel**: lock the child into a folder that holds a
+      channel → the channel opens, its videos play, and no other folder opens.
+- [ ] **Update over 1.4.2 on a real install**: the home shows exactly the order it showed
+      before the update.
+
 ### Drive folders (v1.0.56 — device items; the browser proved the rest)
 - [ ] **A real folder of songs on a device**: share a Drive folder holding mp3/mp4 as
       "anyone with the link", paste it in הוספה → a folder appears named after the Drive

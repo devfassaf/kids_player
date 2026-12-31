@@ -748,6 +748,29 @@ export async function putLibraryChannel(rec, { preserveTimestamp = false } = {})
   const out = preserveTimestamp && rec.updatedAt ? rec : { ...rec, updatedAt: Date.now() };
   await tx(['libraryChannels'], 'readwrite', (s) => { s.put(out); });
 }
+/**
+ * v1.5.0 — change ONE subscription row as it is NOW: read and write in a single transaction
+ * (the `updateCustomFolder` rule). The order tab writes a position, a folder or a display
+ * name onto a row the periodic sync may be rewriting at the same moment; a put of a snapshot
+ * read earlier would revert whatever landed in between. A missing row is never created — the
+ * channel was deleted meanwhile, and a write here would bring it back.
+ * -> the row as written, or null when there is no row
+ */
+export async function updateLibraryChannel(libraryId, channelId, change) {
+  return tx(['libraryChannels'], 'readwrite', (s) => new Promise((resolve) => {
+    const r = s.get([libraryId, channelId]);
+    r.onsuccess = () => {
+      const cur = r.result;
+      if (!cur) { resolve(null); return; }
+      const patch = typeof change === 'function' ? change(cur) : change;
+      if (!patch) { resolve(cur); return; }
+      const next = { ...cur, ...patch, updatedAt: Date.now() };
+      s.put(next);
+      resolve(next);
+    };
+    r.onerror = () => resolve(null);
+  }));
+}
 /* v1.0.36 — CHANNEL-DELETION TOMBSTONES. Deleting a subscription used to be pure row
    ABSENCE, and absence carries no information: every Drive merge is a union, so any
    peer (or any stale doc) still holding the row silently re-subscribed the family to

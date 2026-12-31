@@ -20,6 +20,7 @@ import { sortKeyFor } from './order.js';
 import { mergeDenyRecord, mergeSiteEntry, planSiteApply, mergeCustomFolder, planCustomFolderApply } from './drive.js';
 import { canonicalSitePrefix, ruleIdFor, shortcutIdFor } from './weblock.js';
 import { isCustomFolder as isCustomFolderId, normalizeFolderTitle } from './plan.js';
+import { cleanOrderFields } from './orderlogic.js';
 import {
   openDb, getSources, putSources, loadMergeIndex, putVideos,
   listLibraryChannels, putLibraryChannel, getChannel, putChannel,
@@ -340,7 +341,9 @@ export async function importProfileSnapshot(profileId, text) {
   if (lib && Array.isArray(snap.libraryChannels)) {
     for (const lc of snap.libraryChannels) {
       if (!lc || !/^UC[A-Za-z0-9_-]{22}$/.test(lc.channelId || '')) continue;
-      await putLibraryChannel({ ...lc, libraryId: lib });
+      // v1.5.0 — the order fields are validated: an untrusted position or parent is dropped
+      // (the row then sits on the home, in its derived place), never followed.
+      await putLibraryChannel({ ...cleanOrderFields(lc), libraryId: lib });
     }
   }
   if (Array.isArray(snap.channels)) {
@@ -409,6 +412,11 @@ export async function importProfileSnapshot(profileId, text) {
         parentFolderId: (typeof row.parentFolderId === 'string' && isCustomFolderId(row.parentFolderId)
           && row.parentFolderId !== row.folderId) ? row.parentFolderId : null,
         order: Number.isFinite(Number(row.order)) ? Number(row.order) : 0,
+        // v1.5.0 — the parent's manual place among the tiles, and "keep this folder while it
+        // is empty". Dropping them on a restore would put the home back in creation order
+        // and let the sweep delete a folder the parent made on purpose.
+        ...(typeof row.pos === 'number' && Number.isFinite(row.pos) ? { pos: row.pos } : {}),
+        ...(row.keepEmpty === true ? { keepEmpty: true } : {}),
         createdAt: Number.isFinite(Number(row.createdAt)) ? Number(row.createdAt) : Date.now(),
         updatedAt: Number.isFinite(Number(row.updatedAt)) ? Number(row.updatedAt) : 0
       });

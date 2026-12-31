@@ -285,7 +285,7 @@ test('parentLandingTab: a waiting queue overrides the sticky tab, EVERY visit (v
   // the tab list is the one app.js renders from — a second hand-kept copy could name a
   // tab that does not exist
   assert.ok(PARENT_TAB_IDS.includes('approve'));
-  assert.deepEqual(PARENT_TAB_IDS, ['about', 'approve', 'add', 'sources', 'sites', 'settings', 'remote']);
+  assert.deepEqual(PARENT_TAB_IDS, ['about', 'approve', 'add', 'sources', 'order', 'sites', 'settings', 'remote']);
   // v1.2.0 — the remote tab is sticky like any other, and never outranks a waiting queue
   assert.equal(parentLandingTab('remote', 0), 'remote');
   assert.equal(parentLandingTab('remote', 2), 'approve');
