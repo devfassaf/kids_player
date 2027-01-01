@@ -41,7 +41,7 @@ import org.json.JSONException;
  *
  * It is NOT sticky and has NO boot receiver. Its foreground notification is ongoing, has a content intent
  * to the app (the child's way to answer) and makes no sound of its own: the melody is the sound, played on
- * the media stream, so the parent's volume ceiling applies to it.
+ * the media stream at the tablet's own level, which the child's own volume buttons can move.
  */
 public class CallRingService extends Service {
 
@@ -50,12 +50,7 @@ public class CallRingService extends Service {
     static final int NOTIFICATION_ID = 7302;
     /** The ring's own length: the in-app ring's (calllogic.js CALL_RING_MS). */
     static final long RING_MS = 40_000L;
-    /** How often the parent's ceiling is re-applied while the melody sounds (N5): a volume press made during the ring cannot exceed it. */
-    static final long RECLAMP_MS = 500L;
     static final int SAMPLE_RATE = 22050;
-    /** The parent's ceiling, kept natively so that a ring sounding with the app closed respects it (setVolumePolicy writes it). */
-    static final String AUDIO_PREFS = "kp_audio";
-    static final String KEY_CEILING = "ceiling";
     /** The tablet's own calls switch, kept natively so that a call's wake rings nothing while calls are off (setCallsOn writes it). */
     static final String CALL_PREFS = "kp_call_switch";
     static final String KEY_ON = "on";
@@ -89,18 +84,6 @@ public class CallRingService extends Service {
         }
     };
     private AudioTrack track;
-    /** Re-applies the parent's ceiling while the melody sounds (N5). It stops re-posting once the track is gone. */
-    private final Runnable reclamp = new Runnable() {
-        @Override public void run() {
-            if (track == null) return;
-            try {
-                clampToCeiling((AudioManager) getSystemService(Context.AUDIO_SERVICE));
-            } catch (Throwable ignored) {
-                // a refused volume change is retried on the next run; a throw here would end the whole process (v1.3.2 review, A7)
-            }
-            handler.postDelayed(this, RECLAMP_MS);
-        }
-    };
 
     static void noteAppVisible(boolean visible) {
         appVisible = visible;
@@ -231,11 +214,9 @@ public class CallRingService extends Service {
         super.onDestroy();
     }
 
-    /** Plays the melody on a loop until the service ends. The volume is lowered to the parent's ceiling first. */
+    /** Plays the melody on a loop until the service ends, at the tablet's current media level. */
     private void play() {
         releaseTrack();
-        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-        clampToCeiling(am); // unconditional: a missing audio service clamps nothing, it never skips the clamp by a branch
         short[] pcm = melody();
         AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC, SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT, pcm.length * 2, AudioTrack.MODE_STATIC);
@@ -251,24 +232,9 @@ public class CallRingService extends Service {
             if (!playing) t.release();
         }
         track = t;
-        handler.removeCallbacks(reclamp);
-        handler.postDelayed(reclamp, RECLAMP_MS);
-    }
-
-    /** Lowers the music volume to the parent's ceiling. It never raises the volume: the ceiling only lowers. */
-    private void clampToCeiling(AudioManager am) {
-        if (am == null) return;
-        int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        if (max <= 0) return;
-        int pct = getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE).getInt(KEY_CEILING, 100);
-        int steps = KidsNativePlugin.percentToSteps(pct, max);
-        if (am.getStreamVolume(AudioManager.STREAM_MUSIC) > steps) {
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, steps, 0);
-        }
     }
 
     private void releaseTrack() {
-        handler.removeCallbacks(reclamp); // no re-clamp of a track that is gone (N5)
         AudioTrack t = track;
         track = null;
         if (t == null) return;
@@ -351,7 +317,7 @@ public class CallRingService extends Service {
         if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "שיחות", NotificationManager.IMPORTANCE_HIGH);
         // The melody is the sound. The channel makes none of its own: a channel sound plays on the
-        // notification stream, which is outside the parent's ceiling.
+        // notification stream, not on the media stream the melody uses.
         ch.setSound(null, null);
         ch.enableVibration(true);
         ch.setVibrationPattern(new long[] {0, 600, 400});

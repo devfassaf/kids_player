@@ -224,6 +224,37 @@ test('the phone sees a readable state, and only the three words name a tablet\'s
   assert.deepEqual(P.PEEK_STATES, ['off', 'armed', 'capturing']);
 });
 
+test('the approval kept on the tablet: one device key of its own, and only a stored key tag is an approval', () => {
+  assert.equal(P.PEEK_ARMED_PREF, 'remote.peek.armed');
+  assert.notEqual(P.PEEK_ARMED_PREF, 'remote.loc.armed', 'the peek and the location switch share one key');
+  assert.notEqual(P.PEEK_ARMED_PREF, 'remote.call.off', 'the peek and the calls switch share one key');
+  const TAG = 'c'.repeat(16);
+  assert.equal(P.readPeekArmedTag('1:' + TAG), TAG, 'an approval stored for its own key is not read back');
+  const junk = ['1', '1:', '0', '', ' 1', '01', 'true', 'yes', 'ON', '2:' + TAG, ' 1:' + TAG, '1: ' + TAG, '1:' + TAG + 'x',
+    '1:' + TAG.slice(1), '1:' + TAG.toUpperCase(), '1:' + 'g'.repeat(16), '1:' + 'c'.repeat(64), 1, true, null, undefined, {}, []];
+  for (const value of junk) {
+    assert.equal(P.readPeekArmedTag(value), '', `${String(value)} is read as an approval`);
+  }
+});
+
+test('the approval is written as the tag of its key, and taking it away is "0" whatever else it is given', () => {
+  const TAG = 'c'.repeat(16);
+  assert.equal(P.peekArmedValue(TAG), '1:' + TAG);
+  assert.equal(P.peekArmedValue(''), '0');
+  for (const notATag of [undefined, null, 1, true, 'yes', 'true', {}, '1:' + TAG, 'C'.repeat(16), 'c'.repeat(15), 'c'.repeat(64), TAG + '\n']) {
+    assert.equal(P.peekArmedValue(notATag), '0', `${String(notATag)} would keep an approval`);
+  }
+  // what is written reads back as the same decision: the app says "kept" only when the read-back agrees
+  for (const tag of [TAG, '']) assert.equal(P.readPeekArmedTag(P.peekArmedValue(tag)), tag);
+});
+
+test('a key tag is 16 lowercase hex digits, and nothing else', () => {
+  assert.equal(P.isKeyTag('0123456789abcdef'), true);
+  for (const junk of ['', 'c'.repeat(15), 'c'.repeat(17), 'c'.repeat(64), 'C'.repeat(16), 'g'.repeat(16), ' ' + 'c'.repeat(15), null, undefined, 1, {}]) {
+    assert.equal(P.isKeyTag(junk), false, `${String(junk)} is read as a key tag`);
+  }
+});
+
 test('keep-until: the clip\'s keep period from its creation stamp, and nothing for junk', () => {
   assert.equal(P.peekKeepUntil(T0), T0 + P.PEEK_KEEP_MS);
   assert.equal(P.peekKeepUntil(NaN), null);
@@ -259,4 +290,115 @@ test('the end reasons are ONE list: the pure rules, the activity log\'s sentence
     assert.equal(L.readStatus({ v: 1, at: T0, peekWhy: r }).peekWhy, r, 'a status carries every reason');
   }
   assert.equal(L.peekEndText('nonsense'), L.PEEK_END_TEXT.error, 'an unknown reason is the generic one, never a blank');
+});
+
+/* ---------------- the clip's mark and the parent's wait (docs/REMOTE_CONTROL.md §14.2) ---------------- */
+
+const sessionAt = (i) => 's' + i.toString(36).padStart(19, '0');
+
+test('the mark\'s name is one the database rules admit as it is (8 to 40 characters of [a-z][0-9a-z]+), and it is none of the peek\'s other names', () => {
+  assert.match(P.PEEK_CLIP, /^[a-z][0-9a-z]+$/);
+  assert.ok(P.PEEK_CLIP.length >= 8 && P.PEEK_CLIP.length <= 40);
+  assert.ok(![P.PEEK_OFFER, P.PEEK_ANSWER].includes(P.PEEK_CLIP));
+});
+
+test('the wait\'s numbers: 15 minutes of live time, looked at every 5 seconds, saved every 30, at most five kept, and one look counts for at most two looks', () => {
+  assert.equal(P.PEEK_WAIT_MS, 15 * 60 * 1000);
+  assert.equal(P.PEEK_WAIT_POLL_MS, 5 * 1000);
+  assert.equal(P.PEEK_WAIT_SAVE_MS, 30 * 1000);
+  assert.equal(P.PEEK_WAIT_MAX, 5);
+  assert.equal(P.PEEK_WAIT_MAX_STEP_MS, 2 * P.PEEK_WAIT_POLL_MS);
+  assert.equal(P.PEEK_WAIT_PREF, 'remote.peek.wait');
+});
+
+test('the mark round-trips: the tablet writes exactly what the phone reads, and anything else reads as no mark', () => {
+  assert.deepEqual(P.peekClipMark('ready'), { type: 'clip', state: 'ready' });
+  assert.deepEqual(P.peekClipMark('failed'), { type: 'clip', state: 'failed' });
+  assert.deepEqual(P.peekClipMark('anything else'), { type: 'clip', state: 'failed' }, 'a clip not known to be in Drive is never announced as ready');
+  assert.equal(P.readPeekClipMark(P.peekClipMark('ready')), 'ready');
+  assert.equal(P.readPeekClipMark(P.peekClipMark('failed')), 'failed');
+  for (const junk of [undefined, null, 0, '', 'ready', [], {}, { type: 'clip' }, { type: 'offer', state: 'ready' }, { type: 'clip', state: 'done' }, { type: 'clip', state: 'READY' }]) {
+    assert.equal(P.readPeekClipMark(junk), '', `junk reads as no mark: ${JSON.stringify(junk)}`);
+  }
+});
+
+test('the verdict: a mark decides at once; expiry needs the wait\'s own 15 minutes AND a read that found no mark; a read that failed says nothing', () => {
+  assert.equal(P.peekWaitVerdict({ mark: P.peekClipMark('ready'), read: true, spent: 0 }), 'ready', 'a mark decides at once, whatever the time');
+  assert.equal(P.peekWaitVerdict({ mark: P.peekClipMark('failed'), read: true, spent: 0 }), 'failed');
+  assert.equal(P.peekWaitVerdict({ mark: undefined, read: true, spent: P.PEEK_WAIT_MS - 1 }), 'wait', 'one millisecond short of the wait is still waiting');
+  assert.equal(P.peekWaitVerdict({ mark: undefined, read: true, spent: P.PEEK_WAIT_MS }), 'expired');
+  assert.equal(P.peekWaitVerdict({ mark: undefined, read: false, spent: 10 * P.PEEK_WAIT_MS }), 'wait', 'a read that failed says nothing about the clip');
+  assert.equal(P.peekWaitVerdict({ mark: 'junk', read: true, spent: P.PEEK_WAIT_MS }), 'expired', 'junk in the mailbox is no mark');
+  assert.equal(P.peekWaitVerdict({ mark: undefined, read: true, spent: NaN }), 'wait', 'a time that is not a number expires nothing');
+  assert.equal(P.peekWaitVerdict(), 'wait');
+});
+
+test('the stored waits are read back whole or not at all: junk is dropped, a session counts once, and only the newest five are kept', () => {
+  const stored = JSON.stringify([
+    { session: sessionAt(1), spent: 1000 }, { session: 'nope', spent: 1 }, { session: sessionAt(2), spent: -5 },
+    { session: sessionAt(2), spent: 7 }, null, { session: sessionAt(3) }, { session: sessionAt(1), spent: 9 }
+  ]);
+  assert.deepEqual(P.readPeekWaits(stored), [{ session: sessionAt(1), spent: 1000 }, { session: sessionAt(2), spent: 7 }]);
+  const many = Array.from({ length: P.PEEK_WAIT_MAX + 3 }, (_, i) => ({ session: sessionAt(i + 1), spent: i }));
+  const kept = P.readPeekWaits(many);
+  assert.equal(kept.length, P.PEEK_WAIT_MAX);
+  assert.deepEqual(kept.map((w) => w.session), many.slice(-P.PEEK_WAIT_MAX).map((w) => w.session), 'the newest are kept, in order');
+  for (const junk of [undefined, null, '', 'not json', '{"a":1}', 42, {}, '[1,2,3]', '[null]']) {
+    assert.deepEqual(P.readPeekWaits(junk), [], `junk reads as no waits: ${JSON.stringify(junk)}`);
+  }
+});
+
+test('the waits are stored as they are read: whole milliseconds, and a list that reads back to the same waits', () => {
+  const waits = [{ session: sessionAt(4), spent: 1234.6 }, { session: sessionAt(5), spent: 0 }];
+  assert.equal(P.peekWaitsText(waits), JSON.stringify([{ session: sessionAt(4), spent: 1235 }, { session: sessionAt(5), spent: 0 }]));
+  assert.deepEqual(P.readPeekWaits(P.peekWaitsText(waits)), [{ session: sessionAt(4), spent: 1235 }, { session: sessionAt(5), spent: 0 }]);
+});
+
+test('the parent\'s words for a clip\'s wait: the entry line is the tablet\'s own words, every outcome has its line, and a name that is not one has none', () => {
+  assert.equal(L.peekWaitText('waiting'), 'הטאבלט נכנס להצצה. הסרטון יהיה מוכן בעוד מספר דקות.');
+  assert.equal(L.peekWaitText('ready'), 'ההצצה מוכנה. אפשר לראות אותה ברשימה למטה.');
+  assert.equal(L.peekWaitText('failed'), 'ההצצה לא נשמרה. אפשר לנסות שוב.');
+  assert.match(L.peekWaitText('expired'), new RegExp(`${P.PEEK_WAIT_MS / 60000} דקות`), 'the expiry line names the wait the code uses');
+  for (const junk of ['', 'toString', '__proto__', 'x', undefined]) assert.equal(L.peekWaitText(junk), '', `no line for ${String(junk)}`);
+});
+
+test('the bubble says an OUTCOME in one line, and the wait itself has none', () => {
+  assert.equal(L.peekBubbleText('waiting'), '', 'the wait is the live box\'s line, not the bubble\'s');
+  assert.equal(L.peekBubbleText('ready'), 'ההצצה מוכנה — אפשר לצפות בה ברשימה');
+  assert.equal(L.peekBubbleText('failed'), 'ההצצה לא נשמרה — אפשר לנסות שוב');
+  assert.match(L.peekBubbleText('expired'), new RegExp(`${P.PEEK_WAIT_MS / 60000} דקות`));
+  for (const junk of ['toString', '__proto__', undefined]) assert.equal(L.peekBubbleText(junk), '', `no bubble for ${String(junk)}`);
+});
+
+test('the notes\' constants: three notes on the screen and across a restart, the three outcomes a note may keep, and one device preference', () => {
+  assert.equal(P.PEEK_NOTE_MAX, 3);
+  assert.equal(P.PEEK_NOTE_PREF, 'remote.peek.notes');
+  assert.deepEqual([...P.PEEK_NOTE_KINDS], ['ready', 'failed', 'expired']);
+  assert.ok(Object.isFrozen(P.PEEK_NOTE_KINDS));
+});
+
+test('every outcome a note may keep has its wording, and the wait\'s own line is never a note', () => {
+  for (const kind of P.PEEK_NOTE_KINDS) assert.notEqual(L.peekBubbleText(kind), '', kind);
+  assert.equal(P.PEEK_NOTE_KINDS.includes('waiting'), false);
+});
+
+test('the stored notes read back in their order, keeping only the outcomes the note names and the newest three', () => {
+  assert.deepEqual(P.readPeekNotes('["ready","waiting","failed",null,"expired","ready"]'), ['failed', 'expired', 'ready']);
+  assert.deepEqual(P.readPeekNotes(['failed']), ['failed'], 'a list already parsed reads the same');
+  assert.deepEqual(P.readPeekNotes('["expired","ready"]'), ['expired', 'ready']);
+});
+
+test('junk reads as no notes, and never as a prototype name', () => {
+  for (const junk of [null, undefined, '', 'not json', '[', '{}', '"ready"', '7', 'null', {}, 7, '["__proto__","constructor","toString"]']) {
+    assert.deepEqual(P.readPeekNotes(junk), [], String(junk));
+  }
+});
+
+test('the notes are stored as they are read: the same kinds, oldest first, the newest three; and what is written is read back', () => {
+  assert.equal(P.peekNotesText(['ready', 'waiting', 'failed', 'expired', 'ready']), '["failed","expired","ready"]');
+  assert.equal(P.peekNotesText([]), '[]', 'a tap stores the empty list');
+  assert.equal(P.peekNotesText(undefined), '[]');
+  for (const kind of P.PEEK_NOTE_KINDS) assert.deepEqual(P.readPeekNotes(P.peekNotesText([kind])), [kind]);
+  const list = ['expired', 'ready', 'failed'];
+  assert.deepEqual(P.readPeekNotes(P.peekNotesText(list)), list);
 });

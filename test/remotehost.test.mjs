@@ -52,7 +52,7 @@ const pubLooks = (fid) => db.log.filter((e) => e.method === 'GET' && e.path.ends
 
 const host = await import('../www/js/remotehost.js');
 const { getSetting, putAllSettings, getAllSettingsStrict, ACCOUNT } = await import('../www/js/settings.js');
-const { isFamilyKey, deriveFamily, newFamilyKey, keyOwnerBinding } = await import('../www/js/remotecrypto.js');
+const { isFamilyKey, deriveFamily, newFamilyKey, keyOwnerBinding, keyTag } = await import('../www/js/remotecrypto.js');
 // the Drive permission id of the account this device is signed into (app.js hands it over as accountId)
 const ACCOUNT_ID = 'permission-id-of-the-family-account';
 // the account cannot be NAMED for the next N reads (a token that is not there yet, no network), then it is named again.
@@ -66,6 +66,8 @@ const calls = { pull: 0, push: 0 };
 let backup = { on: true, ok: true };
 let pushOk = true;
 const changes = [];
+// counts what the approval is told: the family key MAY have changed (a settings write landed). peek.js checks its approval then.
+let keyNotes = 0;
 host.configureRemote({
   pullBackup: async () => { calls.pull += 1; return backup; },
   pushBackup: async () => { calls.push += 1; return pushOk; },
@@ -73,7 +75,8 @@ host.configureRemote({
   appStatus: async () => ({ view: 'home' }),
   runCommand: async () => ({ ok: true }),
   applyWant: async () => ({ ok: true }),
-  onChange: (kind) => { changes.push(kind); }
+  onChange: (kind) => { changes.push(kind); },
+  familyKeyMaybeChanged: () => { keyNotes += 1; }
 });
 
 const heldKey = () => getSetting(ACCOUNT, host.KEY_SETTING, '');
@@ -162,7 +165,8 @@ test('enable: a key is NEVER minted without a backup that was read — and never
     appStatus: async () => ({ view: 'home' }),
     runCommand: async () => ({ ok: true }),
     applyWant: async () => ({ ok: true }),
-    onChange: (kind) => { changes.push(kind); }
+    onChange: (kind) => { changes.push(kind); },
+    familyKeyMaybeChanged: () => { keyNotes += 1; }
   });
 
   // THE STORE CANNOT BE READ. "Is there a key already?" has no answer — and no answer is
@@ -374,4 +378,65 @@ test('switch off: the key is removed for the whole family, and this device leave
   await sleep(80);
   assert.equal(db.log.length, requests, 'a device with the feature off still talks to the database');
   await host.remoteWatch(false);
+});
+
+test('the family key\'s tag: nothing while remote control is off, the tag of the key itself while it is on, and a store that cannot be read REJECTS', async () => {
+  // the switch-off test before this one left the family without a key: its tag is nothing
+  assert.equal(await heldKey(), '', 'the test before left a key behind');
+  assert.equal(await host.familyKeyTag(), '', 'a switched-off family has a key tag');
+  // on: the tag names the key, and is not the key
+  const on = await host.enableRemote();
+  assert.equal(on.ok, true, 'the family could not be switched on: ' + on.reason);
+  const key = await heldKey();
+  const tag = await host.familyKeyTag();
+  assert.match(tag, /^[0-9a-f]{16}$/, 'the tag is not 16 lowercase hex digits');
+  assert.equal(tag, await keyTag(key), 'the approval would be checked against the tag of another key');
+  assert.notEqual(tag, key, 'the tag is the key itself');
+  // a store that cannot be read REJECTS: an approval is never judged against "no key"
+  failReads = true;
+  try {
+    await assert.rejects(host.familyKeyTag(), /bridge gone/, 'an unreadable store was answered as "no key"');
+  } finally {
+    failReads = false;
+  }
+});
+
+test('a family key that may have changed is told to the approval, and its tag follows: a reset, a key that arrives with a settings write, and a switch-off', async () => {
+  const oldTag = await host.familyKeyTag();
+  const beforeReset = keyNotes;
+  const reset = await host.rotateRemoteKey();
+  assert.equal(reset.ok, true, 'the reset was refused: ' + reset.reason);
+  await until(() => keyNotes > beforeReset, 'the approval is told of the reset');
+  const resetTag = await host.familyKeyTag();
+  assert.match(resetTag, /^[0-9a-f]{16}$/, 'the reset tag is not 16 lowercase hex digits');
+  assert.notEqual(resetTag, oldTag, 'the reset did not change the tag: the approval for the old key would hold');
+  assert.equal(resetTag, await keyTag(await heldKey()), 'the tag is not the tag of the key the reset stored');
+
+  // a key that ARRIVES with a settings write (another device of this account rotated it, and its document is applied here)
+  const beforeArrive = keyNotes;
+  const peer = newFamilyKey();
+  const doc = await getAllSettingsStrict();
+  doc.account[host.KEY_SETTING] = { v: peer, at: doc.account[host.KEY_SETTING].at + 1000 };
+  doc.account[host.OWNER_SETTING] = {
+    v: await keyOwnerBinding(ACCOUNT_ID, peer),
+    at: ((doc.account[host.OWNER_SETTING] || {}).at || 0) + 1000
+  };
+  await putAllSettings(doc);
+  await until(() => keyNotes > beforeArrive, 'the approval is told of a key that arrived with a write');
+  assert.equal(await host.familyKeyTag(), await keyTag(peer), 'the approval would be checked against a key this device no longer holds');
+
+  // a switch-off: the key is removed, so its tag is nothing, and the approval is told
+  const beforeOff = keyNotes;
+  assert.deepEqual(await host.disableRemote(), { ok: true, pushed: true });
+  await until(() => keyNotes > beforeOff, 'the approval is told of the switch-off');
+  assert.equal(await host.familyKeyTag(), '', 'a switched-off family still has a key tag');
+});
+
+test('a burst of settings writes is told to the approval ONCE, not once per write: the listener waits 50 ms and tells it once', async () => {
+  const doc = await getAllSettingsStrict();
+  const before = keyNotes;
+  await Promise.all([1, 2, 3, 4, 5].map(() => putAllSettings(doc)));
+  await until(() => keyNotes > before, 'the approval is told of the burst');
+  await sleep(120);
+  assert.ok(keyNotes - before <= 2, `a burst of five writes was told ${keyNotes - before} times`);
 });

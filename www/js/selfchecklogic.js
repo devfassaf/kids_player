@@ -7,9 +7,7 @@
 // every line is a label of this file plus a code from a fixed table, or a version or a percentage that
 // passed its own check. A token, a key or an address cannot be written into it.
 //
-// The press runs the 'device' and 'links' groups and never a sound or a wake. Neither group is free of effect: the
-// device status read applies the parent's volume limits, and the links check spends one YouTube unit (REMOTE_CONTROL.md
-// §10.1). The 'sound' group (a test ring, a wake of the device itself) is run only by its own buttons, one at a time.
+// The press runs the 'device' and 'links' groups and never a sound or a wake. The links check is not free of effect: it spends one YouTube unit (REMOTE_CONTROL.md §10.1), and the device group only reads the tablet. The 'sound' group (a test ring, a wake of the device itself) is run only by its own buttons, one at a time.
 
 import { diagnoseLine } from './remotelogic.js';
 
@@ -27,8 +25,7 @@ export const SELF_CHECK_GROUPS = Object.freeze([
 
 /**
  * The groups the press runs by itself: no sound and no wake. The name is kept from v1.3.2 (tests pin it), but the
- * 'device' group is not write-free: its status read enforces the parent's volume ceiling (REMOTE_CONTROL.md §10.1),
- * and the 'links' group spends one YouTube quota unit. The sound group is never among them.
+ * 'links' group spends one YouTube quota unit (REMOTE_CONTROL.md §10.1); the 'device' group only reads. The sound group is never among them.
  */
 export const READ_ONLY_GROUPS = Object.freeze(['device', 'links']);
 
@@ -140,8 +137,13 @@ export function judgeRing(started) {
   return started === true ? judged('ok', 'played') : judged('fail', 'nosound');
 }
 
-/** The relay's answer to the self-wake, by its code (wakeclient.sendWake). Every code has its own line. */
+/**
+ * The relay's answer to the self-wake, by its code (wakeclient.sendWake). Every code has its own line. 'unset' is not a
+ * relay's answer: the probe says it when this device holds no relay address or secret, so no wake was sent. That is a
+ * check that did not run (a skip), never a failed wake; the relay's own row already warns that it is not set up.
+ */
 const WAKE_JUDGE = Object.freeze({
+  unset: ['skip', 'unset'],
   ok: ['ok', 'sent'],
   plain: ['ok', 'sent'],
   unavailable: ['fail', 'relay'],
@@ -312,7 +314,8 @@ const PHRASE = Object.freeze({
   'ring|fail|nosound': 'הצליל לא הופעל — אין מערכת שמע זמינה',
   'ring|skip|busy': 'צליל שיחה מצלצל עכשיו — הבדיקה לא רצה, כדי לא להשתיק אותו',
   'wake|ok|sent': 'נשלחה, האם הופיעה התראה?',
-  'wake|fail|relay': 'הממסר לא ענה או לא מוגדר',
+  'wake|skip|unset': 'לא נבדקה — ממסר ההשכמה לא מוגדר במכשיר הזה',
+  'wake|fail|relay': 'הממסר לא ענה, או שההתקנה שלו לא הושלמה',
   'wake|fail|auth': 'קוד ההשכמה לא תואם לממסר',
   'wake|warn|rate': 'נשלחו יותר מדי השכמות — לחכות דקה',
   'wake|fail|fcm': 'Google לא שלחה את ההשכמה',

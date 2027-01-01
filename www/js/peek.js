@@ -4,7 +4,9 @@
 // peek is the single exception the parent and the family approved, and it has four walls, each
 // in code here and each pinned by test/peek.test.mjs and test/remote-wiring.test.mjs:
 //   1. it starts ONLY on a tablet the parent armed on THAT device (behind the parent code, and
-//      forgotten when the app restarts), while the app is the one on the screen, with the
+//      kept in that device's own preferences until the parent takes it away — a restart of the
+//      app does not undo it, and switching remote control off or replacing the family key takes
+//      it away), while the app is the one on the screen, with the
 //      camera and the microphone already granted and nothing covering the indication
 //      (peeklogic.judgePeek — the order of its refusals is the answer the parent reads);
 //   2. the indication is on for EXACTLY as long as anything is captured: a red banner across
@@ -34,7 +36,7 @@
 
 import {
   PEEK_MAX_MS, PEEK_CHIME_EVERY_MS, PEEK_ANSWER_WAIT_MS, PEEK_GATHER_MAX_MS, PEEK_OFFER, PEEK_ANSWER, PEEK_POLL_MS,
-  judgePeek, indicatorPlan, clipFileName, isPeekSession, newPeekSession
+  judgePeek, indicatorPlan, clipFileName, isPeekSession, newPeekSession, PEEK_CLIP, peekClipMark
 } from './peeklogic.js';
 import { CALL_STATS_MS, startQuality, nextQuality, readSample, mergeSamples, senderPlanOf, featureBubble, pictureMode } from './callquality.js';
 import { CALL_LOOK_DEFAULT, lookOf, filterCss, drawAvatar, drawTint, drawOverlay } from './callfx.js';
@@ -156,6 +158,12 @@ function makeEnv(deps) {
     // EVERY peek as "in-call" in the app. Fail-closed, as covered is
     callActive: deps.callActive || (async () => true),
     permitted: deps.permitted || (async () => false),
+    // the approval kept on THIS device (peeklogic.PEEK_ARMED_PREF): the tag of the family key it was given under, read once at
+    // boot and written on every change; keyTag() is the tag of the key on this device NOW. Left out, the approval reads as NOT
+    // armed, nothing is kept, and no key ever matches — no approval is guessed, and none is kept without a store.
+    loadArmed: deps.loadArmed || (async () => ''),
+    saveArmed: deps.saveArmed || (async () => false),
+    keyTag: deps.keyTag || (async () => ''),
     requestPermission: deps.requestPermission || (() => askForGrants(deps.readGrants)),
     audit: deps.audit || (() => {}),
     sigPut: deps.sigPut || (async () => ({ ok: false, error: 'unwired' })),
@@ -179,6 +187,8 @@ function makeEnv(deps) {
     attach: deps.attach || (() => {}),
     send: deps.send || (async () => ({ ok: false, error: 'unwired' })),
     awaitAck: deps.awaitAck || (async () => null),
+    // the parent's phone is told that the tablet accepted a peek (peekwait.js starts the wait for its clip). Absent = nothing is told
+    accepted: deps.accepted || (() => {}),
     onState: deps.onState || (() => {})
   };
 }
@@ -207,7 +217,7 @@ const sleep = (env, ms) => new Promise((resolve) => { env.setTimer(resolve, ms);
 
 /**
  * @param deps  supported() · foreground() · covered() · permitted() · requestPermission()
- *              · audit(entry) · sigPut / sigGet / sigRemove (the engine's signalling)
+ *              · loadArmed() · saveArmed(on) · audit(entry) · sigPut / sigGet / sigRemove (the engine's signalling)
  *              · clipSeal(bytes, name) · uploadClip(sealed, name) · random(n) · now()
  *              · setTimer / clearTimer · getUserMedia(c) · Recorder · isTypeSupported(m)
  *              · PeerConnection · doc · AudioCtx
@@ -215,14 +225,35 @@ const sleep = (env, ms) => new Promise((resolve) => { env.setTimer(resolve, ms);
  */
 export function createPeekCapture(deps = {}) {
   const env = makeEnv(deps);
-  let armed = false;
+  let armedTag = ''; // the tag of the family key the approval was given under; '' = not armed (see armedKnown)
   /** The running peek, or null: { session, from, startedAt, stopping, reason, chunks, mime,
    *  recorder, stream, pc, timers: { max, tick, chime } }. */
   let cap = null;
   let lastWhy = null;
   let audio = null;
 
-  const state = () => (cap ? 'capturing' : (armed ? 'armed' : 'off'));
+  // THE APPROVAL KEPT ON THIS DEVICE belongs to ONE family key: what is kept is that key's tag (peeklogic.PEEK_ARMED_PREF,
+  // through deps.loadArmed), and it holds only while the key on this device still has that tag. It is read ONCE, here, and
+  // every entry point waits for that read before it judges or changes anything: until it answers nothing is armed (a start
+  // that comes first is refused, never granted), and a late answer can never undo a switch the parent has just taken away.
+  // A tag that is no longer the key's — switched off or replaced while the app was closed — is taken off the store here.
+  // A key that cannot be read is "not armed" and nothing is written: unknown is never taken for "switched off" (fail closed).
+  const armedKnown = (async () => {
+    const stored = await safeCall(() => env.loadArmed(), '');
+    if (stored === '') return; // nothing is kept: nothing to check, and the family key is not read at all
+    let now = null;
+    try { now = await env.keyTag(); } catch { return; }
+    if (typeof now !== 'string') return;
+    if (stored === now) { armedTag = now; publish(); return; }
+    await safeCall(() => env.saveArmed(''), false); // the stored tag is not this device's key's: taken off the store
+  })();
+
+  /** The tag of the family key on this device NOW, or '' when there is none or it cannot be read: no approval is judged on that. */
+  async function keyTagNow() {
+    try { const t = await env.keyTag(); return typeof t === 'string' ? t : ''; } catch { return ''; }
+  }
+
+  const state = () => (cap ? 'capturing' : (armedTag !== '' ? 'armed' : 'off'));
   const lastReason = () => lastWhy;
 
   /** The page hears the tablet's state each time it changes (the status the phone reads). A listener
@@ -371,6 +402,13 @@ export function createPeekCapture(deps = {}) {
     }
   }
 
+  /** The outcome the parent's phone waits for: 'ready' once the clip is in Drive, 'failed' when it could not be saved. It is written
+   *  UNLISTED (sigPut's opts.journal): the phone removes it when it reads it, and this device's start-up sweep must never take it
+   *  first — a phone that was away would then be told the clip never arrived. Never throws. */
+  async function markClip(c, state) {
+    await safeCall(() => env.sigPut(c.session, PEEK_CLIP, peekClipMark(state), { journal: false }), { ok: false });
+  }
+
   /** Seal the clip under its file name and put it in the family's Drive. Never throws, and the
    *  only word it leaves is in the activity log, and only when it failed. */
   async function saveClip(c, blob) {
@@ -380,10 +418,11 @@ export function createPeekCapture(deps = {}) {
     try {
       const bytes = new Uint8Array(await blob.arrayBuffer());
       const sealed = await env.clipSeal(bytes, name);
-      if (!sealed) { failed(); return; }
+      if (!sealed) { failed(); await markClip(c, 'failed'); return; }
       const r = await env.uploadClip(sealed, name);
-      if (!r || r.ok !== true) failed();
-    } catch { failed(); } finally { holdFor(-1); }
+      if (!r || r.ok !== true) { failed(); await markClip(c, 'failed'); return; }
+      await markClip(c, 'ready');
+    } catch { failed(); await markClip(c, 'failed'); } finally { holdFor(-1); }
   }
 
   /** The tablet's half of the live view: wait for the phone's offer for THIS session, answer
@@ -439,7 +478,8 @@ export function createPeekCapture(deps = {}) {
     publish();
     hideBanner();
     env.audit({ at: env.now(), dir: 'in', t: 'peek', from: c.from, ok: true, code: 'ended:' + reason });
-    if (blob && blob.size > 0) saveClip(c, blob); // not awaited: the upload has its own bounds
+    if (blob) saveClip(c, blob); // not awaited: the upload has its own bounds; a Blob here is never empty (the chunks are > 0 bytes)
+    else markClip(c, 'failed');                    // nothing was recorded: the parent's phone is told, not left waiting
     return { ok: true, code: 'ok' };
   }
 
@@ -448,25 +488,48 @@ export function createPeekCapture(deps = {}) {
     return finish(cap, reason);
   }
 
-  /** Arm the peek on THIS device: asks the camera and the microphone once, then holds. */
+  /** Arm the peek on THIS device: asks the camera and the microphone once, keeps the approval — for the family key that is
+   *  on this device when the parent presses it — in the device's own preferences, then holds. No key on this device, or a
+   *  key that changed while the dialogs were up, is no approval: nothing is kept. An approval the store refuses is no
+   *  approval: nothing is armed. */
   async function arm() {
     if (!(await safeCall(() => env.supported(), false))) return { ok: false, code: 'native' };
-    if (armed) return { ok: true, code: 'armed' };
+    await armedKnown;
+    if (armedTag !== '') return { ok: true, code: 'armed' };
+    const tag = await keyTagNow();
+    if (tag === '') return { ok: false, code: 'nokey' };
     unlockChime();
     let p = null;
     try { p = await env.requestPermission(); } catch { p = null; }
     if (!p || p.camera !== true || p.microphone !== true) return { ok: false, code: 'denied' };
-    armed = true;
+    if ((await keyTagNow()) !== tag) return { ok: false, code: 'nokey' };
+    if ((await safeCall(() => env.saveArmed(tag), false)) !== true) return { ok: false, code: 'unsaved' };
+    armedTag = tag;
     publish();
     return { ok: true, code: 'armed' };
   }
 
-  /** Take the arming away: a running peek ends first ('disarmed'). */
+  /** Take the approval away: a running peek ends first ('disarmed'), then the taking away is kept. A store that
+   *  refuses it says so — this run is off either way, but the approval still kept would hold after a restart. */
   async function disarm() {
-    armed = false;
+    await armedKnown;
+    armedTag = '';
     if (cap) await finish(cap, 'disarmed');
+    const kept = (await safeCall(() => env.saveArmed(''), false)) === true;
     publish();
-    return { ok: true, code: 'ok' };
+    return kept ? { ok: true, code: 'ok' } : { ok: false, code: 'unsaved-off' };
+  }
+
+  /** The family key on this device may have changed — switched off, replaced, or brought by a pull — or cannot be read now.
+   *  app.js calls this on every settings write, and startPeek calls it before a start is judged. An approval for a key that
+   *  is no longer the one here is taken away as a taking away: a running peek ends 'disarmed'. Not armed: nothing to check,
+   *  and no key is read. → whether the approval was taken away. */
+  async function recheck() {
+    await armedKnown;
+    if (armedTag === '') return false;
+    if ((await keyTagNow()) === armedTag) return false;
+    await disarm();
+    return true;
   }
 
   /** The app left the screen (background, screen off, picture-in-picture): the peek ends. */
@@ -486,10 +549,12 @@ export function createPeekCapture(deps = {}) {
    */
   async function startPeek(session, from = null) {
     if (!isPeekSession(session)) return { ok: false, code: 'bad' };
+    await armedKnown; // the approval kept on this device is read before a start is judged: a start that came first waits
+    await recheck(); // ...and it is still for the family key that is on this device NOW, not the one seen at the last settings write
     const verdict = judgePeek({
       action: 'start',
       supported: (await safeCall(() => env.supported(), false)) === true,
-      armed,
+      armed: armedTag !== '',
       foreground: (await safeCall(() => env.foreground(), false)) === true,
       capturing: cap !== null,
       covered: (await safeCall(() => env.covered(), true)) !== false,
@@ -563,7 +628,7 @@ export function createPeekCapture(deps = {}) {
     return r;
   }
 
-  return { state, lastReason, arm, disarm, start, stop, onBackground, onCovered, unlockChime: () => unlockChime() };
+  return { state, lastReason, arm, disarm, recheck, start, stop, onBackground, onCovered, unlockChime: () => unlockChime() };
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -668,6 +733,9 @@ export function createPeekViewer(deps = {}) {
     const ack = await safeCall(() => env.awaitAck(sent.cmdId, PEEK_ACK_WAIT_MS), null);
     if (!ack) { dropLink(l); setPhase('refused', 'no-ack'); return { ok: false, code: 'no-ack' }; }
     if (ack.ok !== true) { dropLink(l); setPhase('refused', ack.code || 'error'); return { ok: false, code: ack.code || 'error' }; }
+    // The tablet is capturing from here on: the parent's wait for the clip begins — and it begins even when a stop was said
+    // while the acknowledgement was on its way, because the tablet ends this peek itself and its clip is still to come.
+    try { env.accepted(sid, tabletId); } catch { /* a listener must not break the exchange */ }
     if (l.stopped) return { ok: false, code: 'ended' };
     void negotiate(l);
     return { ok: true, code: 'ok', session: sid };

@@ -30,7 +30,7 @@ import {
   enableResultText, rotateResultText, disableResultText, urlResultText, localHeldText,
   auditLine, sendErrorText, minutesToMs, cardLeaves, deviceRowOrder, deviceAutoOpen, deviceRowState,
   siteLockSupported, pageLockSupported, SITE_ID_RE,
-  peekOffer, peekPhaseText, peekArmText, peekSelfText, peekRefusalText, peekClipLine, peekClipErrorText,
+  peekOffer, peekPhaseText, peekArmText, peekSelfText, peekRefusalText, peekClipLine, peekClipErrorText, peekWaitText,
   locateSupported, screenSupported, fxSwitchView, wantPending
 } from '../remotelogic.js';
 import { mediaSendRefusal, mediaErrorText, mediaChosenText, mediaKeptAfterSend } from '../medialogic.js';
@@ -72,7 +72,7 @@ const RECONNECTING = 'מתחבר מחדש…';
 const PICK_DEVICE = 'בחרו מכשיר מהרשימה כדי לשלוט בו.';
 const RECORDING_WAITS = '📎 הקלטה ממתינה';
 const OFFLINE_HINT = 'המכשיר לא מחובר עכשיו. פקודה רגעית (השהיה, הודעה, צלצול) לא תגיע אליו; '
-  + 'נעילה או הגבלת עוצמה יחולו כשהאפליקציה תיפתח בו — אם הן עדיין בתוקף.';
+  + 'נעילה או עמעום מסך יחולו כשהאפליקציה תיפתח בו — אם הם עדיין בתוקף.';
 
 /* ---------------- location, device admin, wake (v1.3.0): the pure parts of this tab ---------------- */
 
@@ -262,7 +262,7 @@ async function sendCmd(c, type, value) {
   return !!c.lastCmd;
 }
 
-/** A desired state (lock, containment, volume ceiling, dimming). */
+/** A desired state (lock, containment, dimming). */
 async function sendWant(c, name, value) {
   c.wantErr[name] = null;
   const e = await remote();
@@ -450,23 +450,10 @@ function volumeSection(c) {
   // 33%…), and a coarser step would snap that to another number — pressing "set" without
   // touching the slider would then walk the volume down a notch
   w.vol = slider('עוצמה', { step: 1 });
-  w.volMax = slider('תקרה', { value: 100 });
-  w.keys = checkRow('לנעול גם את כפתורי העוצמה שבמכשיר');
-  w.volmaxFb = msgLine();
   return section('🔊 עוצמת שמע', [
     w.vol.wrap,
     h('div', { class: 'row-btns' }, [cmdBtn(c, 'volume', 'קביעת העוצמה', () => ({ pct: Number(w.vol.input.value) }))]),
-    h('p', { class: 'hint rc-sub', text: 'תקרה: המכשיר לא יעלה מעל העוצמה הזאת — גם לא מהכפתורים שלו. היא נשארת עד שמבטלים אותה, כאן או במסך ההורים של המכשיר.' }),
-    w.volMax.wrap, w.keys.wrap,
-    h('div', { class: 'row-btns' }, [
-      wantBtn(c, 'volmax', 'קביעת התקרה', () => ({ max: Number(w.volMax.input.value), lockKeys: w.keys.input.checked }), { act: 'volmax-set' }),
-      wantBtn(c, 'volmax', 'ביטול ההגבלה', () => {
-        w.volMax.set(100);
-        w.keys.input.checked = false;
-        return { max: 100, lockKeys: false };
-      }, { act: 'volmax-clear' })
-    ]),
-    w.volmaxFb
+    h('p', { class: 'hint rc-sub', text: 'קביעה חד-פעמית: אחריה הילד יכול לשנות את העוצמה שוב בכפתורי העוצמה של המכשיר.' })
   ]);
 }
 
@@ -1089,13 +1076,15 @@ function hideFreshSecret() {
 function peekLiveBox() {
   els.peekWho = h('p', { class: 'hint rc-peek-who' });
   els.peekPhase = msgLine();
+  // the clip's wait: the entry line when the tablet accepts, then the outcome (peekwait.js)
+  els.peekClip = msgLine();
   els.peekVideo = h('video', { class: 'rc-peek-video hidden', autoplay: true, playsinline: true, 'aria-label': 'תצוגה חיה מהטאבלט' });
   els.peekStop = button('⏹ עצירת ההצצה', { cls: 'btn-danger', act: 'peek-stop' });
   els.peekStop.addEventListener('click', () => run(els.peekStop, async () => {
     if (deps.peek && deps.peek.viewer) await deps.peek.viewer.stop();
   }));
   els.peekLive = h('div', { class: 'rc-box hidden' }, [
-    h('h3', { class: 'rc-h', text: 'הצצה חיה' }), els.peekWho, els.peekVideo, els.peekPhase,
+    h('h3', { class: 'rc-h', text: 'הצצה חיה' }), els.peekWho, els.peekVideo, els.peekPhase, els.peekClip,
     h('div', { class: 'row-btns' }, [els.peekStop])
   ]);
   return els.peekLive;
@@ -1112,6 +1101,12 @@ function paintLive() {
   setText(els.peekWho, peekWho ? 'במכשיר: ' + peekWho : '');
   const why = typeof deps.peek.viewer.reason === 'function' ? deps.peek.viewer.reason() : null;
   setMsg(els.peekPhase, { text: peekPhaseText(phase, why), kind: phase === 'refused' ? 'err' : '' });
+  // the clip's wait (peekwait.js): the entry line, then its outcome; a clip that failed or never came is said as an error
+  const wait = typeof deps.peek.wait === 'function' ? deps.peek.wait() : null;
+  const waitKind = wait && typeof wait.kind === 'string' ? wait.kind : '';
+  const waitLine = peekWaitText(waitKind);
+  setMsg(els.peekClip, { text: waitLine, kind: waitKind === 'failed' || waitKind === 'expired' ? 'err' : '' });
+  showIf(els.peekClip, waitLine !== '');
   showIf(els.peekVideo, phase === 'live');
   showIf(els.peekStop, PEEK_RUNNING.includes(phase));
 }
@@ -1136,7 +1131,7 @@ function peekArmRow() {
   }));
   els.selfPeek = h('div', { class: 'rc-peek-arm hidden' }, [
     h('p', { class: 'hint', text: 'אישור ההצצה כאן מאפשר להורים להתחיל הצצה מהטלפון שלהם. המערכת תבקש הרשאה למצלמה ולמיקרופון, '
-      + 'ובכל הצצה הילד יראה הודעה על המסך ושמע צליל.' }),
+      + 'ובכל הצצה הילד יראה הודעה על המסך ושמע צליל. האישור נשמר במכשיר הזה: לא צריך לאשר אותו שוב אחרי הפעלה מחדש, עד שמכבים אותו כאן, או עד שמכבים את השליטה מרחוק או מחליפים את מפתח המשפחה.' }),
     els.selfPeekState,
     h('div', { class: 'row-btns' }, [els.selfPeekBtn])
   ]);
@@ -1451,7 +1446,6 @@ function updateCard(c, d, e, now) {
     }
   }
   setMsg(w.fb, fb);
-  setMsg(w.volmaxFb, wantLine(c, e, 'volmax'));
   setMsg(w.lockFb, wantLine(c, e, 'lock'));
   setMsg(w.containFb, wantLine(c, e, 'contain'));
   setMsg(w.dimFb, wantLine(c, e, 'dim'));
@@ -1463,8 +1457,6 @@ function updateCard(c, d, e, now) {
 
   if (stat) {
     w.vol.follow(stat.vol);
-    w.volMax.follow(stat.volMax);
-    w.keys.follow(stat.keys);
     w.dim.follow(stat.dim > 0 ? stat.dim : 100);
   }
   paintFolderLock(c);
@@ -1792,7 +1784,7 @@ function buildAdvanced() {
   const diag = h('details', { class: 'rc-sec' }, [
     h('summary', { text: '🔍 בדיקה עצמית' }),
     h('div', { class: 'rc-sec-body' }, [
-      h('p', { class: 'hint', text: 'הבדיקה בודקת את המכשיר, את החיבורים ואת מסד הנתונים האמיתי. "הרצת הבדיקה" לא משמיעה צליל ולא מעירה את המכשיר. היא כותבת למסד הנתונים רק בדיקה שנמחקת מיד, ומשתמשת במכסה אחת של YouTube. בדיקת המכשיר קוראת את מצבו ומחילה תוך כך את הגבלות העוצמה של ההורה, ולכן העוצמה עשויה לרדת או לחזור לרמה הנעולה.' }),
+      h('p', { class: 'hint', text: 'הבדיקה בודקת את המכשיר, את החיבורים ואת מסד הנתונים האמיתי. "הרצת הבדיקה" לא משמיעה צליל ולא מעירה את המכשיר. היא כותבת למסד הנתונים רק בדיקה שנמחקת מיד, ומשתמשת במכסה אחת של YouTube. בדיקת המכשיר קוראת את מצבו בלבד ולא משנה את העוצמה.' }),
       h('div', { class: 'row-btns' }, [diagBtn]),
       els.diagList,
       h('div', { class: 'rc-diag-sound' }, [
@@ -1922,7 +1914,7 @@ function buildSkeleton() {
 /**
  * Build the tab into `rootEl`. `d`:
  *   profiles() → [{ id, name, emoji }]        this device's profiles (ids are the family's)
- *   localRestrictions() → ['lock'|'volume'|'dim']   what a phone left on, on this device
+ *   localRestrictions() → ['lock'|'dim'|'fx'|'fx-unread']   what a phone left on, on this device
  *   localRelease()                             — release all of them (we are behind the code)
  *   media: { pick(source) → File | null        the file picker ('file') or the camera app ('camera')
  *            upload(file) → { ok, id, at } | { ok: false, error }   into the family's Drive
@@ -1944,7 +1936,8 @@ export function mountRemotePanel(rootEl, d) {
   buildSkeleton();
   // the viewer's picture goes into the live box, which belongs to this tab
   if (deps.peek && typeof deps.peek.bindPicture === 'function') deps.peek.bindPicture(setLivePicture);
-  return { show: showPanel, hide: hidePanel, refresh: schedulePaint };
+  // the clip list is read again on its own (a clip that has just come from the tablet is in it): the wait's ready bubble asks for this
+  return { show: showPanel, hide: hidePanel, refresh: schedulePaint, refreshClips: () => loadPeekClips().catch(() => { /* the list line says it could not be read */ }) };
 }
 
 /** The tab came on screen: hold the family view open and keep the clock texts moving. */
@@ -1990,7 +1983,7 @@ function hidePanel() {
   if (paintTimer !== null) { clearTimeout(paintTimer); paintTimer = null; }
   // The answer to a PRESS belongs to the visit it was pressed in: found again an hour
   // later, "pause — done ✓✓" reads as news. (What a standing request is doing — a lock, a
-  // ceiling — is state, not news: those lines are rebuilt from the engine on every paint.)
+  // dimming — is state, not news: those lines are rebuilt from the engine on every paint.)
   for (const c of cards.values()) { c.note = null; c.lastCmd = null; }
   setMsg(els.notice, null);
   setMsg(els.urlMsg, null);

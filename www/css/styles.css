@@ -1430,6 +1430,21 @@ html.pip .rc-countdown { display: none; }
 .toast-warn { background: #8a6d1f; }
 .toast-err { background: #a3323a; }
 
+/* The peek's sticky note (v1.4.x, docs/REMOTE_CONTROL.md §14.2): it stays until it is tapped, so unlike the toast it takes taps,
+   and it sits above the toast. */
+.peek-bubble {
+  position: fixed; z-index: 91;
+  inset-inline: 16px; bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  margin: 0 auto; max-width: 520px;
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 14px 18px; border: 0; border-radius: 16px;
+  background: #2d2a4a; color: #fff;
+  font: inherit; font-size: 16px; font-weight: 700; text-align: center;
+  box-shadow: 0 10px 30px rgba(45, 42, 74, 0.4);
+  cursor: pointer;
+}
+.peek-bubble-line { display: block; }
+
 /* v1.0.26: empty-list line for the parent's queue — reassuring, not an error */
 .list-empty {
   text-align: center; color: var(--muted);

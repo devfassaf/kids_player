@@ -9,11 +9,11 @@ import * as L from '../www/js/remotelogic.js';
 
 const isWant = (name) => Object.prototype.hasOwnProperty.call(L.WANTS, name);
 
-test('the silent verbs are exactly the device\'s own volume and screen, pinned by name', () => {
-  assert.deepEqual([...L.SILENT_VERBS], ['volume', 'screen', 'volmax', 'dim']);
+test('the silent verbs are exactly the device\'s own volume, screen and dimming, pinned by name', () => {
+  assert.deepEqual([...L.SILENT_VERBS], ['volume', 'screen', 'dim']);
   assert.equal(Object.isFrozen(L.SILENT_VERBS), true);
   assert.deepEqual(L.SILENT_VERBS.filter((v) => L.isCommandType(v)), ['volume', 'screen'], 'two commands');
-  assert.deepEqual(L.SILENT_VERBS.filter((v) => isWant(v)), ['volmax', 'dim'], 'two wants');
+  assert.deepEqual(L.SILENT_VERBS.filter((v) => isWant(v)), ['dim'], 'one want: the dimming');
 });
 
 test('every silent verb is a real command or a real want — a typo cannot leave a verb silent by accident', () => {
@@ -25,7 +25,7 @@ test('every silent verb is a real command or a real want — a typo cannot leave
 test('off the screen, only the silent verbs run: every other command and want waits for the app', () => {
   // Written out by hand, verb by verb. An expectation computed from SILENT_VERBS would only check the code
   // against itself, so a wrong verb in that list could never fail this test (review F8).
-  const RUNS_OFF_SCREEN = ['volume', 'screen', 'volmax', 'dim'];
+  const RUNS_OFF_SCREEN = ['volume', 'screen', 'dim'];
   const WAITS_OFF_SCREEN = ['ping', 'pause', 'resume', 'next', 'stop', 'home', 'exit', 'refresh', 'play', 'ring', 'say',
     'media', 'peek', 'profile', 'rename', 'call', 'look', 'locate', 'lock', 'contain', 'fx'];
   assert.deepEqual(Object.keys(L.COMMANDS).concat(Object.keys(L.WANTS)).sort(),

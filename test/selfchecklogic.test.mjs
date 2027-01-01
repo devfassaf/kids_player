@@ -108,6 +108,7 @@ test('judgeRing / judgeWake: the sound checks say what happened; every relay ans
   const cases = {
     ok: ['ok', 'sent'],
     unavailable: ['fail', 'relay'],
+    unset: ['skip', 'unset'],
     auth: ['fail', 'auth'],
     rate: ['warn', 'rate'],
     fcm: ['fail', 'fcm'],
@@ -174,6 +175,9 @@ test('checkLine: one Hebrew line per row, with its kind; an unknown id is shown 
   assert.equal(S.checkLine({ id: 'ring', group: 'sound', level: 'ok', detail: 'played' }).text, '✅ צלצול ניסיון — הצליל הופעל, האם נשמע?');
   assert.equal(S.checkLine({ id: 'wake', group: 'sound', level: 'ok', detail: 'sent' }).text, '✅ העירה למכשיר עצמו — נשלחה, האם הופיעה התראה?');
   assert.ok(S.checkLine({ id: 'wake', group: 'sound', level: 'fail', detail: 'relay' }).text.includes('ממסר'));
+  // no relay on this device: the self-wake did not run, so its row is "not checked" (➖), never a failure (❌)
+  assert.equal(S.checkLine({ id: 'wake', group: 'sound', level: 'skip', detail: 'unset' }).text, '➖ העירה למכשיר עצמו — לא נבדקה — ממסר ההשכמה לא מוגדר במכשיר הזה');
+  assert.equal(S.checkLine({ id: 'wake', group: 'sound', level: 'skip', detail: 'unset' }).kind, '');
   // a row of the database check keeps the engine's own reading
   assert.equal(S.checkLine({ id: 'rules-keys', group: 'database', level: 'ok', detail: '' }).text, '✅ שמות הצמתים נאכפים');
   // an id this build does not know is said, not dropped

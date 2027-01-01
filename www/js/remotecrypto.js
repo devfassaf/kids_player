@@ -105,6 +105,18 @@ export async function keyOwnerBinding(permissionId, key) {
 }
 
 /**
+ * The tag of a family key, for the ONE device-local record that must know WHICH key it was given under: the peek
+ * approval (peek.js, peeklogic.isKeyTag). The first 16 hex digits (64 bits) of the SHA-256 of the key under a prefix
+ * of its own: one-way (a 256-bit random key cannot be read back from 64 bits of its digest), never synced, and ''
+ * when there is no key or WebCrypto is absent — callers treat '' as "no key".
+ */
+export async function keyTag(key) {
+  if (typeof key !== 'string' || key === '' || !cryptoAvailable()) return '';
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode('kp-peek|' + key));
+  return hex(new Uint8Array(digest)).slice(0, 16);
+}
+
+/**
  * Family key → { fid, encKey }, or null (bad key, no WebCrypto). The AES key is imported
  * NON-EXTRACTABLE: once derived, not even this page's own code can read its bytes back.
  */

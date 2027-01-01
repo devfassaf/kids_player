@@ -129,7 +129,7 @@ function silenceRing() {
 
 // v1.3.2 — the incoming call's ring: the tune the tablet's native ring also plays (calllogic.CALL_RING_NOTES),
 // as triangle notes scheduled up front, so it ENDS BY ITSELF when its ring time is up (the siren's rule). It
-// plays on the media stream, which is where the parent's volume ceiling applies.
+// plays on the media stream, at the tablet's own level.
 let callRing = null; // { nodes } of the call's ring sounding now
 
 /** Sound a call's ring for ringMs (the plan is capped at the ring's own length). → true when a note was started. */

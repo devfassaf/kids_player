@@ -88,6 +88,7 @@ test('the self-wake is stamped with the same clock as the phone\'s own wake (rem
   assert.ok(/import \{[^}]*\bremoteWakeNow\b[^}]*\} from '\.\/remotehost\.js';/.test(APP), 'app.js imports it');
   assert.ok(APP.includes('now: remoteWakeNow'), 'app.js hands the same clock to the self-check');
   assert.ok(SELFCHECK.includes('now: wakeClock'), 'the wake probe takes the handed clock');
+  assert.ok(SELFCHECK.includes("if (!s || !s.url || !s.secret) return { code: 'unset' };"), 'with no relay on the device the probe sends nothing and says "unset" (a skip), never the relay\'s own "unavailable"');
 });
 
 test('S1: the press makes one database line when there is no engine, and one when it throws: never an empty database group', () => {
@@ -124,13 +125,13 @@ test('S8: the panel cites a section that exists (REMOTE_CONTROL.md §10.1), not 
   assert.ok(/^### 10\.1 /m.test(read('docs/REMOTE_CONTROL.md')), '§10.1 exists');
 });
 
-test('S3: the docs no longer call the device or the links group read-only, and say what the press changes', () => {
+test('S3: the device group only reads the device (no volume limit is applied any more), the links group spends a YouTube unit, and the press says so', () => {
   const docs = read('docs/REMOTE_CONTROL.md');
   const section = docs.slice(docs.indexOf('### 10.1 The self-check'), docs.indexOf('## 11. Modules'));
   assert.ok(section.length > 500, 'the self-check section is there');
-  assert.equal(section.includes('**Device** — read-only'), false);
-  assert.equal(section.includes('**Links** — read-only'), false);
-  assert.ok(section.includes('volume limits'), 'the device check names the volume limits it applies');
-  assert.ok(PANEL.includes('הגבלות העוצמה של ההורה'), 'the press hint says the device check applies the volume limits too');
+  assert.ok(section.includes('**Device** — read-only'), 'the device check only reads the device: it applies no volume limit any more');
+  assert.equal(section.includes('**Links** — read-only'), false, 'the links check spends a YouTube unit: it is not read-only');
+  assert.equal(section.includes('volume limits'), false, 'the device check applies no volume limit');
+  assert.ok(PANEL.includes('בדיקת המכשיר קוראת את מצבו בלבד'), 'the press hint says the device check only reads the device');
   assert.equal(read('docs/TESTING.md').includes('has a read-only press'), false, 'the device checklist says the same');
 });

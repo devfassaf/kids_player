@@ -236,14 +236,6 @@ export function dimLevel(pct) {
   return n >= 1 ? Math.max(DIM_MIN_PCT, n) : 0;
 }
 
-/** The volume a tablet may actually have under a parent's ceiling. Junk ceiling ⇒ no
- *  ceiling: a corrupted policy must never mute a tablet nobody limited. */
-export function applyVolumeCeiling(pct, max) {
-  const p = clampPct(pct, 0);
-  const m = clampPct(max, 100);
-  return Math.min(p, m);
-}
-
 /* ---------------- the command catalog ---------------- */
 
 const none = () => ({ ok: true, value: null });
@@ -400,11 +392,11 @@ export function isCommandType(t) {
 /**
  * THE SILENT VERBS (v1.3.0, docs/REMOTE_CONTROL.md §8.2). What a parent may do to a tablet
  * whose app is OFF THE SCREEN — backgrounded, or with its screen dark — without waking the
- * app: the device's own volume (level, ceiling, button lock) and its own screen (off, dim).
+ * app: the device's own volume (the level) and its own screen (off, dim).
  * Every other verb wakes the app once and runs when the child has it on the screen again.
  * Frozen and pinned by name: a verb joins this list only in a review.
  */
-export const SILENT_VERBS = Object.freeze(['volume', 'screen', 'volmax', 'dim']);
+export const SILENT_VERBS = Object.freeze(['volume', 'screen', 'dim']);
 
 /**
  * A call's CANCEL is silent too (v1.3.2, REMOTE_CONTROL.md §14.5): it names no verb of its own and only ends a ring that is
@@ -447,7 +439,7 @@ const H = 60 * 60 * 1000;
  * DESIRED STATE — anything sustained. A want is applied ONCE, when the tablet first sees a
  * stamp newer than the last one it acted on, and only if it is still valid then; after that
  * the tablet's OWN mechanism holds the state (the break screen, the containment lock, the
- * volume policy). That is what keeps the hard promise: **a lock can always be released with
+ * screen dimming). That is what keeps the hard promise: **a lock can always be released with
  * the parent code on the tablet itself**, and a release made there is never re-imposed by a
  * stale want — the want was consumed.
  *
@@ -501,13 +493,6 @@ export const WANTS = Object.freeze({
           durationMs: clampInt(x.durationMs, 0, 24 * H, 0)
         }
       };
-    }
-  },
-  volmax: {
-    label: 'תקרת עוצמת שמע',
-    read: (x) => {
-      if (!isObj(x)) return { ok: false };
-      return { ok: true, value: { max: clampPct(x.max, 100), lockKeys: x.lockKeys === true } };
     }
   },
   dim: {
@@ -1033,8 +1018,6 @@ export function readStatus(o) {
       ? { id: o.folder.id.slice(0, 200), title: clipText(o.folder.title, 60) } : null,
     play,
     vol: clampPct(o.vol),
-    volMax: clampPct(o.volMax, 100),
-    keys: o.keys === true,
     dim: clampInt(o.dim, 0, 100, 0),
     batt: clampPct(o.batt),
     chg: o.chg === true,
@@ -1411,10 +1394,15 @@ export function peekPhaseText(phase, why = '') {
 /** What the tablet's own switch answered (arm → 'armed', disarm → 'ok'), in words. */
 export function peekArmText(r) {
   const code = r && typeof r === 'object' ? r.code : '';
-  if (code === 'armed') return 'ההצצה מאושרת במכשיר הזה. היא תישאר מאושרת עד כיבוי ידני, או עד הפעלה מחדש של האפליקציה';
+  if (code === 'armed') return 'ההצצה מאושרת במכשיר הזה. האישור נשמר במכשיר ונשאר גם אחרי הפעלה מחדש של האפליקציה, עד שתכבו אותו כאן';
   if (code === 'ok') return 'ההצצה כובתה במכשיר הזה';
   if (code === 'denied') return 'לא ניתנה הרשאה למצלמה ולמיקרופון, וההצצה לא אושרה';
   if (code === 'native') return 'ההצצה לא נתמכת במכשיר הזה';
+  // a store that refused the write is said as such: the arming did not hold, or the taking away was not kept
+  if (code === 'unsaved') return 'האישור לא נשמר במכשיר, ולכן ההצצה לא אושרה. נסו שוב';
+  if (code === 'unsaved-off') return 'ההצצה כובתה עכשיו, אבל הכיבוי לא נשמר במכשיר, ולכן אחרי הפעלה מחדש של האפליקציה היא תחזור להיות מאושרת. נסו לכבות שוב';
+  // no key on this device (remote control is off), or the key changed while the approval was being given: nothing is kept
+  if (code === 'nokey') return 'אי אפשר לאשר את ההצצה: השליטה מרחוק כבויה במשפחה הזו, או שמפתח המשפחה השתנה בזמן האישור. הפעילו את השליטה מרחוק ואשרו שוב';
   return 'לא בוצע. נסו שוב';
 }
 
@@ -1425,6 +1413,26 @@ export function peekSelfText(state, why = null) {
   if (state === 'armed') return 'ההצצה מאושרת. ההורים יכולים להתחיל אותה מהטלפון שלהם.' + last;
   return 'ההצצה כבויה במכשיר הזה. כדי להפעיל אותה, אשרו כאן: המערכת תבקש הרשאה למצלמה ולמיקרופון.' + last;
 }
+
+/* The clip's wait in the parent's words (docs/REMOTE_CONTROL.md §14.2). 'waiting' is the line the tablet's acknowledgement puts up,
+ * and an outcome replaces it in the live box. The bubble says the outcome in one line, and stays until it is tapped. */
+const PEEK_WAIT_TEXT = Object.freeze({
+  waiting: 'הטאבלט נכנס להצצה. הסרטון יהיה מוכן בעוד מספר דקות.',
+  ready: 'ההצצה מוכנה. אפשר לראות אותה ברשימה למטה.',
+  failed: 'ההצצה לא נשמרה. אפשר לנסות שוב.',
+  expired: 'ההצצה לא הגיעה אחרי 15 דקות. בדקו ברשימה, ואם אין — נסו שוב.'
+});
+const PEEK_BUBBLE_TEXT = Object.freeze({
+  ready: 'ההצצה מוכנה — אפשר לצפות בה ברשימה',
+  failed: 'ההצצה לא נשמרה — אפשר לנסות שוב',
+  expired: 'ההצצה לא הגיעה אחרי 15 דקות — בדקו ברשימה'
+});
+
+/** The live box's line for a wait: '' for no wait, and for a kind that is not named here. */
+export function peekWaitText(kind) { return hasOwn(PEEK_WAIT_TEXT, kind) ? PEEK_WAIT_TEXT[kind] : ''; }
+
+/** The bubble's line for a wait that ended with an answer: '' for 'waiting' and for a kind that is not named here. */
+export function peekBubbleText(kind) { return hasOwn(PEEK_BUBBLE_TEXT, kind) ? PEEK_BUBBLE_TEXT[kind] : ''; }
 
 /** One clip's line in the parent's list: when it was made, how big, until when it is kept. */
 export function peekClipLine(clip) {
@@ -1590,29 +1598,16 @@ export function ringLeftover(record, volume) {
  * FIXED, and setting it is a silent no-op — the call "succeeds" and nothing moves. Should
  * the tablet therefore answer "not supported" instead of "done"?
  *
- *   request { kind: 'level' }                  — the momentary "volume" command
- *   request { kind: 'policy', max, lockKeys }  — the standing ceiling / button lock
+ *   request { kind: 'level' }  — the parent's one-time "volume" command (the only request there is)
  *   facts   — platform.deviceStatus(), or null when it could not be read
  *
- * A LEVEL, a real CEILING (max below 100) and a BUTTON LOCK cannot be honoured there. The
- * lock was first let through ("the keys still reach the app") and that was wrong twice
- * over (review finding): on a television the SYSTEM handles the volume keys and they never
- * reach the foreground app, and what a lock holds natively is a LEVEL — one this device
- * cannot set. It answered "done" over a volume that kept moving.
- * The one thing NEVER refused is a RELEASE (no ceiling AND no lock): a release that answers
- * "not supported" would leave a parent unable to take a limit off. TOTAL, and every doubt
- * answers "go ahead": unreadable facts are the common case (a browser, an old build), and
- * refusing there would break volume everywhere.
+ * A LEVEL cannot be honoured there, and the answer is "not supported" rather than "done". TOTAL,
+ * and every doubt answers "go ahead": unreadable facts are the common case (a browser, an old
+ * build), and refusing there would break volume everywhere.
  */
 export function fixedVolumeRefuses(request, facts) {
   if (!isObj(facts) || facts.volumeFixed !== true) return false;
-  if (!isObj(request)) return false;
-  if (request.kind === 'level') return true;
-  if (request.kind !== 'policy') return false;
-  // only a literal true is a lock — the reading the native side gives the same field
-  if (request.lockKeys === true) return true;
-  // typeof first: Number(null) is 0, and a missing ceiling must not read as "mute it"
-  return typeof request.max === 'number' && Number.isFinite(request.max) && request.max < 100;
+  return isObj(request) && request.kind === 'level';
 }
 
 /* ---------------- a card over a playing video ---------------- */
@@ -2173,7 +2168,7 @@ export function urlResultText(r) {
 }
 
 // v1.3.2 (A1): the call-effects switch is a restriction set from afar too, so this device's release-all button names it
-const HELD_WORDS = Object.freeze({ lock: 'נעילת מנוחה', volume: 'הגבלת עוצמת שמע', dim: 'עמעום מסך', fx: 'כיבוי האפקטים בשיחות' });
+const HELD_WORDS = Object.freeze({ lock: 'נעילת מנוחה', dim: 'עמעום מסך', fx: 'כיבוי האפקטים בשיחות' });
 
 /**
  * What a remote parent left switched on ON THIS DEVICE (app.remoteLocalRestrictions) — the
@@ -2283,15 +2278,7 @@ export function statusChips(stat, serverNow) {
     out.push('🔒 ' + CONTAIN_WORDS[c.mode] + (c.title ? ' "' + c.title + '"' : '')
       + (c.until > now ? ` · נשארו ${clockText(c.until - now)}` : ''));
   }
-  const ceiling = typeof stat.volMax === 'number' && stat.volMax < 100 ? `תקרה ${stat.volMax}%` : '';
-  const keys = stat.keys === true ? 'כפתורים נעולים' : '';
-  if (typeof stat.vol === 'number') {
-    out.push(`🔊 ${stat.vol}%` + (ceiling ? ` (${ceiling})` : '') + (keys ? ' · ' + keys : ''));
-  } else if (ceiling || keys) {
-    // the level could not be read (the device says so, it does not say "0%") — the limits
-    // a parent set are still theirs to see
-    out.push('🔊 ' + [ceiling, keys].filter(Boolean).join(' · '));
-  }
+  if (typeof stat.vol === 'number') out.push(`🔊 ${stat.vol}%`);
   if (stat.dim > 0) out.push(`🔅 ${stat.dim}%`);
   if (typeof stat.batt === 'number') out.push(`🔋 ${stat.batt}%` + (stat.chg === true ? ' ⚡' : ''));
   return out;

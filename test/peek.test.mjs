@@ -143,9 +143,21 @@ function fakePC(log, { gatherComplete = true, connects = true } = {}) {
 
 /* ---------------- a whole tablet: the capture with its fakes ---------------- */
 
+// The tag of the family key this device holds, and the tag of a key that replaced it: 16 lowercase hex digits
+// (peeklogic.isKeyTag), as remotecrypto.keyTag makes them.
+const TAG_A = 'a'.repeat(16);
+const TAG_B = 'b'.repeat(16);
+
 function tablet(over = {}) {
+  // the approval kept on this device: one stored value ('1:' + the tag of the key it was given under, or '0'), read once
+  // when the capture is built and written on every arming and taking away, with the app's own rules
+  // (peeklogic.readPeekArmedTag / peekArmedValue). `stored` is what the store holds at the start; `failWrite` makes the
+  // store refuse the next write. `key` is the family key on this device as remotehost reads it: tag '' = switched off;
+  // `unreadable` = the store cannot be read (a read that fails REJECTS, as remotehost.familyKeyTag does).
+  const { stored = null, key = { tag: TAG_A, unreadable: false, reads: 0 }, ...overrides } = over;
+  const store = { value: stored, reads: 0, writes: [], failWrite: false };
   const clk = clock();
-  const log = { audits: [], sigs: new Map(), removed: [], uploads: [], streams: [], recorders: [], pcs: [], audio: [], chimes: 0 };
+  const log = { audits: [], sigs: new Map(), removed: [], uploads: [], streams: [], recorders: [], pcs: [], audio: [], chimes: 0, states: [] };
   const doc = fakeDoc();
   const perm = { camera: true, microphone: true };
   const deps = {
@@ -166,11 +178,19 @@ function tablet(over = {}) {
     PeerConnection: fakePC(log),
     doc,
     AudioCtx: fakeAudio(log),
-    ...over
+    // the approval's store: read once when the capture is built, written on every arming and taking away (a tag, or '')
+    loadArmed: async () => { store.reads += 1; return P.readPeekArmedTag(store.value); },
+    saveArmed: async (tag) => { store.writes.push(tag); if (store.failWrite) return false; store.value = P.peekArmedValue(tag); return true; },
+    // the family key on this device, read as remotehost reads it: a read that fails rejects
+    // (key.gate: the read has TAKEN the key's value when it is called and answers only after the gate opens, so a test can
+    // replace the key while a boot read is still pending)
+    keyTag: async () => { key.reads += 1; const seen = key.tag; if (key.gate) await key.gate; if (key.unreadable) throw new Error('the family key cannot be read'); return seen; },
+    onState: (state) => { log.states.push(state); },
+    ...overrides
   };
   // the recorder and the connection are built by the deps' classes — keep handles on them
   const cap = createPeekCapture(deps);
-  return { cap, clk, log, doc, perm, deps };
+  return { cap, clk, log, doc, perm, deps, store, key };
 }
 
 /** Arm, then start a peek the way the engine would: judged, then answered. */
@@ -206,6 +226,229 @@ test('arming creates the chime\'s sound card from the tap that armed it — not 
   await t.cap.arm();
   assert.equal(t.log.audio.length, 1, 'the context is created while the parent\'s tap is still a tap');
   assert.equal(t.log.audio[0].state, 'running');
+});
+
+/* ---------------- the tablet: the approval kept on this device ---------------- */
+
+test('an approval kept for THIS family key holds after a restart, read once at boot, and the phone is told at once', async () => {
+  const kept = tablet({ stored: '1:' + TAG_A });
+  await kept.clk.flush();
+  assert.equal(kept.cap.state(), 'armed', 'a restart forgot the approval the parent gave');
+  assert.equal(kept.store.reads, 1, 'the approval is read more than once at boot');
+  assert.deepEqual(kept.store.writes, [], 'an approval that still matches its key was written again');
+  assert.equal(kept.log.states[kept.log.states.length - 1], 'armed',
+    'the tablet came back armed, but the phone was not told: the peek button would stay disabled');
+  assert.equal((await kept.cap.start(SESSION, 'dparentphone00000001')).ok, true, 'a kept approval refused a start');
+});
+
+test('only a stored key tag is an approval after a restart: the old bare "1", junk, a 0, an empty store and a stray space are all OFF', async () => {
+  const junkValues = [null, '', '0', '1', '1:', 'true', '01', ' 1', 'yes', '2:' + TAG_A, '1:' + TAG_A + 'x', '1:' + 'A'.repeat(16),
+    '1:' + 'a'.repeat(15), '1:' + 'a'.repeat(64), ' 1:' + TAG_A];
+  for (const junk of junkValues) {
+    const t = tablet({ stored: junk });
+    await t.clk.flush();
+    assert.equal(t.cap.state(), 'off', `stored ${JSON.stringify(junk)} was read as an approval`);
+    assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+  }
+});
+
+test('a start that comes before the approval is read waits for the read — and a kept approval is then granted, not refused', async () => {
+  let answer = null;
+  const gate = new Promise((resolve) => { answer = resolve; });
+  const t = tablet({ loadArmed: async () => { await gate; return TAG_A; } });
+  const starting = t.cap.start(SESSION, 'dparentphone00000001');
+  assert.equal(t.cap.state(), 'off', 'nothing is armed before the read answers');
+  answer();
+  const r = await starting;
+  assert.equal(r.ok, true, 'a kept approval, read late, refused the start: ' + r.code);
+});
+
+test('a taking away that comes before a slow read answers is not undone by that read', async () => {
+  let answer = null;
+  const gate = new Promise((resolve) => { answer = resolve; });
+  const t = tablet({ stored: '1:' + TAG_A, loadArmed: async () => { await gate; return TAG_A; } });
+  const taking = t.cap.disarm();
+  answer();
+  assert.deepEqual(await taking, { ok: true, code: 'ok' });
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'off', 'the late read re-armed a switch the parent had taken away');
+  assert.equal(t.store.value, '0', 'the taking away was not kept');
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+});
+
+test('arming keeps the approval BEFORE it holds: a store that refuses it leaves the switch off, and nothing is kept', async () => {
+  const t = tablet();
+  t.store.failWrite = true;
+  assert.deepEqual(await t.cap.arm(), { ok: false, code: 'unsaved' });
+  assert.equal(t.cap.state(), 'off', 'an approval the store refused holds anyway');
+  assert.equal(t.store.value, null, 'a refused write changed the store');
+  t.store.failWrite = false;
+  assert.deepEqual(await t.cap.arm(), { ok: true, code: 'armed' });
+  assert.equal(t.store.value, '1:' + TAG_A, 'the approval was not kept');
+  assert.equal(t.cap.state(), 'armed');
+});
+
+test('taking the approval away is kept, and a store that refuses it says so: this run stays off', async () => {
+  const t = tablet({ stored: '1:' + TAG_A });
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'armed');
+  t.store.failWrite = true;
+  assert.deepEqual(await t.cap.disarm(), { ok: false, code: 'unsaved-off' });
+  assert.equal(t.cap.state(), 'off', 'this run keeps the switch on after a taking away the store refused');
+  assert.equal(t.store.value, '1:' + TAG_A, 'a refused write changed the store');
+  t.store.failWrite = false;
+  assert.deepEqual(await t.cap.disarm(), { ok: true, code: 'ok' });
+  assert.equal(t.store.value, '0', 'the taking away was not kept');
+  assert.deepEqual(t.store.writes, ['', ''], 'each taking away is written, and nothing else is');
+});
+
+test('an approval taken away stays taken away after a restart', async () => {
+  const t = tablet({ stored: '0' });
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'off');
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+});
+
+test('a boot read that fails is OFF: the approval is never guessed, and a start is refused as not armed', async () => {
+  const t = tablet({ loadArmed: async () => { throw new Error('the store cannot be read'); } });
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'off');
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+});
+
+test('an approval given under ANOTHER family key is taken off the store at boot, and never holds', async () => {
+  const t = tablet({ stored: '1:' + TAG_B });
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'off', 'an approval given under another key held on this one');
+  assert.deepEqual(t.store.writes, [''], 'the stale approval was not taken off the store');
+  assert.equal(t.store.value, '0');
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+});
+
+test('switched off while the app was closed (no family key on this device): the approval is taken off at boot', async () => {
+  const t = tablet({ stored: '1:' + TAG_A, key: { tag: '', unreadable: false, reads: 0 } });
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'off');
+  assert.deepEqual(t.store.writes, [''], 'a switch-off while the app was closed was not taken away');
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+});
+
+test('a family key that cannot be read at boot is OFF, and the stored approval is kept as it is: unknown is never read as switched off', async () => {
+  const t = tablet({ stored: '1:' + TAG_A, key: { tag: TAG_A, unreadable: true, reads: 0 } });
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'off', 'an approval held while its key could not be read');
+  assert.deepEqual(t.store.writes, [], 'a stored approval was taken off on a key that could not be read');
+  assert.equal(t.store.value, '1:' + TAG_A);
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+});
+
+test('arming needs a family key on this device: with none (remote control off) it is refused as nokey, and no permission is asked', async () => {
+  let asked = 0;
+  const t = tablet({ key: { tag: '', unreadable: false, reads: 0 }, requestPermission: async () => { asked += 1; return { camera: true, microphone: true }; } });
+  assert.deepEqual(await t.cap.arm(), { ok: false, code: 'nokey' });
+  assert.equal(asked, 0, 'the permission was asked with no family key to keep the approval for');
+  assert.equal(t.cap.state(), 'off');
+  assert.deepEqual(t.store.writes, []);
+});
+
+test('a family key that cannot be read refuses the arming as nokey too: nothing is asked and nothing is kept', async () => {
+  let asked = 0;
+  const t = tablet({ key: { tag: TAG_A, unreadable: true, reads: 0 }, requestPermission: async () => { asked += 1; return { camera: true, microphone: true }; } });
+  assert.deepEqual(await t.cap.arm(), { ok: false, code: 'nokey' });
+  assert.equal(asked, 0, 'the permission was asked with an unreadable family key');
+  assert.deepEqual(t.store.writes, []);
+});
+
+test('a family key that changes while the permission dialogs are up refuses the arming as nokey, and keeps nothing', async () => {
+  const key = { tag: TAG_A, unreadable: false, reads: 0 };
+  const t = tablet({ key, requestPermission: async () => { key.tag = TAG_B; return { camera: true, microphone: true }; } });
+  assert.deepEqual(await t.cap.arm(), { ok: false, code: 'nokey' }, 'an approval was given for a key that was already replaced');
+  assert.equal(t.cap.state(), 'off');
+  assert.deepEqual(t.store.writes, [], 'an approval was kept for a key the device no longer holds');
+});
+
+test('an approval is bound to its family key: a replaced key takes it away at the next check, and the taking away is kept', async () => {
+  const t = tablet();
+  assert.deepEqual(await t.cap.arm(), { ok: true, code: 'armed' });
+  assert.equal(t.store.value, '1:' + TAG_A, 'the approval was not kept under its key');
+  t.key.tag = TAG_B;
+  assert.equal(await t.cap.recheck(), true, 'a replaced key did not take the approval away');
+  assert.equal(t.cap.state(), 'off');
+  assert.equal(t.store.value, '0', 'the taking away was not kept');
+  assert.deepEqual(t.store.writes, [TAG_A, ''], 'each change of the approval is written, and nothing else is');
+  assert.deepEqual(await t.cap.start(SESSION, 'p'), { ok: false, code: 'not-armed' });
+});
+
+test('switching remote control off takes the approval away at the next check; a later check with nothing armed is a no-op', async () => {
+  const t = tablet();
+  await t.cap.arm();
+  t.key.tag = '';
+  assert.equal(await t.cap.recheck(), true, 'a switched-off family kept the approval');
+  assert.equal(t.cap.state(), 'off');
+  assert.equal(t.store.value, '0');
+  assert.equal(await t.cap.recheck(), false, 'a check with nothing armed took something away');
+});
+
+test('a family key that cannot be read at a check takes the approval away too: unknown is never read as kept', async () => {
+  const t = tablet();
+  await t.cap.arm();
+  t.key.unreadable = true;
+  assert.equal(await t.cap.recheck(), true);
+  assert.equal(t.cap.state(), 'off');
+  assert.equal(t.store.value, '0');
+});
+
+test('a check with nothing armed changes nothing and reads no family key', async () => {
+  const t = tablet();
+  await t.clk.flush();
+  t.key.tag = TAG_B;
+  assert.equal(await t.cap.recheck(), false);
+  assert.equal(t.key.reads, 0, 'the family key was read with no approval to check');
+  assert.deepEqual(t.store.writes, []);
+});
+
+test('a running peek ends as "disarmed" when its family key is replaced', async () => {
+  const t = tablet();
+  const r = await startPeek(t);
+  assert.equal(r.ok, true, 'the peek did not start: ' + r.code);
+  assert.equal(t.cap.state(), 'capturing');
+  t.key.tag = TAG_B;
+  assert.equal(await t.cap.recheck(), true);
+  assert.ok(t.log.audits.some((e) => e.code === 'ended:disarmed'), 'the peek went on after its key was replaced');
+  assert.equal(t.cap.state(), 'off');
+});
+
+test('a start judged after a key change that nobody has checked yet is refused not-armed: the key on this device NOW decides', async () => {
+  const t = tablet();
+  await t.cap.arm();
+  t.key.tag = TAG_B;
+  assert.deepEqual(await t.cap.start(SESSION, 'dparentphone00000001'), { ok: false, code: 'not-armed' });
+  assert.equal(t.store.value, '0');
+});
+
+test('a family key that cannot be read at a start takes the approval away and refuses the start as not armed', async () => {
+  const t = tablet();
+  await t.cap.arm();
+  t.key.unreadable = true;
+  assert.deepEqual(await t.cap.start(SESSION, 'dparentphone00000001'), { ok: false, code: 'not-armed' });
+  assert.equal(t.store.value, '0');
+});
+
+test('a family key replaced while the boot read is still pending is judged by the check that waits for that read: the approval is taken away', async () => {
+  // the boot read takes the key (TAG_A) and then WAITS; the family key is replaced meanwhile, and the settings write's check comes
+  // at once. That check must wait for the boot read and judge the key NOW — a check that does not wait answers before the approval
+  // exists, and the boot read, which holds the OLD key's tag, would keep the approval for a key that is gone
+  let open = null;
+  const key = { tag: TAG_A, unreadable: false, reads: 0, gate: new Promise((r) => { open = r; }) };
+  const t = tablet({ stored: '1:' + TAG_A, key });
+  await new Promise((r) => setTimeout(r, 0)); // the boot read has taken TAG_A and is waiting at the gate
+  key.tag = TAG_B;
+  const check = t.cap.recheck();
+  open();
+  assert.equal(await check, true, 'a check that came during the boot read answered before the read was done');
+  await t.clk.flush();
+  assert.equal(t.cap.state(), 'off', 'an approval for a replaced key was held');
+  assert.equal(t.store.value, '0', 'the taking away was not kept');
 });
 
 /* ---------------- the tablet: judged starts ---------------- */
@@ -630,7 +873,10 @@ function pair(opts = {}) {
       acks.set(cmdId, reply);
       return { ok: true, cmdId };
     },
-    awaitAck: async (cmdId) => (acks.has(cmdId) ? acks.get(cmdId) : null),
+    // a test may act while the receipt is on its way (beforeAck: a stop said in that window)
+    awaitAck: async (cmdId) => { if (opts.beforeAck) await opts.beforeAck(); return (acks.has(cmdId) ? acks.get(cmdId) : null); },
+    // the parent's phone is told when the tablet accepts a peek (a test may listen: the parent's wait begins there)
+    accepted: opts.accepted || (() => {}),
     sigPut: async (s, k, v) => {
       // a test may hold the phone's OFFER in flight (gateOffer), to say a stop while it is being written
       if (opts.gateOffer && k === P.PEEK_OFFER) { opts.gateOffer.reached = true; await opts.gateOffer.open; }
@@ -784,4 +1030,100 @@ test('a sigPut that fails leaves the phone refused, and the tablet has nothing t
   assert.equal((await phone.start('tablet-1')).ok, true, 'the tablet did start');
   await t.clk.advance(1000);
   assert.equal(phone.phase(), 'nolink');
+});
+
+/* ---------------- the clip's mark, and the parent's acceptance (docs/REMOTE_CONTROL.md §14.2) ---------------- */
+
+test('a clip that reached Drive is announced to the parent as READY — after the upload, and UNLISTED, so the start-up sweep never takes it', async () => {
+  const events = [];
+  const t = tablet({
+    uploadClip: async (sealed, name) => { events.push(['upload', name]); return { ok: true, id: 'drive-1', at: 0 }; },
+    sigPut: async (s, k, v, opts) => { events.push(['put', s, k, v, opts]); return { ok: true }; }
+  });
+  await startPeek(t, SESSION, 'dparentphone00000001');
+  t.log.recorders[0].pendingLast = [1, 2, 3, 4];
+  await t.cap.stop('parent');
+  await t.clk.flush();
+  assert.deepEqual(events.map((e) => e[0]), ['upload', 'put'], 'the mark comes after the clip is in Drive');
+  assert.deepEqual(events[1], ['put', SESSION, P.PEEK_CLIP, { type: 'clip', state: 'ready' }, { journal: false }]);
+});
+
+test('a clip that could not be sealed, or could not reach Drive, is announced as FAILED — never as ready', async () => {
+  const cases = [
+    { clipSeal: async () => null },
+    { uploadClip: async () => ({ ok: false }) },
+    { uploadClip: async () => { throw new Error('the network is down'); } }
+  ];
+  for (const over of cases) {
+    const marks = [];
+    const t = tablet({ ...over, sigPut: async (s, k, v, opts) => { if (k === P.PEEK_CLIP) marks.push([v, opts]); return { ok: true }; } });
+    await startPeek(t);
+    t.log.recorders[0].pendingLast = [1, 2, 3];
+    await t.cap.stop('parent');
+    await t.clk.flush();
+    assert.deepEqual(marks, [[{ type: 'clip', state: 'failed' }, { journal: false }]], `the case ${Object.keys(over)[0]}`);
+    assert.ok(t.log.audits.some((e) => e.code === 'clip-error'), 'the activity log says why');
+  }
+});
+
+test('an empty recording is announced as failed at once: the parent\'s phone is not left waiting for a clip that cannot come', async () => {
+  const marks = [];
+  const t = tablet({ sigPut: async (s, k, v, opts) => { if (k === P.PEEK_CLIP) marks.push([v, opts]); return { ok: true }; } });
+  await startPeek(t);
+  t.log.recorders[0].pendingLast = [];
+  await t.cap.stop('parent');
+  await t.clk.flush();
+  assert.equal(t.log.uploads.length, 0, 'nothing to upload');
+  assert.deepEqual(marks, [[{ type: 'clip', state: 'failed' }, { journal: false }]]);
+});
+
+test('a stop with nothing running writes no mark, and a peek stopped twice is announced once', async () => {
+  const marks = [];
+  const t = tablet({ sigPut: async (s, k, v) => { if (k === P.PEEK_CLIP) marks.push(v); return { ok: true }; } });
+  await t.cap.stop('parent');
+  await t.clk.flush();
+  assert.deepEqual(marks, [], 'no peek, no mark');
+  await startPeek(t);
+  await t.cap.stop('parent');
+  await t.cap.stop('parent');
+  await t.clk.flush();
+  assert.deepEqual(marks, [{ type: 'clip', state: 'ready' }], 'one peek, one mark');
+});
+
+test('the parent\'s phone is told when the tablet accepts a peek — once, with that peek\'s session and tablet', async () => {
+  const seen = [];
+  const p = pair({ accepted: (session, tablet) => seen.push([session, tablet]) });
+  await p.t.cap.arm();
+  const r = await p.phone.start('tablet-1');
+  assert.equal(r.ok, true);
+  assert.deepEqual(seen, [[r.session, 'tablet-1']]);
+});
+
+test('a refused start is not accepted: no wait begins for a peek the tablet did not take', async () => {
+  const seen = [];
+  const p = pair({ accepted: (session, tablet) => seen.push([session, tablet]) });
+  assert.deepEqual(await p.phone.start('tablet-1'), { ok: false, code: 'not-armed' });
+  assert.deepEqual(seen, []);
+});
+
+test('a stop said while the acknowledgement is on its way still begins the wait: the tablet is capturing, and its clip is still to come', async () => {
+  const seen = [];
+  let p = null;
+  p = pair({ accepted: (session, tablet) => seen.push([session, tablet]), beforeAck: () => p.phone.stop() });
+  await p.t.cap.arm();
+  const r = await p.phone.start('tablet-1');
+  assert.deepEqual(r, { ok: false, code: 'ended' }, 'the parent asked to stop, and the answer says so');
+  const sid = p.received[0].value.session;
+  assert.deepEqual(seen, [[sid, 'tablet-1']], 'the tablet accepted, so the wait begins');
+  await p.t.clk.flush();
+  assert.deepEqual(p.t.log.sigs.get(sid + '/' + P.PEEK_CLIP), { type: 'clip', state: 'ready' }, 'and the tablet\'s mark comes for it');
+});
+
+test('a listener that fails on acceptance does not break the start: the peek goes ahead', async () => {
+  const p = pair({ accepted: () => { throw new Error('a listener that fails'); } });
+  await p.t.cap.arm();
+  const r = await p.phone.start('tablet-1');
+  assert.equal(r.ok, true);
+  await p.t.clk.advance(3000);
+  assert.equal(p.phone.phase(), 'live');
 });

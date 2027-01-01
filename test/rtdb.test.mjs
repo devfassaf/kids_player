@@ -764,7 +764,15 @@ test('what a node may be named is what the CLIENT names it — every id it mints
   for (const t of [0, 1, 1_800_000_000_000, Date.now(), 36 ** 9 - 1, 36 ** 9, 9e15]) {
     for (let i = 0; i < 20; i++) assert.equal(keyAllowed('$cmd', newCmdId(t)), true, 'a command id minted at ' + t);
   }
-  assert.deepEqual([...KEY_RULES.$name.oneOf].sort(), Object.keys(WANTS).sort(), 'the standing requests, by name');
+  // volmax is RETIRED with the volume ceiling: the client no longer knows it, and the deployed rules and the emulator
+  // still admit it ON PURPOSE — a phone on an older build keeps writing it, the database accepts the write, and the
+  // tablet refuses it as a want it does not know. So the rules need no redeploy for the retirement. This is the ONE
+  // name the rules may hold beyond the client's catalog, and it is pinned here so nothing else can creep in.
+  const RETIRED_WANT = 'volmax';
+  assert.equal(Object.prototype.hasOwnProperty.call(WANTS, RETIRED_WANT), false, 'the client no longer knows the retired want');
+  assert.equal(keyAllowed('$name', RETIRED_WANT), true, 'the retired name is still admitted, on purpose');
+  assert.deepEqual([...KEY_RULES.$name.oneOf].sort(), [...Object.keys(WANTS), RETIRED_WANT].sort(),
+    'the standing requests, by name: the client catalog, and the one retired name the rules still admit');
   // a signalling key is "any id" — the same shape isId admits, at both ends of its length
   for (const k of ['offer001', 'a'.repeat(8), 'a'.repeat(40), 'z9'.repeat(20), 'a'.repeat(7), 'a'.repeat(41), '0ffer001', 'Offer001', 'offer_01', '']) {
     assert.equal(keyAllowed('$k', k), isId(k), JSON.stringify(k));
@@ -844,8 +852,10 @@ test('the emulator renders what it stores the way the database does: dense integ
 test('every path the client can produce is one the rules admit — and only with an envelope', async () => {
   const { net, P } = setup();
   const S = 'ssession000000000001';
+  // (the retired volmax is not here: remotePaths refuses a name the client does not know, so the client can no
+  // longer produce that path — the names test above pins that the rules still admit it, on purpose)
   const envelopeNodes = [P.dev(TAB), P.stat(TAB), P.ack(TAB, CMD), P.cmd(TAB, CMD), P.want(TAB, 'lock'),
-    P.want(TAB, 'contain'), P.want(TAB, 'volmax'), P.want(TAB, 'dim'), P.want(TAB, 'fx'), P.watch(TAB), P.sig(S, 'offer001')];
+    P.want(TAB, 'contain'), P.want(TAB, 'dim'), P.want(TAB, 'fx'), P.watch(TAB), P.sig(S, 'offer001')];
   for (const path of envelopeNodes) {
     assert.equal((await net.put(path, ENV())).ok, true, path);
     assert.equal((await net.put(path, 1)).status, 401, path + ' refuses a non-envelope');

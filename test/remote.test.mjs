@@ -548,6 +548,27 @@ test('v1.3.1 (review item 8): a signalling node this device WROTE is journaled u
   await until(() => journal(tab).length === 0, 'the removal is unlisted once the mailbox confirms it');
 });
 
+test('peek feedback: a node written UNLISTED (opts.journal === false) is in no journal, so a restart sweep leaves it for the side that removes it', async () => {
+  const w = world();
+  const fam = await family();
+  const tab = w.device({ key: fam.key, model: 'Tablet' });
+  const phone = w.device({ key: fam.key, model: 'Phone' });
+  await up(tab);
+  await up(phone, { role: 'parent' });
+  const exchange = 's' + 'p'.repeat(19);   // the tablet's clip mark: the phone removes it when it has read it
+  assert.deepEqual(await tab.engine.sigPut(exchange, 'peekclip', { type: 'clip', state: 'ready' }, { journal: false }), { ok: true });
+  assert.deepEqual(JSON.parse(tab.kv.get('remote:sigjournal') || '[]'), [], 'an unlisted node is in no journal');
+  // the tablet restarts: its start-up sweep takes what it listed, and not the mark the phone has yet to read
+  const again = w.device({ key: fam.key, model: 'Tablet', kv: tab.kv });
+  await up(again);
+  assert.equal(await again.engine.sweepSignalling(), true, 'the sweep ran on a ready engine');
+  assert.notEqual(getAt(w.db.dump(), ['f', fam.fid, 'sig', exchange, 'peekclip']), null, 'the mark survives the restart');
+  // the phone reads it, and removes it
+  assert.deepEqual(await phone.engine.sigGet(exchange, 'peekclip'), { ok: true, value: { type: 'clip', state: 'ready' } });
+  phone.engine.sigRemove(exchange, 'peekclip');
+  await until(() => getAt(w.db.dump(), ['f', fam.fid, 'sig', exchange, 'peekclip']) === null, 'the phone removes the mark it has read');
+});
+
 test('v1.3.1 (review item 13): a stream that delivers nothing is caught up AT ONCE when it closes — the inbox is read before the renewal, so a command written in that silence runs then', async () => {
   // The inbox stream held no event: a command was written in that silence, and no event carries it. The renewal
   // is held on the wire (its headers never come), so the only thing that can end the silence is the device's own
@@ -586,7 +607,7 @@ test('a command that arrives LATE does not act; a desired state that is still va
     await tab.engine.setForeground(false); // the tablet's screen is off
     const r = await phone.engine.send(tab.id(), 'pause');
     assert.equal(r.ok, true, 'written — "sent"');
-    await phone.engine.setWant(tab.id(), 'volmax', { max: 40, lockKeys: true });
+    await phone.engine.setWant(tab.id(), 'dim', { pct: 40 });
     await phone.engine.setWant(tab.id(), 'lock', { on: true, afterMs: 10 * MIN, durationMs: 30 * MIN, tablet: true });
     await phone.engine.setWant(tab.id(), 'contain', { mode: 'app', durationMs: MIN }); // "one minute inside the app"
 
@@ -602,7 +623,7 @@ test('a command that arrives LATE does not act; a desired state that is still va
 
     await until(() => tab.wants.length === 2, 'both desired states applied');
     const byName = Object.fromEntries(tab.wants.map((x) => [x.name, x.plan]));
-    assert.deepEqual(byName.volmax, { kind: 'set', max: 40, lockKeys: true });
+    assert.deepEqual(byName.dim, { kind: 'set', pct: 40 });
     assert.deepEqual(byName.lock, { kind: 'set', startInMs: 8 * MIN, remainingMs: 30 * MIN, forever: false, tablet: true },
       '"ten more minutes" was asked two minutes ago: eight are left');
     // …and one that is NO LONGER valid is not applied late: a one-minute hold asked two
@@ -902,6 +923,32 @@ test('a stranger who knows the mailbox address can make NOTHING happen', async (
   } finally { await w.down(); }
 });
 
+test('the retired volume ceiling (volmax) is an unknown standing request: the phone will not send it, and a tablet never reads it', async () => {
+  const { w, fam, tab, phone } = await pair();
+  try {
+    const tid = tab.id();
+    // the phone's own engine refuses the name: nothing is written, and nothing waits in its queue
+    const wrote = w.puts('/want/');
+    const refused = await phone.engine.setWant(tid, 'volmax', { max: 40, lockKeys: false });
+    assert.deepEqual({ ok: refused.ok, error: refused.error }, { ok: false, error: 'bad' });
+    assert.equal(w.puts('/want/'), wrote, 'nothing was written for it');
+    assert.equal(phone.engine.state().queued, 0, 'and nothing waits for it');
+    // an OLDER phone (or a stranger holding the address) writes a well-formed volmax request
+    // anyway: the tablet's catalog has no such name, so it is never opened, applied or remembered
+    const old = { v: L.REMOTE_PROTO, k: 'volmax', x: { max: 40, lockKeys: true }, at: w.T, from: phone.id() };
+    await w.stranger().put(fam.P.want(tid, 'volmax'), await rc.seal(fam.encKey, aadFor('want', tid, 'volmax'), old));
+    await sendAndWait(phone, tab, 'ping');
+    assert.equal(tab.wants.length, 0, 'not applied');
+    assert.equal(tab.persisted().fam.wantAt.volmax, undefined, 'not remembered');
+    assert.equal(tab.engine.audit().some((a) => a.t === 'want:volmax'), false, 'not even judged');
+    // …and the standing requests the tablet does know still work on it
+    await phone.engine.setWant(tid, 'dim', { pct: 20 });
+    await until(() => tab.wants.length === 1, 'the dimming is applied');
+    assert.equal(tab.wants[0].name, 'dim');
+    assert.deepEqual(tab.wants[0].plan, { kind: 'set', pct: 20 });
+  } finally { await w.down(); }
+});
+
 test('a desired state cannot be replayed, rolled back, or planted in the future', async () => {
   const { w, fam, tab, phone } = await pair();
   try {
@@ -939,14 +986,14 @@ test('a desired state cannot be replayed, rolled back, or planted in the future'
 
     // A stamp far AHEAD of the clock (a family device whose clock estimate went wrong) is
     // not applied and not consumed: it must not poison "the last stamp acted on".
-    const ahead = makeWant('volmax', { max: 30, lockKeys: false }, { at: w.T + 10 * MIN, from: phone.id() });
-    await stranger.put(fam.P.want(tab.id(), 'volmax'), await rc.seal(fam.encKey, aadFor('want', tab.id(), 'volmax'), ahead));
+    const ahead = makeWant('dim', { pct: 30 }, { at: w.T + 10 * MIN, from: phone.id() });
+    await stranger.put(fam.P.want(tab.id(), 'dim'), await rc.seal(fam.encKey, aadFor('want', tab.id(), 'dim'), ahead));
     await sendAndWait(phone, tab, 'ping');
     assert.equal(tab.wants.length, 2, 'not yet');
     // an honest one for the same thing still works
-    await phone.engine.setWant(tab.id(), 'volmax', { max: 50, lockKeys: false });
-    await until(() => tab.wants.length === 3, 'the honest volume limit');
-    assert.equal(tab.wants[2].plan.max, 50);
+    await phone.engine.setWant(tab.id(), 'dim', { pct: 50 });
+    await until(() => tab.wants.length === 3, 'the honest dimming');
+    assert.equal(tab.wants[2].plan.pct, 50);
 
     // the same for a command: refused as "clock", and the next honest command still runs
     const futureId = newCmdId(w.T);
@@ -1753,12 +1800,12 @@ test('a queued request never goes out over a NEWER one — the last thing the pa
   {
     const { w, tab, phone } = await pair();
     try {
-      const info = () => phone.engine.wantInfo(tab.id(), 'volmax');
-      const a = await phone.engine.setWant(tab.id(), 'volmax', { max: 40, lockKeys: false });
-      const b = await phone.engine.setWant(tab.id(), 'volmax', { max: 60, lockKeys: false });
+      const info = () => phone.engine.wantInfo(tab.id(), 'dim');
+      const a = await phone.engine.setWant(tab.id(), 'dim', { pct: 40 });
+      const b = await phone.engine.setWant(tab.id(), 'dim', { pct: 60 });
       assert.equal(b.at, a.at + 1, 'the clock did not move, the stamp did');
       await until(() => info().settled && info().ack.at === b.at, 'the tablet acted on the SECOND');
-      assert.equal(tab.wants[tab.wants.length - 1].plan.max, 60);
+      assert.equal(tab.wants[tab.wants.length - 1].plan.pct, 60);
       assert.equal(L.wantText(info()).text, 'בוצע ✓✓');
     } finally { await w.down(); }
   }
@@ -1988,7 +2035,7 @@ test('a queued request never goes out over a NEWER one — the last thing the pa
       const looks = net.count((u, m) => m === 'GET' && u.includes('/want/'));
       net.fail(() => true);
       const a = await phone.engine.setWant(tid, 'lock', { on: true });
-      const b = await phone.engine.setWant(tid, 'volmax', { max: 40, lockKeys: false });
+      const b = await phone.engine.setWant(tid, 'dim', { pct: 40 });
       assert.deepEqual([a.queued, b.queued, phone.engine.state().queued], [true, true, 2]);
       assert.equal(looks.hits, 0);
       w.advance(11 * 1000);
@@ -2116,7 +2163,7 @@ test('the wall clock is SET under a running session: back is corrected at once, 
       const before = w.puts('/cmd/');
       const wantsBefore = w.puts('/want/');
       const pending = phone.engine.send(tab.id(), 'pause');
-      const pendingWant = phone.engine.setWant(tab.id(), 'volmax', { max: 40, lockKeys: false });
+      const pendingWant = phone.engine.setWant(tab.id(), 'dim', { pct: 40 });
       await sleep(30);
       assert.equal(w.puts('/cmd/'), before, 'not sent on the stale clock');
       assert.equal(w.puts('/want/'), wantsBefore, '…and neither is a standing request');
@@ -2904,7 +2951,7 @@ test('a handler that does not answer in time is reported as exactly that — and
     tab.respond = () => new Promise(() => {}); // the app never answers
     const r = await phone.engine.send(tab.id(), 'next');
     await until(() => tab.ran.length === 1, 'running');
-    assert.equal(tab.timers.fire(10 * 1000), true, 'the engine had put a ceiling on it');
+    assert.equal(tab.timers.fire(10 * 1000), true, 'the engine had put a time limit on it');
     await until(() => sentOf(phone, r.cmdId).state === 'done', 'answered anyway');
     const ack = sentOf(phone, r.cmdId).ack;
     assert.deepEqual({ ok: ack.ok, code: ack.code }, { ok: false, code: 'slow' });
@@ -2914,10 +2961,10 @@ test('a handler that does not answer in time is reported as exactly that — and
     assert.equal((await sendAndWait(phone, tab, 'ping')).ack.ok, true, 'and the tablet goes on answering');
 
     // (b) a standing request
-    const info = () => phone.engine.wantInfo(tab.id(), 'volmax');
+    const info = () => phone.engine.wantInfo(tab.id(), 'dim');
     let finish;
     tab.wantRespond = () => new Promise((res) => { finish = res; });
-    await phone.engine.setWant(tab.id(), 'volmax', { max: 40, lockKeys: false });
+    await phone.engine.setWant(tab.id(), 'dim', { pct: 40 });
     await until(() => tab.wants.length === 1, 'applying');
     assert.equal(tab.timers.fire(10 * 1000), true);
     await until(() => info().settled, 'the tablet\'s word arrives');
@@ -2925,13 +2972,13 @@ test('a handler that does not answer in time is reported as exactly that — and
     assert.equal(L.wantText(info()).text, L.ACK_CODES.slow);
     finish({ ok: true }); // …and THEN the device did answer
     await until(() => info().ack.st === 'applied', 'the word is corrected');
-    assert.equal(tab.persisted().fam.wantSt.volmax, 'applied');
+    assert.equal(tab.persisted().fam.wantSt.dim, 'applied');
     assert.equal(L.wantText(info()).text, 'בוצע ✓✓');
 
     // (c) a late "no" is a correction too
     w.advance(1000);
     tab.wantRespond = () => new Promise((res) => { finish = res; });
-    await phone.engine.setWant(tab.id(), 'volmax', { max: 45, lockKeys: false });
+    await phone.engine.setWant(tab.id(), 'dim', { pct: 45 });
     await until(() => tab.wants.length === 2, 'applying the second');
     assert.equal(tab.timers.fire(10 * 1000), true);
     await until(() => info().settled && info().ack.st === 'slow', 'slow again');
@@ -2943,38 +2990,38 @@ test('a handler that does not answer in time is reported as exactly that — and
     w.advance(1000);
     let stale;
     tab.wantRespond = () => new Promise((res) => { stale = res; });
-    await phone.engine.setWant(tab.id(), 'volmax', { max: 50, lockKeys: false });
+    await phone.engine.setWant(tab.id(), 'dim', { pct: 50 });
     await until(() => tab.wants.length === 3, 'applying the third');
     assert.equal(tab.timers.fire(10 * 1000), true);
     await until(() => info().settled && info().ack.st === 'slow', 'slow');
     tab.wantRespond = () => ({ ok: true });
     w.advance(1000);
-    await phone.engine.setWant(tab.id(), 'volmax', { max: 60, lockKeys: false });
+    await phone.engine.setWant(tab.id(), 'dim', { pct: 60 });
     await until(() => tab.wants.length === 4 && info().settled && info().ack.st === 'applied', 'the fourth is applied');
     stale({ ok: false, code: 'native' }); // the THIRD one's answer, at last
     await sleep(30);
     assert.equal(info().ack.st, 'applied', 'it is about a request that is no longer the newest');
-    assert.equal(tab.persisted().fam.wantSt.volmax, 'applied');
+    assert.equal(tab.persisted().fam.wantSt.dim, 'applied');
 
     // (e) …not even when the newer request is itself still waiting for ITS answer: both
     //     read "slow", and the word belongs to the request it was said about
     w.advance(1000);
     let fifth;
     tab.wantRespond = () => new Promise((res) => { fifth = res; });
-    await phone.engine.setWant(tab.id(), 'volmax', { max: 65, lockKeys: false });
+    await phone.engine.setWant(tab.id(), 'dim', { pct: 65 });
     await until(() => tab.wants.length === 5, 'applying the fifth');
     assert.equal(tab.timers.fire(10 * 1000), true);
     await until(() => info().settled && info().ack.st === 'slow', 'slow');
     w.advance(1000);
     let sixth;
     tab.wantRespond = () => new Promise((res) => { sixth = res; });
-    const r6 = await phone.engine.setWant(tab.id(), 'volmax', { max: 70, lockKeys: false });
+    const r6 = await phone.engine.setWant(tab.id(), 'dim', { pct: 70 });
     await until(() => tab.wants.length === 6, 'applying the sixth');
     assert.equal(tab.timers.fire(10 * 1000), true);
     await until(() => info().ack.at === r6.at && info().ack.st === 'slow', 'slow as well');
     fifth({ ok: false, code: 'native' }); // the FIFTH one's answer, at last
     await sleep(30);
-    assert.equal(tab.persisted().fam.wantSt.volmax, 'slow', 'the sixth is still unanswered, and still says so');
+    assert.equal(tab.persisted().fam.wantSt.dim, 'slow', 'the sixth is still unanswered, and still says so');
     assert.equal(info().ack.st, 'slow');
     sixth({ ok: true });
     await until(() => info().ack.st === 'applied', 'its own answer is what corrects it');
@@ -3042,8 +3089,8 @@ test('an inbox flooded past what any family could send: the tablet empties it bl
     const streams = () => looks().filter((e) => e.headers.accept).length;
 
     // a standing request the flood must not cost the family
-    await phone.engine.setWant(tid, 'volmax', { max: 70, lockKeys: false });
-    await until(() => tab.wants.length === 1, 'the limit is applied');
+    await phone.engine.setWant(tid, 'dim', { pct: 70 });
+    await until(() => tab.wants.length === 1, 'the dimming is applied');
     await tab.engine.setForeground(false);
     await flood(400); // ≈2.4 MB — a family's whole inbox is a few kilobytes
     const streamsBefore = streams();
@@ -3055,7 +3102,7 @@ test('an inbox flooded past what any family could send: the tablet empties it bl
     assert.equal(tab.engine.state().mode, 'poll');
     assert.deepEqual(L.linkText(tab.engine.state()), { text: 'תיבת הדואר של המשפחה הוצפה — אפסו את הצימוד', kind: 'err' });
     assert.equal(inboxCmds(w, fam, tab), null, 'the flood is gone');
-    assert.ok(getAt(w.db.dump(), ['f', fam.fid, 'to', tid, 'want', 'volmax']), 'the standing request is untouched');
+    assert.ok(getAt(w.db.dump(), ['f', fam.fid, 'to', tid, 'want', 'dim']), 'the standing request is untouched');
 
     // …and it is flooded again at once (somebody is running a loop)
     await flood(100, 1000); // 600 KB: past what a POLL will take
@@ -3426,11 +3473,11 @@ test('a standing request stamped AHEAD of the clock waits its time — it is nei
   try {
     const tid = tab.id();
     // sealed by a family device whose own estimate of the clock ran ten minutes ahead
-    const ahead = makeWant('volmax', { max: 30, lockKeys: false }, { at: w.T + 10 * MIN, from: phone.id() });
-    await w.stranger().put(fam.P.want(tid, 'volmax'), await rc.seal(fam.encKey, aadFor('want', tid, 'volmax'), ahead));
+    const ahead = makeWant('dim', { pct: 30 }, { at: w.T + 10 * MIN, from: phone.id() });
+    await w.stranger().put(fam.P.want(tid, 'dim'), await rc.seal(fam.encKey, aadFor('want', tid, 'dim'), ahead));
     await sendAndWait(phone, tab, 'ping');
     assert.equal(tab.wants.length, 0, 'not applied early');
-    assert.equal(tab.persisted().fam.wantAt.volmax, undefined, 'and not consumed: "the newest request acted on" is untouched');
+    assert.equal(tab.persisted().fam.wantAt.dim, undefined, 'and not consumed: "the newest request acted on" is untouched');
 
     // it is looked at again without any new event — once a tick, not in a spin
     tab.opens = 0;
@@ -3444,8 +3491,8 @@ test('a standing request stamped AHEAD of the clock waits its time — it is nei
     assert.equal(tab.wants.length, 0, 'two seconds short of it: still waiting');
     w.advance(TICK_MS); tab.engine.tick();
     await until(() => tab.wants.length === 1, 'applied when the clock reaches it');
-    assert.equal(tab.wants[0].plan.max, 30);
-    await until(() => tab.persisted().fam.wantAt.volmax === ahead.at, 'and now it is the newest request acted on');
+    assert.equal(tab.wants[0].plan.pct, 30);
+    await until(() => tab.persisted().fam.wantAt.dim === ahead.at, 'and now it is the newest request acted on');
     const looks = tab.opens;
     for (let i = 0; i < 3; i++) { w.advance(TICK_MS); tab.engine.tick(); await sleep(4); }
     assert.equal(tab.opens, looks, 'after which it is not looked at again');
@@ -3454,7 +3501,7 @@ test('a standing request stamped AHEAD of the clock waits its time — it is nei
     // Somebody who knows the address can write a bare value where a request belongs, and
     // by every other measure it is "news": the envelope that was remembered is gone from
     // under it.
-    w.db.set(fam.P.want(tid, 'volmax'), 5);
+    w.db.set(fam.P.want(tid, 'dim'), 5);
     for (let i = 0; i < 3; i++) { w.advance(TICK_MS); tab.engine.tick(); await sleep(4); }
     assert.equal(tab.opens, looks, 'a bare value where a request belongs is never opened');
     assert.equal(tab.wants.length, 1, 'nor applied');
@@ -3920,16 +3967,16 @@ test('a standing request cut off by "this is a parent\'s device" is not lost: a 
   const { w, tab, phone } = await pair();
   try {
     const tid = tab.id();
-    const info = () => phone.engine.wantInfo(tid, 'volmax');
+    const info = () => phone.engine.wantInfo(tid, 'dim');
     let first;
     tab.wantRespond = () => new Promise((res) => { first = res; });
-    const r = await phone.engine.setWant(tid, 'volmax', { max: 40, lockKeys: false });
+    const r = await phone.engine.setWant(tid, 'dim', { pct: 40 });
     await until(() => tab.wants.length === 1, 'the tablet is applying it');
     // a parent, holding the tablet, marks it as their own while the app is still at it
     await tab.engine.setRole('parent');
     assert.equal(tab.timers.fire(10 * 1000), true, 'the engine stops waiting for the app');
     await sleep(20);
-    assert.equal(tab.persisted().fam.wantAt.volmax, undefined, 'nothing was recorded: the pass ended with the role');
+    assert.equal(tab.persisted().fam.wantAt.dim, undefined, 'nothing was recorded: the pass ended with the role');
     assert.equal(info().settled, false);
     // …and thinks again
     tab.wantRespond = () => ({ ok: true });
@@ -3937,11 +3984,11 @@ test('a standing request cut off by "this is a parent\'s device" is not lost: a 
     await until(() => tab.wants.length === 2, 'the request is still in the inbox — and is applied');
     await until(() => info().settled && info().ack.st === 'applied', 'the phone is told');
     assert.equal(L.wantText(info()).text, 'בוצע ✓✓');
-    assert.equal(tab.persisted().fam.wantAt.volmax, r.at);
+    assert.equal(tab.persisted().fam.wantAt.dim, r.at);
     // the application that was cut off answers at last — with a refusal
     first({ ok: false, code: 'native' });
     await sleep(30);
-    assert.equal(tab.persisted().fam.wantSt.volmax, 'applied', 'the word on record was never "slow": there is nothing of its to correct');
+    assert.equal(tab.persisted().fam.wantSt.dim, 'applied', 'the word on record was never "slow": there is nothing of its to correct');
     assert.equal(info().ack.st, 'applied');
   } finally { await w.down(); }
 });
@@ -3996,12 +4043,12 @@ test('what the app answers is not trusted to be an answer: a failure is never "d
 
     // (c) a standing request's word is held to the same: "refused", with a word that means
     //     done — or that the lock ended on the device — is "error"
-    const info = () => phone.engine.wantInfo(tab.id(), 'volmax');
+    const info = () => phone.engine.wantInfo(tab.id(), 'dim');
     let max = 40;
     for (const code of ['applied', 'ok', 'released', 'no-such-code', undefined]) {
       tab.wantRespond = () => ({ ok: false, code });
       w.advance(1000);
-      const asked = await phone.engine.setWant(tab.id(), 'volmax', { max: max++, lockKeys: false });
+      const asked = await phone.engine.setWant(tab.id(), 'dim', { pct: max++ });
       await until(() => info().ack && info().ack.at === asked.at, 'the tablet answered');
       assert.equal(info().ack.st, 'error', String(code));
       assert.equal(L.wantText(info()).text, 'לא בוצע — ' + L.ACK_CODES.error);
@@ -4010,13 +4057,13 @@ test('what the app answers is not trusted to be an answer: a failure is never "d
     for (const ok of [1, 'true', {}]) {
       tab.wantRespond = () => ({ ok });
       w.advance(1000);
-      const asked = await phone.engine.setWant(tab.id(), 'volmax', { max: max++, lockKeys: false });
+      const asked = await phone.engine.setWant(tab.id(), 'dim', { pct: max++ });
       await until(() => info().ack && info().ack.at === asked.at, 'the tablet answered');
       assert.equal(info().ack.st, 'error', 'ok: ' + JSON.stringify(ok));
     }
     tab.wantRespond = () => ({ ok: false, code: 'native' });
     w.advance(1000);
-    const last = await phone.engine.setWant(tab.id(), 'volmax', { max: 60, lockKeys: false });
+    const last = await phone.engine.setWant(tab.id(), 'dim', { pct: 60 });
     await until(() => info().ack && info().ack.at === last.at, 'answered');
     assert.equal(info().ack.st, 'native', 'a refusal the catalog knows is said in its own words');
   } finally { await w.down(); }
@@ -4563,13 +4610,13 @@ test('off the screen, the device\'s own volume and screen run at once, and wake 
   } finally { await w.down(); }
 });
 
-test('off the screen, a lock waits for the app (one wake, applied once it is back) while the ceiling applies at once', async () => {
+test('off the screen, a lock waits for the app (one wake, applied once it is back) while the dimming applies at once', async () => {
   const { w, tab, phone } = await pair();
   try {
     tab.engine.setScreen(false);
-    assert.equal((await phone.engine.setWant(tab.id(), 'volmax', { max: 30, lockKeys: false })).ok, true, 'the ceiling was sent');
+    assert.equal((await phone.engine.setWant(tab.id(), 'dim', { pct: 30 })).ok, true, 'the dimming was sent');
     assert.equal((await phone.engine.setWant(tab.id(), 'lock', { on: true, durationMs: 20 * MIN })).ok, true, 'the lock was sent');
-    await until(() => tab.wants.some((x) => x.name === 'volmax'), 'the ceiling applied with the screen off');
+    await until(() => tab.wants.some((x) => x.name === 'dim'), 'the dimming applied with the screen off');
     await until(() => tab.wakes.length === 1, 'the app is woken for the lock');
     assert.equal(tab.wants.some((x) => x.name === 'lock'), false, 'the lock waits for the screen');
     for (let i = 0; i < 12; i++) { w.advance(TICK_MS); w.tickAll(); }
@@ -4577,7 +4624,7 @@ test('off the screen, a lock waits for the app (one wake, applied once it is bac
     tab.engine.setScreen(true);
     await until(() => tab.wants.some((x) => x.name === 'lock'), 'the lock applied once the app is back');
     assert.equal(tab.wants.filter((x) => x.name === 'lock').length, 1, 'applied once');
-    assert.equal(tab.wants.filter((x) => x.name === 'volmax').length, 1, 'the ceiling applied once');
+    assert.equal(tab.wants.filter((x) => x.name === 'dim').length, 1, 'the dimming applied once');
   } finally { await w.down(); }
 });
 

@@ -25,7 +25,7 @@
 
 A parent sees every tablet of the family and **controls the tablet and the kids_player
 app on it from the same app installed on their own phone** — pause, play a specific
-video, lock for a rest, hold the child inside one folder, limit the volume, send a
+video, lock for a rest, hold the child inside one folder, set the volume once, send a
 message, ring a lost tablet. Commands arrive **within seconds**, not minutes.
 
 Control is **per device, not per profile**: two tablets may show the same child, and a
@@ -359,7 +359,8 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   with the family key, but that key lives in the family's backup in the same Drive, so whoever can
   open that Drive can open the clip too: the same trust as the backup and the recorded messages. The
   live view runs only on the local network (no relay), so it cannot be reached from outside the
-  home. Whoever knows the parent code can arm the peek on that tablet until its next restart (§7.2).
+  home. Whoever knows the parent code can arm the peek on that tablet, and that approval then holds
+  across restarts until someone with the parent code takes it away (§7.2, §14.2). It is bound to the family key it was given under: switching remote control off, or replacing that key, takes it away at the first moment the tablet sees the new state.
 
 ## 5. Data layout
 
@@ -369,7 +370,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   pub/stat/<device>            what the device is doing — only while a parent watches  (envelope)
   pub/ack/<device>/<command>   the receipt for one command                             (envelope)
   to/<device>/cmd/<command>    a momentary command                                     (envelope)
-  to/<device>/want/<name>      a desired state: lock | contain | volmax | dim | fx     (envelope)
+  to/<device>/want/<name>      a desired state: lock | contain | dim | fx     (envelope)
   to/<device>/watch            "a parent screen is watching", a 75-second lease        (envelope)
   to/<device>/clk              the server's own timestamp (the clock probe)            (number)
   sig/<session>/<k>            the overt peek's offer and answer (§7.2), and the calls' signalling (§14.4)         (envelope, larger)
@@ -387,7 +388,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   it would lock every device out, and a test fails if one appears.
 - **Names are part of the shape.** A device node must be named like a device id
   (exactly 20 characters, `d` + `[0-9a-z]`), a command or receipt node like a command id
-  (exactly 21, `c` + `[0-9a-z]`), a standing request only `lock | contain | volmax | dim | fx`; an envelope is exactly `{ n, c }` with a 16-character nonce and a bounded
+  (exactly 21, `c` + `[0-9a-z]`), a standing request only `lock | contain | dim | fx`; an envelope is exactly `{ n, c }` with a 16-character nonce and a bounded
   ciphertext. So a stranger's noise can only sit under names a device would have used,
   and its size is bounded per node. The key-shape conditions live on the **leaf**
   `.validate` rules: a `.validate` on a level that only holds children would be
@@ -430,7 +431,7 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
   before the session measured its clock is written again the moment it has.
 - **Status** carries what a parent needs to decide: the screen, the child (profile), the
   folder, the video and its position, volume (as a percent of the device's own steps,
-  rounded up) and its ceiling, whether the buttons are locked, dimming, battery, the lock
+  rounded up), dimming, battery, the lock
   and containment that are on and when they end, and how each desired state ended.
 
 ## 7. Commands — momentary, worthless late
@@ -445,8 +446,8 @@ capture module, `www/js/peek.js`; it is never loosened to a list of exceptions.
 | `exit` | — | 30 s | 10 s | unpin, say goodbye, close the app (locks are records on the device and are still on at the next launch) |
 | `refresh` | — | 5 min | 10 s | pull the family's backup now; the full sync too when no video is playing |
 | `play` | `{ key }` | 30 s | 3 s | open that video — only out of the **active child's own library** as the tablet holds it; refused for a deleted or parked record, a wrapped gift, or anything outside the lock the tablet is held in |
-| `volume` | `{ pct }` | 30 s | 0 | set the media volume (clamped by the ceiling); refused as "not supported" on a device whose volume is not its own — a TV box behind a television |
-| `ring` | `{ sec 3–60 }` | 60 s | 8 s | a siren at full volume with a card saying why. It ends by itself (the tab sends 10 s) or when "מצאנו" is tapped; the previous level is restored after — or the level a parent sent *while* it sounded, which is then the one put back — and the native side re-clamps by itself after two minutes whatever happens. A siren that never got to end is settled too: a remote `exit` ends it first (level put back, then the goodbye), and for an app closed or killed while it sounded the level owed is on disk (`remote:ring`) before the volume goes up — the next launch puts it back, only ever **downward** (pure `ringLeftover`), never on a level somebody has since turned down. While it rings nothing starts a video or changes the screen (`busy`) |
+| `volume` | `{ pct }` | 30 s | 0 | set the media volume once, as a percent of the device's own steps; nothing holds it afterwards, and the child changes it again with the device's buttons. Refused as "not supported" on a device whose volume is not its own — a TV box behind a television |
+| `ring` | `{ sec 3–60 }` | 60 s | 8 s | a siren at full volume with a card saying why. It ends by itself (the tab sends 10 s) or when "מצאנו" is tapped; the previous level is restored after it ends, or the level a parent sent *while* it sounded, which is then the one put back. A siren that never got to end is settled too: a remote `exit` ends it first (level put back, then the goodbye), and for an app closed or killed while it sounded the level owed is on disk (`remote:ring`) before the volume goes up — the next launch puts it back, only ever **downward** (pure `ringLeftover`), never on a level somebody has since turned down. While it rings nothing starts a video or changes the screen (`busy`) |
 | `say` | `{ text ≤300, speak }` | 2 min | 5 s | a card with the text, optionally read aloud; the video waits under it. A message that is NOT read aloud ends the voice of the one before it |
 | `media` | `{ file, auto }` | 2 min | 0 | a card with a recording the parent made — a video or a voice note — fetched from the family's Drive by its file id and played when the child presses ▶, or at once with `auto`. Refused when this device is not connected to the family's Drive, when Drive holds no such recording, or when it cannot be fetched or played here (§7.1) |
 | `peek` | `{ action: 'start' \| 'stop', session }` | 2 min | 0 | the overt peek (§7.2): on a tablet that is **armed** behind the parent code, a clip of up to two minutes under a banner and a chime, and a live view on the same network; `stop` ends it. Refused as `not-armed`, `not-foreground`, `peeking`, `covered`, `no-permission` or `native`; the phone does not offer it to a tablet below 1.3.0 (`peekSupported`) |
@@ -686,10 +687,12 @@ Built in v1.3.0; not yet run on a device (TESTING.md, "Overt peek (v1.3.0)").
   session}`; a stop is `peek {action: 'stop'}`. `session` is `s` followed by 19 lowercase letters or
   digits (`SIG_SESSION_RE` in `remotelogic.js`; the rules admit the same shape under `sig`). The engine
   refuses any other value as `bad`, so the tablet never acts on a malformed one.
-- **Arming (device-local).** A switch in the tablet's own remote tab, behind the parent code. It is
-  held in memory only, so it is **off after every restart of the app**, and it is never synced or
-  sent over the wire. Arming asks Android for the camera and the microphone; both must be granted,
-  or it stays off. Taking it away ends a running peek
+- **Arming (device-local).** A switch in the tablet's own remote tab, behind the parent code. The
+  approval is kept in that device's own preferences (`remote.peek.armed`, `'1:' + tag` of the family key it was given under, or `'0'`), read once
+  at boot, so it **survives every restart of the app** until someone with the parent code takes it
+  away (§14.2). Switching remote control off, or replacing the family key, takes it away too, at the first moment the tablet sees the new state (boot, or the settings write that brings it), also when the app was closed. It is never synced or sent over the wire. Arming asks Android for the camera and the
+  microphone; both must be granted, or it stays off, and an approval the device's store refuses is
+  not kept. Taking it away ends a running peek
   first (`disarmed`).
 - **Refusals, in order** (`judgePeek`, `peeklogic.js`): `native` (no capture on this device),
   `not-armed`, `not-foreground`, `peeking` (one at a time), `covered` (a website or a full-screen
@@ -736,22 +739,23 @@ Built in v1.3.0; not yet run on a device (TESTING.md, "Overt peek (v1.3.0)").
 |---|---|---|
 | `lock` | `on`, `afterMs` (0–12 h), `durationMs` (0 = until released), `tablet` | "N more minutes, then rest": a countdown chip, then the app's own rest screen. `tablet: true` also asks Android to pin the screen (best effort) |
 | `contain` | `mode: app \| folder \| site \| off`, `folderId` (folder), `siteId` (site: `sc:` + 8 hex, one of the tablet's own approved sites), `durationMs`, `grain` (site only: `page` = the page the child is on when the lock arrives, named by the tablet; absent = the whole site) | the app's own padlock: held in the app, in one folder, on one approved website, or on the page the child is on (v1.2.1, §8.1; `grain` v1.3.0). A `mode` this build does not know is refused, never read as a release; `off` is the one release (v1.3.2) |
-| `volmax` | `max` 0–100, `lockKeys` | a ceiling on the media volume; optionally the volume buttons do nothing (the level is held where it is). A percent maps DOWN to the device's own steps and a positive one never to silence; what the phone is shown never reads above the ceiling. On a fixed-volume device (a TV box behind a television) a real ceiling **and a button lock** are refused ("not supported") rather than stored — the system handles those keys there; removing a limit always works |
 | `dim` | `pct` 0–100 (0 = off) | the app window's brightness, never below 5% — below that a tablet looks switched off, and a child who cannot see the screen cannot be shown why |
 | `fx` | `off`: `true` or `false` (`true` = the call effects are off on this device) | the device's own call effects (§14.4b): off HIDES the effects tray, drops every effect at once (mid-call too; the call goes on), sends no reaction and gives no quality line; on brings them back. Stored on the tablet only (`remote.call.fx.off`, never in the Drive document) and reported in its status as `fx: 'on' \| 'off'`, which is the one state the phone shows. A tablet below 1.3.2 is not offered the switch (`FX_FROM`). Released by the tablet's own release-all, behind the parent code |
+
+- **`volmax` is retired (unreleased, 31.12.2026).** The media volume is set once, with `volume` (§7), and nothing holds it afterwards: the child changes it again with the device's buttons. A `volmax` still sent by an older phone is an unknown standing request: no tablet remembers it or even judges it. The rules and the emulator keep admitting its shape on purpose, so nothing needs redeploying.
 
 - **Applied once per stamp**, and only if still valid at that moment: a "lock for 30
   minutes" that reaches a tablet 40 minutes later is answered `expired` and never
   applied. Durations travel as durations, resolved against the server clock — neither
   device's own clock stretches a lock.
 - **After that the tablet's own mechanism holds it.** The lock becomes a record on the
-  device (`remote:lock`), the containment becomes the padlock's own stamps, the ceiling
-  and the dimming become device settings re-applied at every launch. The remote lock is
+  device (`remote:lock`), the containment becomes the padlock's own stamps, and the dimming
+  becomes a device setting re-applied at every launch. The remote lock is
   the *device's*: it holds on the profile picker too, and across a force-close.
 - **Decided on 28.12.2026, in the code since v1.3.2.** When the lock record cannot be written, the lock is not applied, neither in memory nor on disk, and the phone is answered "not done", the same rule as for commands. `setRemoteLock` (`app.js`) writes the record first and changes nothing when the write is refused; `test/remote-wiring.test.mjs` pins it.
 - **The hard promise.** Everything a phone set is released on the tablet with the
   parent code: the rest screen's own "open for parents", the padlock, and — for the
-  ceiling and the dimming, which have no screen — a "release everything set from afar on
+  dimming, which has no screen — a "release everything set from afar on
   this device" control in the parent screen there.
 - **A released state stays released.** The want was consumed when it was applied, so
   coming back from the background does not re-impose it. The phone hears how it ended —
@@ -854,8 +858,8 @@ in the gallery. A video card's website return goes to the locked site too (`site
 - An approval during a site lock keeps the child on the locked site, by design: an approval must
   never be a way out of a lock.
 - Within the locked site, the viewer's host rules decide what opens, as for any locked site.
-- A containment want whose `mode` is none of app, folder, site or off is refused (v1.3.2). Before v1.3.2 it read as `off`, which ended a containment lock (`remotelogic.js`, `containPlan`). The dimming reads a bad value as none, because the one unsafe reading of a bad dim is a dark screen (`dimLevel`). The volume ceiling reads a bad value as no ceiling, because a corrupted policy must never mute a tablet nobody limited (`applyVolumeCeiling`). **Decided on 28.12.2026, in the code since v1.3.2:** the refusal happens at the read. The tablet ignores such a want as it ignores any malformed standing request (`readWant` returns nothing, so nothing is applied and nothing is answered), the lock it would have ended stays, and the phone's panel can send only the four modes. `containPlan` refuses the mode as well, as a second layer.
-- **A store that refuses a standing request (v1.3.2).** A lock or a release is written first: if the store refuses the write, nothing changes, the phone is told "not done" (`error`), and a refused release leaves the lock standing. A volume ceiling or a dimming level is applied on this device for the session and the phone is still told "not done", because a restart would give the stored value. The rest stamp (`remote:rested`, written when a lock that held the tablet ends) is best-effort: if the store refuses it, the lock is kept and a restart forgets the rest. A containment lock writes several keys, which is not one transaction, so a refusal midway can leave some of them written. That is a bound, stated here and not fixed.
+- A containment want whose `mode` is none of app, folder, site or off is refused (v1.3.2). Before v1.3.2 it read as `off`, which ended a containment lock (`remotelogic.js`, `containPlan`). The dimming reads a bad value as none, because the one unsafe reading of a bad dim is a dark screen (`dimLevel`). **Decided on 28.12.2026, in the code since v1.3.2:** the refusal happens at the read. The tablet ignores such a want as it ignores any malformed standing request (`readWant` returns nothing, so nothing is applied and nothing is answered), the lock it would have ended stays, and the phone's panel can send only the four modes. `containPlan` refuses the mode as well, as a second layer.
+- **A store that refuses a standing request (v1.3.2).** A lock or a release is written first: if the store refuses the write, nothing changes, the phone is told "not done" (`error`), and a refused release leaves the lock standing. A dimming level is applied on this device for the session and the phone is still told "not done", because a restart would give the stored value. The rest stamp (`remote:rested`, written when a lock that held the tablet ends) is best-effort: if the store refuses it, the lock is kept and a restart forgets the rest. A containment lock writes several keys, which is not one transaction, so a refusal midway can leave some of them written. That is a bound, stated here and not fixed.
 - The containment commands name no profile, for app, folder and site locks alike. A lock applies to the
   tablet's ACTIVE profile when it arrives. If the child switched profile between the phone's picker and
   the press, the site is looked up in the new profile: it is refused `no-site` unless that profile
@@ -899,7 +903,7 @@ the code, and both are pinned by tests.
   (`remoteQuit`) stops the service before the connection closes. `syncService` is the only place that
   starts or stops it.
 - **The screen rule (R11).** A command or a want that needs the app is not judged, remembered or
-  answered while the screen is off. The four silent verbs `volume`, `screen`, `volmax` and `dim`
+  answered while the screen is off. The three silent verbs `volume`, `screen` and `dim`
   (`SILENT_VERBS`) run at once and wake nothing, and so does a call's `cancel` (v1.3.2, N3: it only
   ends a ring and wakes nobody); everything else waits. A waiting command stays in the
   mailbox, and the app is woken once for it (`wakeScreen` → `remoteWake` → a high-priority notification
@@ -1025,18 +1029,16 @@ line a parent reads is produced by the pure layer (`remotelogic.linkText`, `want
 
 ### 10.1 The self-check (v1.3.2)
 
-Four groups, in this order. The press runs the first three and never a sound or a wake; the sound group is never run by it. Two of the three are not free of effect (below): the device status read applies the parent's volume limits, and the links check spends one YouTube quota unit.
+Four groups, in this order. The press runs the first three and never a sound or a wake; the sound group is never run by it. One of the three is not free of effect (below): the links check spends one YouTube quota unit.
 
 1. **Database** — the engine's own rows (§12): the cipher, the clock, an encrypted round trip, and the probes that
    the rules *deny* what they must (writes, reads, shape, names, the standing request `fx`, the clock). Each probe writes and removes its own node. The standing-request probe writes under a random device id of its own, never under this device's inbox, so a standing request that a parent's phone writes into this inbox while the probe runs is not removed with it. When the database address cannot be read, the group is one ❌ line that says so. When the clock cannot be measured, nothing below it can be judged: the rules group is one ➖ line that says "לא נבדקו: מדידת השעון נכשלה", and the failing clock row stays.
-2. **Device** — notifications, camera and microphone, device admin, location (optional), the wake token, the battery, the app
-   version. Not write-free: the status read (`getDeviceStatus`) applies the parent's volume limits on every read. It lowers the
-   media volume to the parent's ceiling when the volume is above it, and while the buttons are locked at a level it puts that
-   level back, which can move the volume either way.
+2. **Device** — read-only. Notifications, camera and microphone, device admin, location (optional), the wake token, the battery, the app
+   version. The status read (`getDeviceStatus`) only reads the volume, the brightness and the battery: it changes nothing, the media volume included.
 3. **Links** — Google Drive (a silent read, never a sign-in prompt), the YouTube key (one YouTube quota unit per press: a video
    id that does not exist; a 403 is recorded in the app's key state exactly as a real call records it), and the wake relay's
    configuration. The press spends that unit, so this group is not free of cost.
-4. **Sound** — a test ring (`SELF_RING_MS`, 4 s, the app's own tune at the parent's ceiling) and a self-wake (a plain
+4. **Sound** — a test ring (`SELF_RING_MS`, 4 s, the app's own tune at the tablet's own media level) and a self-wake (a plain
    wake of this device through the relay, to its own token). Each is its own button, behind a warning, and runs only
    when pressed.
 
@@ -1049,7 +1051,10 @@ already sounding (A5), so a self-check never silences a real ring.
 The judgement is pure (`selfchecklogic.js`, which imports only `remotelogic.js`): one judge per probe, a doubt is never
 ✅, and a probe that throws is ❌ with a fixed reason and no text of its own. The platform reads answer with their own `ok` (`platform.js`: `mediaPermissions`, `adminStatus`, `locationPermission`, `fcmTokenRead`, `notificationsRead`): an answer this build cannot give (no bridge, or no literal `ok`) is ⚠️ "לא נבדק כאן", and a call that failed is ❌ "לא נבדק: שגיאה", because a failed native call is not a build that cannot check. A probe that does not answer within `CHECK_TIMEOUT_MS` (15 s) is ⚠️ "לא ענה בזמן, נסו שוב": a slow network is not a broken device. The checks of one press run together (`runChecks`), so the press waits for its slowest check, never for the sum of them. The probes are built in `selfcheck.js`,
 the only module that reaches the platform, Drive, YouTube, the relay and the sound, and `app.js` hands them to the tab.
-The self-wake is stamped with `remotehost.remoteWakeNow()`, the same clock a real wake uses. A self-wake confirms only
+The self-wake is stamped with `remotehost.remoteWakeNow()`, the same clock a real wake uses. On a device that holds no relay
+address or secret the self-wake sends nothing and its row is ➖ "לא נבדקה — ממסר ההשכמה לא מוגדר במכשיר הזה" (the probe's
+own code `unset`, a skip): the relay's row already warns that it is not set up, and ❌ is kept for a relay that was asked
+and did not answer (`unavailable`). A self-wake confirms only
 that the relay and Google accepted the request: whether the notification arrived is for the parent to look at, since the
 app has no receipt from the notification (a known bound: a native receipt would need Java changes, not made here).
 
@@ -1074,12 +1079,12 @@ names no capture API; the self-wake uses the phone's own clock; the report is bu
 | `drivemedia.js` | the Drive door for recordings — upload, info, download, sweep — over the WebView's own `fetch`; it is **handed** its token and never signs in | `medialogic` |
 | `peeklogic.js` | the pure half of the overt peek (§7.2): the session's shape, the refusal order, the clip's name and ownership, the retention plan, the Drive queries, the playback type | nothing |
 | `peek.js` | the overt peek (§7.2): the arming switch, the banner and the chime, the one module that names a capture API, the clip's seal and upload, the live view | `peeklogic`; everything else is injected |
+| `peekwait.js` | the phone's wait for a peek's clip (§14.2): the mark read every 5 s on the monotonic clock, the fifteen-minute expiry, the stored waits | `peeklogic`; every I/O injected |
+| `ui/peekbubble.js` | the outcome note (§14.2): `createPeekBubble(deps)`, one sticky element, the newest three outcomes, kept on this phone until a tap (`remote.peek.notes`) | `remotelogic`, `peeklogic`; the store is injected |
 | `ui/remotepanel.js` | the tab | remotehost, remotelogic, medialogic, search, db, modal, toast |
 | `app.js` | the handlers: what "pause" does on this screen; the cards and the recorded message's player; the status; the wiring (the one `driveMedia` door is built here) | all of the above |
 
-Native (`KidsNativePlugin`, both copies): device status, media volume, the volume policy
-(ceiling + locked keys, enforced on the volume keys in `MainActivity.dispatchKeyEvent`
-and by a volume-changed receiver), window brightness, text-to-speech. The manifest gains
+Native (`KidsNativePlugin`, both copies): device status, the media volume (one set; no policy, so the volume keys reach the system and nothing holds them), window brightness, text-to-speech. The manifest gains
 two package-visibility `<queries>` entries — the speech engine, and the camera app that
 "צילום סרטון" hands the parent (without it the button quietly opens the file picker on
 Android 11+). The manifest declares **thirteen** permissions since v1.3.0: the six of v1.2.x,
@@ -1281,8 +1286,8 @@ Design constraints (all implemented in v1.3.0, §7.2):
 - **Retention:** clips sit in their own Drive folder, with their own tag, and are deleted for good after
   30 days by whichever device next opens the app. No server runs a clock, so a clip can outlive 30 days
   if no device is opened in that time. Accepted.
-- **Arming:** the device switch is off after every restart of the tablet's app. Turning it on again needs
-  the parent code on the tablet.
+- **Arming:** the approval is kept on the tablet across restarts of its app (`remote.peek.armed`), until
+  the parent takes it away, and it is bound to the family key it was given under: switching remote control off or replacing that key takes it away too. Arming and taking it away both need the parent code on the tablet.
 - **Permissions:** `CAMERA` and `RECORD_AUDIO` approved, for video and sound. The manifest's six-permission
   pin became nine (MODIFY_AUDIO_SETTINGS is the third, which the WebView's audio grant requests
   with RECORD_AUDIO), changed on purpose, with the guards reshaped for the one module. Since v1.3.0
@@ -1295,6 +1300,60 @@ Design constraints (all implemented in v1.3.0, §7.2):
 - **Decided in the build:** the capture route is the WebView's `getUserMedia` with `MediaRecorder`, and
   the live view is WebRTC over the `sig/` nodes on the local network, with no relay. The device session
   confirms both.
+
+### Feedback to the parent — the entry line, the mark, the wait and the bubble (decided with the user on 31.12.2026; built, not yet run on a device)
+
+The parent's phone hears about a peek at both ends, and says so where the parent is looking.
+
+- **At acceptance.** The tablet's `ok` answer to a `peek` start is the moment the phone's wait
+  begins (`peekWait.begin`, from the viewer's `accepted` callback). The live box says so at once,
+  in the words the user chose: "הטאבלט נכנס להצצה. הסרטון יהיה מוכן בעוד מספר דקות."
+  (`PEEK_WAIT_TEXT.waiting`). A refused start begins nothing.
+- **The tablet's mark.** The tablet writes ONE mark into the peek's own mailbox,
+  `sig/<session>/peekclip` = `{type: 'clip', state}`, once its outcome is known. `ready` only after the
+  upload succeeded, and only for a
+  clip that is in Drive. Every other outcome is `failed`: a seal that fails, a refused upload, a
+  peek that ends with nothing to upload. A clip that is not known to be in Drive is
+  never announced as ready. A clip that cannot come is reported at once when the tablet knows it, and
+  otherwise it expires as described below.
+  The mark is written UNLISTED (`sigPut` with `journal: false`): the tablet's start-up sweep
+  removes only what it listed, so a phone that was away still finds the mark.
+- **The wait.** While a wait is open the phone reads the mark every 5 s (`PEEK_WAIT_POLL_MS`).
+  The wait counts the app's LIVE time on the monotonic clock (`performance.now()`), never the
+  wall clock, and one look adds at most 10 s (`PEEK_WAIT_MAX_STEP_MS`): a phone that slept for an
+  hour has not watched fifteen minutes run. A wait ends
+  - on a mark, `ready` or `failed`, at the next look; or
+  - as **expired**, once it has spent fifteen minutes (`PEEK_WAIT_MS`) AND a read reached the
+    mailbox and found no mark. A read that failed (offline, no engine) says nothing about the
+    clip and never expires a wait. A value that opens under no name (`noise`) is a read that found
+    nothing, so it cannot hold a wait open for ever.
+
+  Every outcome removes the mark, the expired one included.
+- **Across restarts.** The open waits are kept in this phone's own preferences (`remote.peek.wait`:
+  a list of `{session, spent}`; a device preference, never synced). The time they have spent is
+  written every 30 s of live time and on every outcome. A wait the app was closed in is taken up at
+  the next start: its mark is read there, and its outcome shows there. A stored list that cannot be
+  read starts nothing.
+- **The bubble and the line.** The outcome is said once, in a sticky note at the bottom of the
+  screen (`ui/peekbubble.js`). It stays until it is tapped and keeps the newest three outcomes. The
+  outcomes not yet tapped away are kept on the phone (`remote.peek.notes`, a device preference, never
+  synced): a note the parent did not tap before the app closed is shown again at the next start,
+  oldest first, and a tap stores the empty list. The live box shows the line of the newest wait
+  (`peekWaitText`); a restart takes up the stored waits again (`remote.peek.wait`). A failure and an
+  expiry are shown as errors. A `ready` outcome also reads the clip list again.
+
+**Bounds, stated.** (1) The fifteen minutes are the app's live time: while the app is closed
+nothing counts, so a wait can outlive the day, and its outcome shows at the next open. The wall
+clock is not used, as CLAUDE.md requires for every interval.
+(2) The mark is one unlisted write, and the tablet does not retry it. If it is lost, the parent sees
+"not arrived" after fifteen minutes of live time although the clip may be in Drive; the expiry
+line tells the parent to look in the list and try again. (3) A peek whose acknowledgement was lost on the
+way back starts no wait, though the tablet may still record. Its mark is never read, and nothing
+removes it: it is unlisted, so no sweep takes it, and only a key replacement does (it empties the old
+family's mailbox). A mark that lands after its wait expired, and the mark of a wait the five-wait cap
+dropped (a newer wait drops the oldest without removing its mark), stay there the same way. The
+signalling mailbox has no count cap in the rules (see "The signalling mailbox has no count cap" under §7).
+(4) The outcome note is kept on the phone until it is tapped (`remote.peek.notes`). A tap in the instant the app closes may leave the note for the next open, because the write is not awaited when the app closes. Switching remote control off or replacing the family key does not clear the note; only a tap does. A read of the stored list that fails writes nothing in that run, so the stored list stays as it was.
 
 ### 14.3 Phase 2 — the wake, device-admin screen-off and location: built in v1.3.0, not yet run on a device
 
@@ -1395,8 +1454,8 @@ choice was made. What was built:
   `locationlogic.judgeLocate`, in this order: `native` (no location bridge — a browser), then
   `not-armed`, `not-foreground`, `no-permission`; the first failure is the answer (`loc-<code>`).
 - The switch: "איתור מיקום במכשיר הזה" in the tablet's remote tab, behind the parent code, kept in
-  THIS device's Preferences (`remote.loc.armed`), OFF by default, never synced. Unlike the peek's
-  arming it survives a restart of the app.
+  THIS device's Preferences (`remote.loc.armed`), OFF by default, never synced. Like the peek's
+  arming, it survives a restart of the app.
 - The permission is READ (`locationPermission`), never asked for during a read — a system dialog
   would land on the child's screen. It is ASKED at arming only: the parent's own press, behind the
   parent code, runs `setLocArmed` → `platform.locationRequest` → `KidsNative.locationRequest`, which
@@ -1657,9 +1716,8 @@ inside the app and out of it.
   manifest; no permission added) on channel `kp_call` (IMPORTANCE_HIGH, no channel sound, a vibration). Its
   notification reads "שיחה נכנסת" / "ההורה מתקשר" — it names no one — and opens MainActivity from its content and
   full-screen intent. The service plays the in-app tune (`CALL_RING_NOTES`, mirrored in Java;
-  `test/call-ring.test.mjs` compares the two tables) on the media stream, so the parent's ceiling applies. The
-  ceiling is written natively by `setVolumePolicy` to `kp_audio`/`ceiling`, and the ring only ever lowers the volume
-  to it. The calls switch is kept natively too, and the value pushed is the device's calls switch AND every profile's
+  `test/call-ring.test.mjs` compares the two tables) on the media stream, at the tablet's own level: nothing reads or writes a
+  ceiling, and the ring sets no volume. The calls switch is kept natively too, and the value pushed is the device's calls switch AND every profile's
   switch: `pushCallSwitch` writes `kp_call_switch`/`on` through `setCallRinging` (default ON), and a call's wake rings
   nothing while it is off. A closed app has no profile open, so the picker's rule applies to it (v1.3.2): a ring that a
   profile has switched off is not sounded, because the app would refuse it at the picker anyway. The app pushes the value
@@ -1701,13 +1759,12 @@ wakes anyone.
   time, so the tablet cannot tell a cancelled call from a fresh one. A fix needs a timestamped wake or a relay change;
   neither is built. This is an open question for the user.
 - **A refused notification permission (v1.3.2, N1).** The service does not check the notification permission before it
-  rings. Without it the melody still plays under the parent's ceiling, and Android suppresses the full-screen call
+  rings. Without it the melody still plays at the tablet's own level, and Android suppresses the full-screen call
   notification. Whether a refused permission should stop the ring is an open question for the user. Not verified on a
   device.
 - **Floating window (v1.3.2, V10).** Leaving the screen clears the app's visible flag (`MainActivity.onPause`), and a floating video is the app leaving the screen. So a parent's call that rings while a video floats sounds the app's own tune beside the floating video. It is not a lock bypass: the native ring checks the lock (`lockedAgainstCalls`) before it sounds, and a floating video does not skip that check. Not verified on a device.
 - **Native hardening (v1.3.2, N4–N7; both java copies).** A start removes the finish timer before it arms its own, so two
-  starts never stack two timers (N4). The parent's ceiling is applied again every 500 ms while the track plays
-  (`RECLAMP_MS`), so a volume press during the ring cannot exceed it, and the re-clamp stops with the track (N5). The wake
+  starts never stack two timers (N4). The ceiling re-clamp of N5 (`RECLAMP_MS`, every 500 ms) is retired with the ceiling: the ring has no level of its own, so a volume press during it changes the ring like any other sound. The wake
   for a refused start sits in its own `try`, so the ring still ends and the service returns (N6). A track that did not
   start is released on every way out (N7).
 - **Who is woken.** A PARENT's call wakes an offline tablet the way a command does (`wakeFirst`, `wakePlan`): at most once a
@@ -1770,7 +1827,7 @@ it is recorded here, not fixed. The same kind of bound applies to a call's `from
   known gap: a parent-started group call under a folder or site lock can leave the locked tablet unlinked to a sibling,
   because the roster dials it would make are refused. Narrowing the rule to the rest break alone is the alternative; it
   was not taken.
-- **Bounds, stated not fixed.** A tablet on mute rings silently: the ceiling only lowers the volume. On Android 14
+- **Bounds, stated not fixed.** A tablet on mute rings silently: the ring plays at the tablet's own level, so a level of 0 is silence. On Android 14
   and later the full-screen launch needs "Full screen notifications" allowed for the app (Settings → Apps → Special
   app access); without it the wake arrives as a heads-up notification and the child taps it. The relay's quota is
   shared with commands. A tablet on v1.3.0 or 1.3.1 (call-capable, but without this ring) receives the call's wake as
@@ -1779,13 +1836,13 @@ it is recorded here, not fixed. The same kind of bound applies to a call's `from
 - **Resolved (review F5, A2): a call and a plain wake no longer share one in-flight wake.** `commandMayGo` keys its in-flight wake by the kind (`wakeKey`, `remotehost.js`): a call joins only a call's wake, and a plain command only a plain one, so a call never goes out without `c: 'call'` by joining a wake sent for something else. Two calls to one device still share one wake.
 - **Verified so far.** Node: `call-ring-rules` (the tune, the ring's timeline, the reach arithmetic, the wake kind),
   `call-ring-glue` (the sound over a fake AudioContext, the platform wrappers), `call-app-wiring` (the overrides and
-  the imports, the refused call's stop), `call-ring` (the service's order, channel, ceiling, end and start guard, the
+  the imports, the refused call's stop), `call-ring` (the service's order, channel, end and start guard, the
   calls switch's default and write, the manifest), and `remote-native` (the seven pinned pairs, byte-identical). The lock windows: `call-lock` (the three sources, what is over is dropped, junk holds nothing, a phone's lock, a rest break, a folder or site lock, and the command gate under any lock), `call-ring-glue` (`setCallLock` hands the windows under the key the ring reads, and answers false where it cannot), `call-app-wiring` and `remote-wiring` (the push points, the one reader of the rest break, the judging of a command under a lock), `wakelogic` and `remotehost-wake` (the parent's label only beside a call and signed after its kind; a parent's plain wake goes out unlabelled), `call-ring` (the store's order, its fail-closed reads and its element check), and, in `remote-wiring`, the wait branch, which reads the sender's card only until the wake for that command has gone.
   Planted regressions: 23 on the native guards, 12 on the pure rules and their pins, 14 on the glue, and 12 on the
   calls switch (its native guard, its push at boot and on every change, the refused call's stop, the wrapper). The lock windows: 40 planted regressions, of which 36 went red on the test that owns them, each for its own reason; the other 4 were equivalent and were not pinned but deleted: `remotelogic.remoteLockWindow`'s `expired` clause (`evalRemoteLock` already answers 'off' for an expired lock), the `typeof` checks beside `Number.isFinite` in `callLockPair` and `callLockedAt`, and the `kind === 'call'` guard in `remotehost.wakeFirst` (`sendWake` already sends the label only beside a call). The
   debug build compiles and packs (`assembleDebug`, 2026-12-27: BUILD SUCCESSFUL). `aapt2 dump badging` on the packed APK (`com.assaf.kidsplayer.dev`, versionName 1.3.1-dev) lists the same 19 `uses-permission` entries as the build before this change, so v1.3.2 adds no permission to the
   manifest. **Not run on a device**: delivery to a closed tablet, the notification and its full-screen launch, the
-  loudness at the ceiling, each stop path, the switch with the app closed, the lock windows (four items under the heading below: a call from a device that is not a parent's under a lock, a parent's call under a lock, a rest break maturing while the app is closed, a folder or site lock set from a phone), and the relay redeployed. The device items are in [TESTING.md](TESTING.md), "Call ring while the
+  loudness at the tablet's own level, each stop path, the switch with the app closed, the lock windows (four items under the heading below: a call from a device that is not a parent's under a lock, a parent's call under a lock, a rest break maturing while the app is closed, a folder or site lock set from a phone), and the relay redeployed. The device items are in [TESTING.md](TESTING.md), "Call ring while the
   app is closed (v1.3.2)".
 - **Verified after the independent review (28.12.2026).** Node: `call-review-fixes` (nine tests: the rest edge's pure
   rules and its wiring, the refusal rule, the dial's order under the lock, the room's look, the mute hook and their

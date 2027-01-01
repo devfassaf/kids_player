@@ -230,7 +230,7 @@ test('the catalog: fx is a standing request with a strict shape; the status carr
     'exactly one key, a boolean');
   assert.match(RLOGIC, /export const FX_FROM = '1\.3\.2';/, 'the version gate the phone uses');
   assert.match(RLOGIC, /fx: o\.fx === 'on' \|\| o\.fx === 'off' \? o\.fx : null,/, 'the status reads only on or off');
-  assert.match(RLOGIC, /export const SILENT_VERBS = Object\.freeze\(\['volume', 'screen', 'volmax', 'dim'\]\);/,
+  assert.match(RLOGIC, /export const SILENT_VERBS = Object\.freeze\(\['volume', 'screen', 'dim'\]\);/,
     'the switch is NOT silent: it waits for the screen, like a lock (a decision, REMOTE_CONTROL.md §8.2)');
   const rules = read('firebase/database.rules.json');
   assert.match(rules, /\$name === 'fx'\)/, 'the deployed rules admit the want node');

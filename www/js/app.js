@@ -15,7 +15,7 @@ import { onAppResume, onAppPause, onBackButton, exitApp, prefGet, prefSet, prefR
   siteViewerAvailable, openSiteViewer, closeSiteViewer, siteViewerCurrentUrl, clearSiteData, onSiteEvent,
   setOrientation, httpGetBlob, audioMode, startBackgroundPlayback, stopBackgroundPlayback, onPlaybackCommand, ensureNotificationPermission, notificationsGranted,
   pipSupported, setPipState, onPipChanged, onPipHidden, setKioskGuard, allowLeave,
-  deviceStatus, mediaPermissions, setDeviceVolume, setVolumePolicy, setScreenBrightness, speakText, stopSpeaking, callRingStop, setCallRinging, setCallLock } from './platform.js';
+  deviceStatus, mediaPermissions, setDeviceVolume, setScreenBrightness, speakText, stopSpeaking, callRingStop, setCallRinging, setCallLock } from './platform.js';
 import { canonicalSitePrefix, ruleCandidatesFor, ruleIdFor, shortcutIdFor,
   extractSiteIconFromHtml, rulesForLockedSite, rulesForLockedPage } from './weblock.js';
 import { runMigrationIfNeeded } from './migrate.js';
@@ -31,6 +31,7 @@ import { PAGE_VIDEOS, PAGE_WATCH, PAGE_FOLDERS, AVATARS,
 import { confirmKid, askKid, alertKid, mountModal, isModalOpen } from './ui/modal.js';
 import { rankItems, readRecentSearches, pushRecentSearch } from './search.js';
 import { toast } from './ui/toast.js';
+import { createPeekBubble } from './ui/peekbubble.js';
 import { planAutoplay, autoplayNextTarget, nextInOrder, previewEmbedUrl, previewBubbleButtons,
   resumeStartAt, resumeSaveDecision, watchedFraction, nowPlayingChannel,
   fullscreenOrientation, planCallResume, backgroundPlayDecision, mediaSessionActive, opensFullscreen,
@@ -66,18 +67,19 @@ import { playUnwrap, playRing, stopRing, playCallRing, stopCallRing } from './ui
 import { mountRemotePanel } from './ui/remotepanel.js';
 import { mountSettingsDevices } from './ui/settingsdevices.js';
 import { selfCheckProbes } from './selfcheck.js';
-import { configureRemote, remoteForeground, remoteQuit, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch, remoteWakeFor, remoteWakeNow } from './remotehost.js';
+import { configureRemote, remoteForeground, remoteQuit, remoteWatch, remoteRefresh, remoteStatusChanged, remoteWantEnded, remoteNow, remoteTouch, remoteWakeFor, remoteWakeNow, familyKeyTag } from './remotehost.js';
 import { makeDriveMedia } from './drivemedia.js';
 import { DRIVE_FOLDER_MIME } from './gdrivepub.js';
 // the overt peek (v1.3.0): the tablet's one capture (peek.js) and the phone's viewer, both wired below
 import { createPeekCapture, createPeekViewer, createCallMedia } from './peek.js';
+import { createPeekWait } from './peekwait.js';
 // the live call (v1.3.0; v1.3.2: a room of pair controllers): its screens and its pure rules, wired below runRemoteCommand
 import { createCallRoom } from './callroom.js';
 import { mountCallPanel } from './ui/callpanel.js';
 import { judgeRing, readCallValue, callableDevices, callCapableRecords, endReasonText, muteRefusedText, CALL_ACK_WAIT_MS, videoCallsAllowed, videoDecidingIds, VIDEO_CALLS_KEY, VIDEO_EFFECTS_KEY, profileEffectsRead } from './calllogic.js';
 import { lookOf, readLookValue, fxOffAtBoot, fxUnreadAtBoot, fxSelfAtBoot, fxRefusalCode, heldFxFrom, CALL_FX_OFF_VALUE, CALL_FX_SELF_OFF_VALUE, effectsNow } from './callfx.js';
 import { restEdge } from './callroomlogic.js';
-import { readPeekValue, peekClipType, peekKeepUntil } from './peeklogic.js';
+import { readPeekValue, peekClipType, peekKeepUntil, PEEK_ARMED_PREF, readPeekArmedTag, peekArmedValue, PEEK_WAIT_PREF, PEEK_NOTE_PREF } from './peeklogic.js';
 import {
   MEDIA_ANSWER_WAIT_MS, MEDIA_DECODE_WAIT_MS, mediaRefusal, mediaFirstAnswer, mediaLoadedPhase, mediaShownKind, mediaCardView, mediaPhaseOn,
   mediaCardFocus
@@ -10707,7 +10709,7 @@ function wire() {
  *    there in the open, where whoever holds the tablet sees it.
  *  - A LOCK SET FROM AFAR OPENS WITH THE PARENT CODE HERE. The remote lock rides the
  *    break screen (פתיחה להורים), the containment lock its own padlock, and the device
- *    levers (volume ceiling, dimming) are released from the parent screen —
+ *    levers (dimming, the call effects) are released from the parent screen —
  *    remoteLocalRelease. A phone that is lost, flat or offline can never strand a tablet.
  *  - A WANT IS APPLIED ONCE, THEN THIS DEVICE OWNS IT. Everything below writes the
  *    tablet's OWN record (Preferences, its local clock); nothing remote "holds" a state,
@@ -10718,7 +10720,7 @@ function wire() {
 // first-run screens only an adult walks through. Nothing may navigate or start a video
 // under their hands (remotelogic.commandGate).
 const REMOTE_PARENT_VIEWS = ['parent', 'pin', 'locksetup', 'pick', 'folderpick', 'connect', 'tour', 'whatsnew', 'create-profile'];
-const REMOTE_VOLPOLICY_KEY = 'remote:volpolicy'; // { max, lockKeys } — the DEVICE's, not a profile's
+const REMOTE_VOLPOLICY_KEY = 'remote:volpolicy'; // RETIRED: a parent's volume level is never held; applyRemoteDevicePolicy clears a stored one
 const REMOTE_DIM_KEY = 'remote:dim';             // 1..100; absent = follow the system
 const REMOTE_RING_KEY = 'remote:ring';           // { back } — the level a siren still owes; absent = none sounding
 const REMOTE_DEVSTAT_TTL_MS = 4000;              // one bridge read serves this many status passes
@@ -10999,10 +11001,10 @@ async function remoteVolume(pct) {
 }
 
 /**
- * "Find the tablet": a siren at FULL volume, whatever the ceiling says — a tablet under a
+ * "Find the tablet": a siren at FULL volume, whatever level the tablet is at — a tablet under a
  * cushion at 20% is not found — and a card on the screen saying why. The level it had is
- * put back when the siren ends (and the native side re-clamps by itself after two minutes,
- * so a ring cut short by a crash cannot leave a limited tablet loud).
+ * put back when the siren ends (a ring cut short by a crash is settled by the next launch,
+ * remoteSettleRing).
  */
 async function remoteRing(sec) {
   const ms = Math.min(60, Math.max(3, Number(sec) || 10)) * 1000;
@@ -11013,7 +11015,7 @@ async function remoteRing(sec) {
     remoteRingRestore = d && Number.isFinite(d.volume) ? d.volume : -1;
     // ON DISK BEFORE THE LEVEL GOES UP. Only this page's timer puts the level back; an
     // app closed, killed or crashed while the siren sounds never runs it, and a tablet
-    // with no ceiling stayed at 100 for good. The next launch reads this (remoteSettleRing).
+    // stayed at 100 for good. The next launch reads this (remoteSettleRing).
     if (remoteRingRestore >= 0) await writeRemotePref(REMOTE_RING_KEY, { back: remoteRingRestore });
   }
   // BEFORE the level goes to 100: a cartoon must not be the thing that blasts at full
@@ -11024,7 +11026,7 @@ async function remoteRing(sec) {
   // sound must not be what plays at full volume, and the card — with the only "מצאנו"
   // button there is — must be seen
   await remoteCloseSiteForCard();
-  await setDeviceVolume(100, { force: true });
+  await setDeviceVolume(100);
   exitAnyFullscreen();
   showRemoteOverlay('rc-ring');
   playRing(ms);
@@ -11039,7 +11041,7 @@ async function stopRemoteRing() {
   stopRing();
   hideRemoteOverlay('rc-ring');
   const back = remoteRingRestore;
-  if (back !== null && back >= 0) await setDeviceVolume(back); // NOT forced: the ceiling applies again
+  if (back !== null && back >= 0) await setDeviceVolume(back);
   // A NEW ring began while the level was being put back: the card, the hold and the level
   // to restore are ITS now. This used to forget the level before the bridge answered — the
   // new ring then read "100" off the device as the level to put back, and left a limited
@@ -11068,7 +11070,7 @@ async function remoteSettleRing() {
   if (remoteRingRestore !== null) return; // a siren began meanwhile: the record is ITS now
   await writeRemotePref(REMOTE_RING_KEY, null);
   const back = ringLeftover(rec, d ? d.volume : null);
-  if (back !== null) await setDeviceVolume(back); // NOT forced: the ceiling applies
+  if (back !== null) await setDeviceVolume(back);
   remoteDevStatAt = 0;
 }
 
@@ -11257,8 +11259,22 @@ const peekCapture = createPeekCapture({
   covered: async () => siteViewerOpen || !!document.fullscreenElement,
   permitted: async () => { const p = await mediaPermissions(); return p.camera === true && p.microphone === true; },
   readGrants: () => mediaPermissions(),
+  // the approval is kept in THIS device's own preferences (PEEK_ARMED_PREF), never in the synced settings or the
+  // Drive document: it holds across restarts until the parent takes it away, and it belongs to the family key that is
+  // on this device — what is kept is that key's tag (peek.js: a switch-off or a replaced key takes it away). A write
+  // counts only when the read-back says it landed. A store that refuses it keeps nothing: arming stays off, and a
+  // taking away is said to have failed.
+  loadArmed: () => prefGet(PEEK_ARMED_PREF).then(readPeekArmedTag),
+  saveArmed: async (tag) => {
+    try {
+      await prefSet(PEEK_ARMED_PREF, peekArmedValue(tag));
+      return readPeekArmedTag(await prefGet(PEEK_ARMED_PREF)) === tag;
+    } catch { return false; }
+  },
+  keyTag: () => familyKeyTag(),
   audit: (e) => { const r = remoteNow(); if (r) r.noteAudit(e); },
-  sigPut: (session, k, v) => { const r = remoteNow(); return r ? r.sigPut(session, k, v) : { ok: false, error: 'offline' }; },
+  // opts: { journal: false } for the clip's mark only — listed nowhere, so this device's start-up sweep never takes it (peek.js markClip)
+  sigPut: (session, k, v, opts) => { const r = remoteNow(); return r ? r.sigPut(session, k, v, opts) : { ok: false, error: 'offline' }; },
   sigGet: (session, k) => { const r = remoteNow(); return r ? r.sigGet(session, k) : { ok: false, error: 'offline' }; },
   sigRemove: (session, k) => { const r = remoteNow(); if (r) r.sigRemove(session, k); },
   clipSeal: (bytes, name) => { const r = remoteNow(); return r ? r.clipSeal(bytes, name) : null; },
@@ -11273,8 +11289,33 @@ const peekViewer = createPeekViewer({
   sigPut: (session, k, v) => { const r = remoteNow(); return r ? r.sigPut(session, k, v) : { ok: false, error: 'offline' }; },
   sigGet: (session, k) => { const r = remoteNow(); return r ? r.sigGet(session, k) : { ok: false, error: 'offline' }; },
   sigRemove: (session, k) => { const r = remoteNow(); if (r) r.sigRemove(session, k); },
+  // the tablet accepted a peek: the parent's wait for its clip begins (peekwait.js), and the live box says so
+  accepted: (session) => peekWait.begin(session),
   attach: (stream) => { if (peekPicture) { try { peekPicture(stream); } catch { /* the picture is the panel's */ } } },
   onState: () => { if (typeof remotePanelRefresh === 'function') { try { remotePanelRefresh(); } catch { /* a repaint */ } } }
+});
+
+/** The parent's outcome notes (ui/peekbubble.js, docs/REMOTE_CONTROL.md §14.2): an outcome stays on this phone until it is tapped away,
+ *  so a note the parent did not tap before the app closed is shown again at the next start. */
+const peekBubble = createPeekBubble({
+  load: () => prefGet(PEEK_NOTE_PREF),
+  save: (text) => prefSet(PEEK_NOTE_PREF, text)
+});
+
+/** The parent's wait for a peek's clip (v1.4.x, docs/REMOTE_CONTROL.md §14.2): the tablet's mark is read from the peek's mailbox, and
+ *  the bubble says so when it comes. The waits live in this device's preferences, so a wait survives the app being closed. */
+const peekWait = createPeekWait({
+  load: () => prefGet(PEEK_WAIT_PREF),
+  save: (text) => prefSet(PEEK_WAIT_PREF, text),
+  sigGet: (session, k) => { const r = remoteNow(); return r ? r.sigGet(session, k) : { ok: false, error: 'offline' }; },
+  sigRemove: (session, k) => { const r = remoteNow(); if (r) r.sigRemove(session, k); },
+  // the app's live time is counted on a MONOTONIC clock: a change of the device's wall clock never moves a wait
+  mono: () => performance.now(),
+  onState: () => { if (typeof remotePanelRefresh === 'function') { try { remotePanelRefresh(); } catch { /* a repaint */ } } },
+  onDone: (kind) => {
+    try { peekBubble.show(kind); } catch { /* the note never stops the rest */ }
+    if (kind === 'ready' && remotePanel && typeof remotePanel.refreshClips === 'function') remotePanel.refreshClips();
+  }
 });
 
 /** The phone's `peek` command, judged on THIS device. A stop is always an ok: a stop with nothing
@@ -12097,6 +12138,8 @@ function phase2PanelDeps() {
 function peekPanelDeps() {
   return {
     viewer: peekViewer,
+    // the newest clip wait, for the live box's line (peekwait.js)
+    wait: () => peekWait.state(),
     self: {
       state: () => peekCapture.state(),
       why: () => peekCapture.lastReason(),
@@ -12395,7 +12438,6 @@ async function applyRemoteWant(name, plan) {
   if (!plan || typeof plan !== 'object') return { ok: false, code: 'bad' };
   if (name === 'lock') return applyRemoteLockWant(plan);
   if (name === 'contain') return applyRemoteContainWant(plan);
-  if (name === 'volmax') return applyRemoteVolumePolicy(plan);
   if (name === 'dim') return applyRemoteDim(plan);
   if (name === 'fx') return applyRemoteFxWant(plan);
   return { ok: false, code: 'unsupported' };
@@ -12580,44 +12622,26 @@ async function remoteTick() {
   await settleRemoteLanding();
 }
 
-async function applyRemoteVolumePolicy(plan) {
-  const max = Number.isFinite(Number(plan.max)) ? Math.min(100, Math.max(0, Math.round(Number(plan.max)))) : 100;
-  const policy = { max, lockKeys: plan.lockKeys === true };
-  // asked BEFORE anything is stored: a ceiling or a button lock this device cannot hold
-  // must not be remembered, re-pushed at every boot and shown on the phone as "limited to 40%"
-  if (fixedVolumeRefuses({ kind: 'policy', max: policy.max, lockKeys: policy.lockKeys }, await remoteDeviceFacts())) return { ok: false, code: 'native' };
-  if (!(await setVolumePolicy(policy))) return { ok: false, code: 'native' };
-  // kept so EVERY boot pushes it again (applyRemoteDevicePolicy): the native side holds
-  // the policy in statics, which a process death forgets
-  // applied on the device for now either way; a store that refuses it is said so, since a restart would give the stored one (v1.3.2)
-  const kept = await writeRemotePref(REMOTE_VOLPOLICY_KEY, policy.max >= 100 && !policy.lockKeys ? null : policy);
-  remoteDevStatAt = 0;
-  return kept ? { ok: true } : { ok: false, code: 'error' };
-}
-
 async function applyRemoteDim(plan) {
   // 0 = follow the system; anything else is at least the floor the native side applies —
   // asked for less, the window would get the floor and the bridge would answer "not as asked"
   const pct = dimLevel(plan.pct);
   if (!(await setScreenBrightness(pct > 0 ? pct : -1))) return { ok: false, code: 'native' };
   remoteDimPct = pct;
-  // the same as the volume ceiling: applied for now, and said not kept when the store refuses it (v1.3.2)
+  // applied for now, and said not kept when the store refuses it (v1.3.2)
   const kept = await writeRemotePref(REMOTE_DIM_KEY, pct > 0 ? pct : null);
   remoteDevStatAt = 0;
   return kept ? { ok: true } : { ok: false, code: 'error' };
 }
 
 /**
- * Put the device levers back the way this tablet last held them. On EVERY boot, "no
- * policy" included: the volume ceiling lives in native statics that outlive a page reload
- * (so a stale one must be cleared) and die with the process (so a live one must be
- * re-sent); the dimming is the WINDOW's, and a new window starts on the system's.
+ * Put the device levers back the way this tablet last held them, on EVERY boot: the dimming
+ * is the WINDOW's, and a new window starts on the system's, so a stored value is pushed again.
+ * The volume level a parent sets is never held (it is a one-time command), so the retired
+ * key is only cleared: an older build may have left one behind, and nothing reads it now.
  */
 async function applyRemoteDevicePolicy() {
-  const pol = await readRemotePref(REMOTE_VOLPOLICY_KEY);
-  const policy = pol && typeof pol === 'object'
-    ? { max: pol.max, lockKeys: pol.lockKeys === true } : { max: 100, lockKeys: false };
-  await setVolumePolicy(policy);
+  await writeRemotePref(REMOTE_VOLPOLICY_KEY, null);
   remoteDimPct = dimLevel(await readRemotePref(REMOTE_DIM_KEY));
   if (remoteDimPct > 0) await setScreenBrightness(remoteDimPct);
 }
@@ -12645,8 +12669,6 @@ async function applyRemoteFxWant(plan) {
 async function remoteLocalRestrictions() {
   const out = [];
   try { if ((await remoteLockNow()).phase !== 'off') out.push('lock'); } catch { /* none */ }
-  const pol = await readRemotePref(REMOTE_VOLPOLICY_KEY);
-  if (pol && typeof pol === 'object' && (Number(pol.max) < 100 || pol.lockKeys === true)) out.push('volume');
   if (remoteDimPct > 0) out.push('dim');
   // a phone's OFF is 'fx' (released from afar, and told to the phone); an OFF nobody chose (the boot read failed) is 'fx-unread' (nobody is
   // told, and its word lets the tablet's release button reach it: localHeldText, v1.3.2 review B5); the parent's own OFF at this device is
@@ -12666,15 +12688,12 @@ async function remoteLocalRelease() {
   const held = await remoteLocalRestrictions();
   await setRemoteLock(null);
   await tickScheduledLock().catch(() => {});
-  await setVolumePolicy({ max: 100, lockKeys: false });
-  await writeRemotePref(REMOTE_VOLPOLICY_KEY, null);
   await setScreenBrightness(-1);
   await writeRemotePref(REMOTE_DIM_KEY, null);
   remoteDimPct = 0;
   remoteDevStatAt = 0;
   await paintRemoteCountdown();
   if (held.includes('lock')) remoteWantEnded('lock', 'released');
-  if (held.includes('volume')) remoteWantEnded('volmax', 'released');
   if (held.includes('dim')) remoteWantEnded('dim', 'released');
   // the call-effects switch goes back on here, behind the parent code: an OFF a phone set (listed as 'fx' in `held`; the phone is told the
   // word "released on the device", §14.4b), or an OFF nobody chose because the boot read failed (listed as 'fx-unread': nobody is told)
@@ -12772,8 +12791,6 @@ async function remoteAppStatus(ctx) {
     // -1 = the stream could not be read. Passed on, it would be clamped into "0%" — a
     // muted tablet on the parent's screen that is not muted at all
     if (typeof d.volume === 'number' && d.volume >= 0) out.vol = d.volume;
-    out.volMax = d.volumeMax;
-    out.keys = d.volumeKeysLocked === true;
     out.dim = Number(d.brightness) >= 1 ? d.brightness : 0;
     if (Number(d.battery) >= 0) out.batt = d.battery;
     out.chg = d.charging === true;
@@ -12896,6 +12913,9 @@ function initRemote() {
       applyWant: applyRemoteWant,
       pullBackup: () => forcedBackupPull(),
       pushBackup: remotePushBackup,
+      // a settings write landed (a switch-off or a replaced key can come with a pull): the peek approval is checked against
+      // the family key on this device (peek.js recheck). Told with or without a running engine.
+      familyKeyMaybeChanged: () => peekCapture.recheck(),
       // the Drive permission id of the signed-in account: the name a family key is bound to (remotehost.keyVerdict)
       accountId: () => import('./drive.js').then((m) => m.accountPermissionId()),
       wake: {
@@ -13272,6 +13292,10 @@ async function init() {
   // v1.2.0 — remote control. Never awaited: a tablet with no network, no Firebase address
   // or the feature switched off must boot exactly as it always has.
   initRemote();
+  // the parent's waits for a peek's clip that the app was closed in are taken up again (peekwait.js); the answers come when read
+  peekWait.resume().catch(() => { /* the stored waits are read again at the next start */ });
+  // the parent's outcome notes that were not tapped away are shown again (ui/peekbubble.js); the read is never awaited
+  peekBubble.restore().catch(() => { /* the notes are read again at the next start */ });
 
   // Boot order (v1.0.8): onboarding tour (once per install) → Google-connect offer
   // (once) → profiles. The tour never blocks a returning user.

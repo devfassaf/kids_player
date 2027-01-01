@@ -497,7 +497,7 @@ test('the app itself captures NOTHING outside peek.js — and the one door to th
     'the command catalog changed — a new verb is a new thing a phone can do to a child\'s tablet, and belongs in a review');
   // `fx` (v1.3.2, REMOTE_CONTROL.md §14.4b): the device's call-effects switch — a standing request added to the catalog
   // by the change that introduced it, pinned here so that a further addition is a visible review item again
-  assert.deepEqual(Object.keys(WANTS).sort(), ['contain', 'dim', 'fx', 'lock', 'volmax'],
+  assert.deepEqual(Object.keys(WANTS).sort(), ['contain', 'dim', 'fx', 'lock'],
     'the desired-state catalog changed — a new standing restriction belongs in a review');
   assert.ok(Object.isFrozen(COMMANDS) && Object.isFrozen(WANTS), 'a catalog can be extended at runtime');
 });
@@ -769,9 +769,9 @@ test('each verb does the narrow thing its name says — no verb is a way around 
   assert.match(prof, /return activeProfileId === id \? \{ ok: true \} : \{ ok: false, code: 'error' \};\s*\}$/,
     'a profile switch that failed on the way in is acknowledged as done');
 
-  // "volume" asks the native side, which applies the ceiling — and never forces
+  // "volume" asks the native side ONCE, and never forces
   const vol = fnBody(app, 'async function remoteVolume(');
-  assert.match(vol, /const v = await setDeviceVolume\(pct\);/, 'the volume command no longer goes through the ceiling-aware setter (or forces past it)');
+  assert.match(vol, /const v = await setDeviceVolume\(pct\);/, 'the volume command no longer goes through the native setter, once (or forces past it)');
   assert.match(vol, /return v === null \? \{ ok: false, code: 'native' \} : \{ ok: true \};/, 'a volume the device refused is acknowledged as done');
   // a device whose volume is not its own (a TV box) answers "not supported" — asked FIRST:
   // setting a fixed stream "succeeds" and moves nothing, so asking afterwards is too late
@@ -789,7 +789,7 @@ test('each verb does the narrow thing its name says — no verb is a way around 
   // standing requests: a closed list, and a policy is remembered only once the device took it
   const want = fnBody(app, 'async function applyRemoteWant(');
   const names = [...want.matchAll(/if \(name === '(\w+)'\) return (\w+)\(plan\);/g)].map((m) => `${m[1]}:${m[2]}`).sort();
-  assert.deepEqual(names, ['contain:applyRemoteContainWant', 'dim:applyRemoteDim', 'fx:applyRemoteFxWant', 'lock:applyRemoteLockWant', 'volmax:applyRemoteVolumePolicy'],
+  assert.deepEqual(names, ['contain:applyRemoteContainWant', 'dim:applyRemoteDim', 'fx:applyRemoteFxWant', 'lock:applyRemoteLockWant'],
     'a standing request is dispatched to something this guard does not know');
   assert.match(want, /return \{ ok: false, code: 'unsupported' \};\s*\}$/, 'an unknown standing request is no longer refused');
   const lockWant = fnBody(app, 'async function applyRemoteLockWant(');
@@ -800,17 +800,15 @@ test('each verb does the narrow thing its name says — no verb is a way around 
   // the phone's release opens a break that is ON, and never resets the countdown to the next one
   assert.match(lockWant, /if \(e\.phase === 'locked'\) await clearScheduledLock\(e\.pid\);/,
     'a release from the phone resets the child\'s screen-time countdown, or leaves the break\'s screen up');
-  const volPol = fnBody(app, 'async function applyRemoteVolumePolicy(');
-  // …and a ceiling it cannot hold is refused BEFORE it is pushed or remembered (a remembered
-  // one is re-pushed at every boot and shown on the phone as a limit that does not exist)
-  // (the LOCK travels with the ceiling: a button lock is as unholdable there as a ceiling is)
-  assert.ok(at(volPol, "if (fixedVolumeRefuses({ kind: 'policy', max: policy.max, lockKeys: policy.lockKeys }, await remoteDeviceFacts())) return { ok: false, code: 'native' };", 'applyRemoteVolumePolicy', 'a ceiling or a button lock a fixed-volume device cannot hold is acknowledged as set')
-    < at(volPol, 'await setVolumePolicy(policy)', 'applyRemoteVolumePolicy', 'the ceiling is no longer pushed to the device'),
-    'a ceiling is pushed to a device before it is known whether the device can hold one');
-  assert.equal(count(app, /\bfixedVolumeRefuses\(/g), 2, 'the fixed-volume rule is asked from a place this guard does not know');
-  assert.ok(at(volPol, "if (!(await setVolumePolicy(policy))) return { ok: false, code: 'native' };", 'applyRemoteVolumePolicy', 'a ceiling the device refused is acknowledged as set')
-    < at(volPol, 'await writeRemotePref(REMOTE_VOLPOLICY_KEY,', 'applyRemoteVolumePolicy', 'the ceiling is not remembered — a restart forgets it'),
-    'a ceiling is remembered before the device accepted it');
+  // THE RETIRED STANDING REQUEST (the volume ceiling and its button lock): it has no path on the tablet any more. A volume
+  // level is a one-time command (remoteVolume), so nothing sets a policy, nothing keeps one, and no native call holds a level.
+  for (const gone of ['applyRemoteVolumePolicy', 'setVolumePolicy', 'volumeKeysLocked', 'volMax', 'lockKeys', 'volmax']) {
+    assert.doesNotMatch(app, new RegExp('\\b' + gone + '\\b'), `app.js still names the retired ${gone}`);
+  }
+  // the fixed-volume rule is asked in ONE place: the one-time level, before the device is told to move
+  assert.equal(count(app, /\bfixedVolumeRefuses\(/g), 1, 'the fixed-volume rule is asked from a place this guard does not know');
+  // the native level is set through ONE door, from exactly four callers: the one-time level and the three siren steps
+  assert.equal(count(app, /\bsetDeviceVolume\(/g), 4, 'setDeviceVolume is called from a place this guard does not know (remoteVolume, remoteRing, stopRemoteRing, remoteSettleRing)');
   const dim = fnBody(app, 'async function applyRemoteDim(');
   assert.ok(at(dim, "if (!(await setScreenBrightness(pct > 0 ? pct : -1))) return { ok: false, code: 'native' };", 'applyRemoteDim', 'a dimming the device refused is acknowledged as set')
     < at(dim, 'await writeRemotePref(REMOTE_DIM_KEY,', 'applyRemoteDim', 'the dimming is not remembered — a restart forgets it'),
@@ -949,11 +947,10 @@ test('a standing request the store REFUSES is answered as NOT DONE: the lock rec
   const pref = fnBody(app, 'async function writeRemotePref(');
   assert.match(pref, /return true;/, 'a kept preference is no longer reported as kept');
   assert.match(pref, /catch \{ return false; \}/, 'a refused preference is no longer reported as not kept');
-  for (const name of ['async function applyRemoteVolumePolicy(', 'async function applyRemoteDim(']) {
-    const body = fnBody(app, name);
-    assert.match(body, /const kept = await writeRemotePref\(/, `${name} does not read whether its value was kept`);
-    assert.match(body, /kept \? \{ ok: true \} : \{ ok: false, code: 'error' \}/, `${name} says "done" for a value the store refused`);
-  }
+  // the dimming is the standing request that remembers a value now: the same rule holds for it
+  const dimBody = fnBody(app, 'async function applyRemoteDim(');
+  assert.match(dimBody, /const kept = await writeRemotePref\(/, 'applyRemoteDim does not read whether its value was kept');
+  assert.match(dimBody, /kept \? \{ ok: true \} : \{ ok: false, code: 'error' \}/, 'applyRemoteDim says "done" for a value the store refused');
 });
 
 test('the tablet RESTED: a lock from a phone that held it restarts every break countdown — stamped where the lock is written (v1.2.0)', () => {
@@ -1076,14 +1073,15 @@ test('everything a phone left on this device is released here, behind the code �
   assert.match(rel, /^\{\s*const held = await remoteLocalRestrictions\(\);/, 'the release no longer reads what was on before it releases it');
   for (const [what, call] of [
     ['the rest lock', 'await setRemoteLock(null);'],
-    ['the volume ceiling and the button lock', 'await setVolumePolicy({ max: 100, lockKeys: false });'],
-    ['the remembered volume policy', 'await writeRemotePref(REMOTE_VOLPOLICY_KEY, null);'],
     ['the dimming', 'await setScreenBrightness(-1);'],
     ['the remembered dimming', 'await writeRemotePref(REMOTE_DIM_KEY, null);']
   ]) {
     assert.ok(rel.includes(call), `"release everything" no longer releases ${what} — the next boot (or this window) keeps it`);
   }
-  for (const [held, name] of [['lock', 'lock'], ['volume', 'volmax'], ['dim', 'dim']]) {
+  // the volume is never held (a one-time level): the release touches no volume policy and reports none
+  assert.doesNotMatch(rel, /setVolumePolicy|REMOTE_VOLPOLICY_KEY|volmax|volumeKeysLocked/,
+    '"release everything" touches a volume policy again — the volume is a one-time level, never held');
+  for (const [held, name] of [['lock', 'lock'], ['dim', 'dim']]) {
     assert.ok(rel.includes(`if (held.includes('${held}')) remoteWantEnded('${name}', 'released');`),
       `a released ${name} is not reported to the phone, or is reported when it was never on`);
   }
@@ -1092,8 +1090,11 @@ test('everything a phone left on this device is released here, behind the code �
 
   // the levers a process death forgets are pushed again on EVERY boot — "no policy" included
   const boot = fnBody(app, 'async function applyRemoteDevicePolicy(');
-  assert.match(boot, /: \{ max: 100, lockKeys: false \};\s*await setVolumePolicy\(policy\);/,
-    'a boot with no stored policy no longer clears the native one — a stale ceiling outlives a page reload');
+  // the retired key is cleared on EVERY boot (an older build may have left one behind; nothing reads it now)
+  assert.match(boot, /await writeRemotePref\(REMOTE_VOLPOLICY_KEY, null\);/,
+    'the retired volume key is no longer cleared at boot — an older build\'s leftover would stay on the disk for ever');
+  assert.match(boot, /remoteDimPct = dimLevel\(await readRemotePref\(REMOTE_DIM_KEY\)\);/,
+    'the dimming is no longer read through the floor at boot');
   assert.match(boot, /if \(remoteDimPct > 0\) await setScreenBrightness\(remoteDimPct\);/, 'the dimming is not put back after a restart');
   assert.match(fnBody(app, 'function remoteResumed('), /if \(remoteDimPct > 0\) setScreenBrightness\(remoteDimPct\)\.catch\(\(\) => \{\}\);/,
     'the dimming is not put back when the app returns (a new window starts on the system\'s brightness)');
@@ -1124,14 +1125,15 @@ test('a card from the parent leaves fullscreen, holds the video — and the sire
 
   const ring = fnBody(app, 'async function remoteRing(');
   const hold = at(ring, "remoteHoldVideo('ring');", 'remoteRing', 'the video keeps playing under the siren');
-  const loud = at(ring, 'await setDeviceVolume(100, { force: true });', 'remoteRing', 'the siren no longer rings at full volume over the ceiling');
+  const loud = at(ring, 'await setDeviceVolume(100);', 'remoteRing', 'the siren no longer rings at full volume');
+  assert.doesNotMatch(ring, /force/, 'the siren forces its level past what the device holds: a plain set is all it needs');
   assert.ok(hold < loud, 'the volume goes to 100 while the cartoon is still playing — the cartoon is what blasts');
   assert.ok(loud < at(ring, 'playRing(ms);', 'remoteRing', 'the siren no longer sounds'), 'the siren starts before the volume is raised');
   assert.match(ring, /exitAnyFullscreen\(\);\s*showRemoteOverlay\('rc-ring'\);/, 'the "we are looking for this tablet" card is hidden under a fullscreen video');
   // the website goes the way of the video: closed BEFORE the volume goes up (its own sound
   // must not be what plays at 100), and so before the card that must be seen
   const siteShut = at(ring, 'await remoteCloseSiteForCard();', 'remoteRing', 'the siren\'s card is drawn under an open website — nobody can press "מצאנו"');
-  assert.ok(ring.indexOf("remoteHoldVideo('ring');") < siteShut && siteShut < ring.indexOf('await setDeviceVolume(100, { force: true });'),
+  assert.ok(ring.indexOf("remoteHoldVideo('ring');") < siteShut && siteShut < ring.indexOf('await setDeviceVolume(100);'),
     'the website is still open when the volume goes to full — its own sound plays at 100');
   // every ring is counted FIRST, before anything yields — a stop that is waiting on the
   // bridge must be able to see that a new ring began
@@ -1141,7 +1143,7 @@ test('a card from the parent leaves fullscreen, holds the video — and the sire
   assert.match(ring, /Math\.min\(60, Math\.max\(3, Number\(sec\) \|\| 10\)\) \* 1000/, 'the siren\'s length is no longer bounded to 3..60 seconds');
 
   const stop = fnBody(app, 'async function stopRemoteRing(');
-  assert.doesNotMatch(stop, /force/, 'the volume put back after the siren is forced past the parent\'s ceiling');
+  assert.doesNotMatch(stop, /force/, 'the volume put back after the siren is forced past what the device holds');
   const back = at(stop, 'if (back !== null && back >= 0) await setDeviceVolume(back);', 'stopRemoteRing', 'the volume is not put back after the siren');
   assert.ok(back < at(stop, "remoteReleaseVideo('ring');", 'stopRemoteRing', 'the held video never carries on'),
     'the video resumes before the volume is back — it resumes at 100');
@@ -1155,12 +1157,10 @@ test('a card from the parent leaves fullscreen, holds the video — and the sire
   assert.ok(taken < stop.indexOf("remoteReleaseVideo('ring');"), 'the hold is released under a ring that has just begun');
   assert.equal(count(stop, /remoteRingRestore = null;/g), 1, 'the level to put back is forgotten on a second path');
   assert.match(stop, /stopRing\(\);\s*hideRemoteOverlay\('rc-ring'\);/, '"מצאנו" no longer silences the siren and closes its card');
-  // The ceiling's ONE override in the whole app — and the level a LAUNCH puts back after a
-  // siren that never ended is not it. Ahead of the count, like the stop's own guard above:
-  // below it this line could never be the one that fails.
-  assert.doesNotMatch(fnBody(app, 'async function remoteSettleRing('), /force/, 'the level put back at launch is forced past the parent\'s ceiling');
-  assert.equal(count(app, /setDeviceVolume\([^)]*force/g), 1, 'something besides "find the tablet" overrides the volume ceiling');
-  assert.equal(count(app, /\bsetDeviceVolume\(/g), 4, 'the device volume is set from a place this guard does not know');
+  // NOTHING forces the device volume any more: the siren's level is a plain set, and so is the level a LAUNCH puts back after
+  // a siren that never ended (the parent's ceiling, the only thing a force could override, is gone)
+  assert.doesNotMatch(fnBody(app, 'async function remoteSettleRing('), /force/, 'the level put back at launch is forced');
+  assert.equal(count(app, /setDeviceVolume\([^)]*force/g), 0, 'something forces the device volume: a plain set is all any of them needs');
 
   // A SIREN THAT NEVER ENDS STILL OWES THE LEVEL (v1.2.0 review). Only this page's timer puts
   // the level back, so an app closed or killed mid-ring left a tablet with no ceiling at 100.
@@ -1453,7 +1453,7 @@ test('a recorded message: the tablet only PLAYS — a file the family\'s own Dri
   // the siren and a written message cover it: it must not play on underneath
   const ring = fnBody(app, 'async function remoteRing(');
   assert.ok(at(ring, 'pauseRemoteMedia();', 'remoteRing', 'a recorded message keeps playing under the siren')
-    < at(ring, 'await setDeviceVolume(100, { force: true });', 'remoteRing', 'lost the siren\'s level'), 'the level goes to 100 while a recorded message is still playing — it is what blasts');
+    < at(ring, 'await setDeviceVolume(100);', 'remoteRing', 'lost the siren\'s level'), 'the level goes to 100 while a recorded message is still playing — it is what blasts');
   const say = fnBody(app, 'async function remoteSay(');
   assert.ok(at(say, 'pauseRemoteMedia();', 'remoteSay', 'a recorded message keeps playing under a written one — and over the voice that reads it')
     < at(say, 'if (speak) speakText(t)', 'remoteSay', 'lost the spoken message'), 'the written message is read aloud over the recorded one');
@@ -1515,7 +1515,9 @@ test('the parent tab shows the overt peek through what it is HANDED — never th
   assert.match(fnBody(rp, 'function hidePanel(', 'ui/remotepanel.js'), /closePeekClip\(\);/);
   // the members the panel reads from the handed peek are a closed list: nothing else of the engine is reachable from here
   const allowed = new Set(['viewer', 'viewer.start', 'viewer.stop', 'viewer.phase', 'viewer.reason',
-    'self', 'self.state', 'self.why', 'self.arm', 'self.disarm', 'clips', 'openClip', 'bindPicture']);
+    'self', 'self.state', 'self.why', 'self.arm', 'self.disarm', 'clips', 'openClip', 'bindPicture',
+    // the newest clip wait (peekwait.js, read-only): the live box's line for the tablet's mark, never a way to write to it
+    'wait']);
   const read = new Set([...rp.matchAll(/deps\.peek\.([\w.]+)/g)].map((m) => m[1]));
   assert.ok(read.size > 0, 'the panel reads the handed peek');
   for (const member of read) assert.ok(allowed.has(member), `the panel reads deps.peek.${member}, which is not on its list`);

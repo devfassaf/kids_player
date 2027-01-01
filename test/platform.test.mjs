@@ -10,6 +10,7 @@
 // after import is seen — each test installs exactly the plugins it means to exist.
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 const plat = await import('../www/js/platform.js');
 
@@ -161,7 +162,7 @@ test('mediaPermissions crosses the bridge with NO argument — it can only read 
 });
 
 /* ---------------- remote control: device levers (v1.2.0) ---------------- */
-// The six wrappers over KidsNativePlugin's v1.2.0 block. A remote command lands on a
+// The wrappers over KidsNativePlugin's v1.2.0 block (the volume is a one-time set since the unreleased change: no policy to pin). A remote command lands on a
 // child's tablet with no adult in front of it, so every one of them is pinned on the same
 // four things: the SANITIZED argument that crosses the bridge, a missing bridge answering
 // the status quo, a throwing bridge answering the status quo, and junk input.
@@ -176,7 +177,7 @@ const NOT_A_NUMBER = [null, undefined, '', '   ', 'abc', NaN, Infinity, -Infinit
 
 test('deviceStatus hands back the native status object, and null for everything else (v1.2.0)', async () => {
   const status = {
-    volume: 40, volumeMax: 60, volumeKeysLocked: true, volumeFixed: false, brightness: -1,
+    volume: 40, volumeFixed: false, brightness: -1,
     battery: 81, charging: true, model: 'SM-T290', manufacturer: 'samsung', sdk: 30
   };
   let calls = 0;
@@ -204,7 +205,7 @@ test('deviceStatus hands back the native status object, and null for everything 
 test('setDeviceVolume sends a whole 0..100 percent and answers the volume the device reports (v1.2.0)', async () => {
   const sent = [];
   withPlugins({ KidsNative: { setVolume: async (o) => { sent.push(o); return { volume: 47 }; } } });
-  // the device's answer is what comes back — under a ceiling it differs from what was asked
+  // the device's answer is what comes back: a stream has fewer steps than 100 percent, so it can differ from what was asked
   assert.equal(await plat.setDeviceVolume(80), 47);
   assert.equal(await plat.setDeviceVolume(42.6), 47);   // rounded: getInt() refuses a fraction
   assert.equal(await plat.setDeviceVolume('55'), 47);   // a numeric string is a number
@@ -212,23 +213,22 @@ test('setDeviceVolume sends a whole 0..100 percent and answers the volume the de
   assert.equal(await plat.setDeviceVolume(-5), 47);
   assert.equal(await plat.setDeviceVolume(0), 47);      // a real zero IS a request for silence
   assert.deepEqual(sent, [
-    { percent: 80, force: false }, { percent: 43, force: false }, { percent: 55, force: false },
-    { percent: 100, force: false }, { percent: 0, force: false }, { percent: 0, force: false }
+    { percent: 80 }, { percent: 43 }, { percent: 55 }, { percent: 100 }, { percent: 0 }, { percent: 0 }
   ]);
   // zero is a legitimate answer from the device too — it must not be read as "no answer"
   withPlugins({ KidsNative: { setVolume: async () => ({ volume: 0 }) } });
   assert.equal(await plat.setDeviceVolume(0), 0);
 });
 
-test('setDeviceVolume forces only on a literal true — the ceiling override is never an accident (v1.2.0)', async () => {
+test('setDeviceVolume sends ONLY the percent: no argument reaches the bridge, so no caller can ask for a held level (unreleased)', async () => {
   const sent = [];
-  withPlugins({ KidsNative: { setVolume: async (o) => { sent.push(o.force); return { volume: 100 }; } } });
-  await plat.setDeviceVolume(100, { force: true });
-  for (const notTrue of [{ force: 1 }, { force: 'true' }, { force: {} }, {}, undefined, null, 'force', 1]) {
-    // null and non-objects must not REJECT either (a destructured parameter would)
-    assert.equal(await plat.setDeviceVolume(100, notTrue), 100);
+  withPlugins({ KidsNative: { setVolume: async (o) => { sent.push(o); return { volume: 100 }; } } });
+  // an extra argument is ignored, whatever it says: the one door has one meaning
+  for (const extra of [{ force: true }, { force: 1 }, {}, undefined, null, 'force']) {
+    assert.equal(await plat.setDeviceVolume(100, extra), 100);
   }
-  assert.deepEqual(sent, [true, false, false, false, false, false, false, false, false]);
+  assert.deepEqual(sent, Array(6).fill({ percent: 100 }));
+  assert.ok(sent.every((o) => Object.keys(o).join() === 'percent'), 'an argument other than the percent crossed the bridge');
 });
 
 test('setDeviceVolume changes NOTHING for junk, and never throws (v1.2.0)', async () => {
@@ -251,58 +251,10 @@ test('setDeviceVolume changes NOTHING for junk, and never throws (v1.2.0)', asyn
   assert.equal(await plat.setDeviceVolume(50), null);
 });
 
-test('setVolumePolicy: junk and missing fields mean NO policy — never a mute, never a lock (v1.2.0)', async () => {
-  const sent = [];
-  const echo = async (o) => { sent.push(o); return { volume: 30, volumeMax: o.max, volumeKeysLocked: o.lockKeys }; };
-  withPlugins({ KidsNative: { setVolumePolicy: echo } });
-  // a real policy crosses whole and comes back as the device holds it
-  assert.deepEqual(await plat.setVolumePolicy({ max: 40.4, lockKeys: true }),
-    { volume: 30, volumeMax: 40, volumeKeysLocked: true });
-  assert.deepEqual(sent.pop(), { max: 40, lockKeys: true });
-  // 0 is a real ceiling (the parent's "mute"), and a finite overshoot is clamped
-  await plat.setVolumePolicy({ max: 0 });
-  assert.deepEqual(sent.pop(), { max: 0, lockKeys: false });
-  await plat.setVolumePolicy({ max: 250 });
-  assert.deepEqual(sent.pop(), { max: 100, lockKeys: false });
-  await plat.setVolumePolicy({ max: '60', lockKeys: false });
-  assert.deepEqual(sent.pop(), { max: 60, lockKeys: false });
-  // the buttons can be locked with no ceiling at all
-  await plat.setVolumePolicy({ lockKeys: true });
-  assert.deepEqual(sent.pop(), { max: 100, lockKeys: true });
-  // every junk ceiling is NO ceiling (100) — a corrupted call must not silence a tablet
-  for (const junk of NOT_A_NUMBER) {
-    await plat.setVolumePolicy({ max: junk });
-    assert.deepEqual(sent.pop(), { max: 100, lockKeys: false }, `a ${String(junk)} ceiling limited the tablet`);
-  }
-  // only a literal true locks the buttons
-  for (const notTrue of [1, 'true', 'yes', {}, [], null, undefined]) {
-    await plat.setVolumePolicy({ max: 50, lockKeys: notTrue });
-    assert.deepEqual(sent.pop(), { max: 50, lockKeys: false }, `lockKeys ${String(notTrue)} locked the buttons`);
-  }
-  // null and a non-object are "no policy" — and none of them rejects
-  for (const nothing of [null, 'policy', 7, []]) {
-    await plat.setVolumePolicy(nothing);
-    assert.deepEqual(sent.pop(), { max: 100, lockKeys: false }, `${JSON.stringify(nothing)} was read as a policy`);
-  }
-  // …and so is no argument at all (the parameter's own default must be "no policy" too)
-  await plat.setVolumePolicy();
-  assert.deepEqual(sent.pop(), { max: 100, lockKeys: false }, 'a bare call set a policy');
-});
-
-test('setVolumePolicy answers null when the device did not take it, and never throws (v1.2.0)', async () => {
-  for (const bad of [boom, reject, async () => null, async () => 'ok']) {
-    withPlugins({ KidsNative: { setVolumePolicy: bad } });
-    assert.equal(await plat.setVolumePolicy({ max: 40 }), null);
-  }
-  // a partial answer is not padded with invented numbers: unknown stays unknown, and the
-  // lock is true only when the device says exactly that
-  withPlugins({ KidsNative: { setVolumePolicy: async () => ({ volumeMax: '40', volumeKeysLocked: 1 }) } });
-  assert.deepEqual(await plat.setVolumePolicy({ max: 40, lockKeys: true }),
-    { volume: null, volumeMax: null, volumeKeysLocked: false });
-  withPlugins({ KidsNative: {} });
-  assert.equal(await plat.setVolumePolicy({ max: 40 }), null);
-  delete globalThis.window;
-  assert.equal(await plat.setVolumePolicy({ max: 40 }), null);
+test('platform.js holds NO volume policy: no setVolumePolicy export, and no ceiling or lock field in its source (unreleased: the volume is never held)', () => {
+  assert.equal('setVolumePolicy' in plat, false, 'platform.js still exports a volume policy — a ceiling or a button lock could be sent again');
+  const src = readFileSync(new URL('../www/js/platform.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /setVolumePolicy|volumeKeysLocked|volumeMax|lockKeys/, 'platform.js names a volume policy field');
 });
 
 test('setScreenBrightness dims to a whole 1..100, and everything else hands the screen back (v1.2.0)', async () => {

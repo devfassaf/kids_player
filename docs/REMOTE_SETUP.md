@@ -170,8 +170,9 @@ export const REMOTE_DB_URL = 'https://<שם-הפרויקט-שלכם>-default-rtd
 על מה לעשות. מפתח YouTube נבדק בבקשה אחת, שעולה יחידת מכסה אחת.
 
 **צליל והשכמה** הם שני כפתורים נפרדים, מתחת לאזהרה, והם היחידים שמשמיעים צליל: **"🔔 צלצול ניסיון"** מנגן את צליל
-השיחה כארבע שניות במכשיר הזה, בתקרת העוצמה של ההורה. **"📳 העירה למכשיר עצמו"** שולח השכמה דרך הממסר: יוצאים מהאפליקציה
-(כפתור הבית), וההתראה אמורה להופיע תוך שניות. "נשלחה" אומר שהממסר וגוגל קיבלו את הבקשה — ההתראה עצמה היא מה שבודקים.
+השיחה כארבע שניות במכשיר הזה, ברמת העוצמה הנוכחית שלו. **"📳 העירה למכשיר עצמו"** שולח השכמה דרך הממסר: יוצאים מהאפליקציה
+(כפתור הבית), וההתראה אמורה להופיע תוך שניות. "נשלחה" אומר שהממסר וגוגל קיבלו את הבקשה — ההתראה עצמה היא מה שבודקים. כשהממסר לא מוגדר במכשיר, הבדיקה לא נשלחת והשורה
+מסומנת ➖ "לא נבדקה" ולא ❌.
 
 **הדוח:** **"📋 העתקת הדוח"** ו-**"📤 שיתוף הדוח"** מעתיקים או משתפים טקסט בלבד: כותרת, זמן, והשורות לפי קבוצה. הדוח לא
 כולל כתובות, סודות, מפתחות או אסימונים. אם שורה אינה ✅, שלחו את הדוח כמו שהוא.
@@ -470,8 +471,8 @@ usual.
 ### 8. The overt peek: camera and microphone prompts
 
 On the tablet, in its remote tab, arming the peek (behind the parent code) asks Android for the
-camera and the microphone. Refusing either leaves the peek off. Arming is off again after every
-restart of the app. On a parent's phone, the first press of the recorded message's camera button
+camera and the microphone. Refusing either leaves the peek off. The approval is kept on the tablet across
+restarts of the app, until the parent takes it away in the same tab. On a parent's phone, the first press of the recorded message's camera button
 may also ask for the camera permission (CAMERA is declared since v1.3.0).
 
 ## Updating the database rules (v1.3.2)

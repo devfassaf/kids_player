@@ -962,7 +962,7 @@ export function createRemote(deps = {}) {
       // THE SCREEN RULE FOR WANTS (v1.3.0, R11, docs/REMOTE_CONTROL.md §8.2): a lock or a containment is UI,
       // so it waits for the screen like a command does, and the app is woken once for it. The want stays
       // UNREAD (not consumed): the pass the screen coming on starts runs it, and its own life still runs out
-      // in the verdict above. The ceiling and the dimming are the device's own and apply at once (SILENT_VERBS).
+      // in the verdict above. The volume level and the dimming are the device's own and apply at once (SILENT_VERBS).
       if (verdict === 'apply' && screenPlan({ type: name, screenOn }) === 'wait') {
         wantDeferred[name] = envelope.n;
         wakeOnce(`want:${name}:${envelope.n}`);
@@ -2000,8 +2000,10 @@ export function createRemote(deps = {}) {
    * remotehost.js only. Every method refuses while the engine is not ready: nothing is sent
    * or read under a key this session has not finished loading. */
 
-  /** Seal `value` at the signalling node `session/k` and write it. → { ok } | { ok: false, error }. */
-  async function sigPut(session, k, value) {
+  /** Seal `value` at the signalling node `session/k` and write it. → { ok } | { ok: false, error }.
+   *  opts.journal === false: the node is NOT listed for the start-up sweep. Only for a node whose REMOVAL belongs to the other
+   *  side — the peek's clip mark, which the phone removes when it reads it — so this device's next start never takes it first. */
+  async function sigPut(session, k, value, opts) {
     if (phase !== 'ready' || !fam) return { ok: false, error: 'unusable' };
     const path = fam.paths.sig(session, k);
     if (!path) return { ok: false, error: 'bad' };
@@ -2009,7 +2011,7 @@ export function createRemote(deps = {}) {
     if (!env) return { ok: false, error: 'seal' };
     // v1.3.1 (review item 8): listed on this device BEFORE it is written, so a write whose answer never came
     // (or a process that dies after it) is still a node this device can name when it next starts
-    await sigJournalAdd(session, k);
+    if (!(opts && opts.journal === false)) await sigJournalAdd(session, k);
     const r = await net.put(path, env);
     noteNet(r);
     return r.ok ? { ok: true } : { ok: false, error: r.error || 'http' };

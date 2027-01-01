@@ -147,7 +147,7 @@ an in-memory Drive inside its own test file.
 | `remotehost.test.mjs` | the family key's ONE home, **run** (until the third review it was pinned as text only): a key is minted only with a backup that was read and a store that could be — never beside a key that is there; enabling again adopts; a key that arrives with a settings write reaches the running engine with no call site involved, and a store that cannot be read is not "the feature was switched off"; a reset mints a new key and empties the mailbox the family leaves, a stranger's leftovers included; switching off removes the key for everyone; an address that is not one changes nothing; a CHANGED address is a new engine — in place when the write answers — the same address is not, and one that arrives with a settings write builds its engine by itself (which is what tells an open tab to read its address form again). One module, one engine: the file's tests are a sequence |
 | `medialogic.test.mjs` | the recorded message's pure rules: what may be sent (a video or a sound recording, not empty, at most 64 MB) and what a file is taken for — its TYPE first, its extension only when the type says nothing; the name and the ONE tag a recording carries (never the backup's); the two text ends of a one-request upload (no header can be forged through a file name); which address may be sent the bytes (Drive's own upload endpoint, nothing else); every way Drive answers an upload — "full" told apart from a rate limit; what the tablet accepts as "a recording this app made"; what the phone is told; the card in every phase, a clip shown as a voice message where its picture cannot be decoded, where a TV remote's OK lands; a transfer's wait growing with its size; **and the retention plan** — a file is named for deletion only if EVERY condition holds (the tag, the name prefix, none of the backup's tags, older than the cutoff by Drive's own stamp, not the backup's id), checked in the plan itself and never left to the search |
 | `drivemedia.test.mjs` | the Drive door against an in-memory Drive that records every request: one request up to 5 MB, a session above it — a session Drive did not open is never sent to, an address that is not Drive's never gets the bytes, an unreadable address costs a slower upload and not the feature, a failed session is not a second upload; what may not be sent is refused before anything leaves the device; the type that was judged and the tag that was promised; **every wait is bounded** — a token that never arrives, a call that never answers, a body that stalls half-way, and `info`'s ONE deadline for the token and the question together; `download` — only a `200` is the file, the whole of it, under the type Drive holds, and a transfer the caller gave up ends at once; the round trip (what one device uploads is what another plays); and **the sweep** — old recordings go, the backup, the young and the untagged stay; a list that NAMES the backup still cannot make it delete the backup; NOTHING is removed when the backup's id could not be read, when there is no clock to measure from, when the list could not be read or after a dead line; only a real removal is counted |
-| `peek.test.mjs` | the overt peek's capture and viewer (`peek.js`) against stubbed devices: arming (both grants, or nothing; taking it away ends a running peek), the refusal order with the camera never opened on a refusal, the banner and the chime, the two-minute cap, every way a peek ends (each one in the activity log), the clip's seal, name and upload (and what a failed upload or seal says), the tablet's answer to the phone's offer (its own session only, host candidates only, none when no offer comes), and the phone's viewer (a refusal keeps its reason; no picture is called live without one) |
+| `peek.test.mjs` | the overt peek's capture and viewer (`peek.js`) against stubbed devices: arming (both grants, or nothing; taking it away ends a running peek), the refusal order with the camera never opened on a refusal, the banner and the chime, the two-minute cap, every way a peek ends (each one in the activity log), the clip's seal, name and upload (and what a failed upload or seal says), the tablet's answer to the phone's offer (its own session only, host candidates only, none when no offer comes), and the phone's viewer (a refusal keeps its reason; no picture is called live without one), the clip's mark (unlisted; `ready` only after the upload; `failed` for a clip that cannot be saved), and the parent's acceptance (once, after the tablet's answer, never after a refusal) |
 | `call-stun.test.mjs` | the family's STUN switch for calls outside the home network (`callstun.js`): the value's shape (exactly `on`), the one server, a fresh list per call; the peer link reads the switch when it is made, drops every TURN server, and the live view stays host-only; `app.js` (the getter, the boot read, the settings listener, the write value, fail-to-OFF) and the remote tab (the box, its repaint, the visit's read) by source guard. 11 tests. |
 | `call-effects.test.mjs` | the call-effects switch's pure rules (v1.3.2, REMOTE_CONTROL.md §14.4b): the stored value (`'1'` is OFF; absent, `'0'` and any junk are allowed), the look while OFF for every combination of the tables, the request's shape, the version gate (`fxSupported`), the status word, the refusal sentence, `wantPending`, the room's gates (a reaction, the picture's look, the quality line) and the card's view (`fxSwitchView`: the tablet's REPORTED state, never the request); and the line the call screen shows while OFF (`effectsOffLine`, calllogic.js: only an explicit false, the exact words, the same reading as the look), and the sentence for an OFF that no parent chose (`EFFECTS_UNREAD_LINE`; the room's `effectsUnread`), and the code a refused look carries (`fxOffRefusalCode`: `fx-unread` for an OFF nobody chose). 20 tests |
 | `call-effects-wiring.test.mjs` | the switch's wiring at source level (v1.3.2): the tablet's boot read and its status word, the request's handler and its order, the look refusal, release-all (an unread OFF is cleared there and not reported to the phone), the room's gates and the flag it carries, the tray (hidden, not greyed), the line that says why while OFF (one rule, starts hidden, in the controls before the chips), the card (the reported state; a request disables it), the catalog and the rules, and that no capture API was added. 10 tests |
@@ -163,14 +163,17 @@ an in-memory Drive inside its own test file.
 | `selfchecklogic.test.mjs` | the self-check's pure judges (`selfchecklogic.js`, §10.1): `batteryReading` (E1: the native status read into the judge's shape; an unknown level stays unread, so the row can still read), `judgeRing` with a call ring already sounding (A5: the test ring answers `busy` and silences nothing), every relay answer's own line, and the detail texts |
 | `selfcheck-wiring.test.mjs` | the self-check at source level: the battery row reads through `batteryReading`, never the raw status object (E1); the ring row asks `callRingSounding` before it plays (A5); the report never shows a token, a key or an address (E6) |
 | `call-ring-glue.test.mjs` | the call ring's sound in node with a fake audio context: `playCallRing` schedules the in-app tune; `callRingSounding` (A5) is true while its notes are due and false after them; a stop ends it |
-| `call-ring.test.mjs` | the native call ring as text, both java copies: the melody table equals the in-app table, the permission names, the foreground type, the finish timer re-armed rather than stacked (N4), the ceiling re-applied every 500 ms while the track plays (N5), the refused-start wake inside its own `try` (N6), a track released on every way out (N7) |
+| `call-ring.test.mjs` | the native call ring as text, both java copies: the melody table equals the in-app table, the permission names, the foreground type, the finish timer re-armed rather than stacked (N4), the refused-start wake inside its own `try` (N6), a track released on every way out (N7), and no ceiling anywhere in the ring (no store to read one from, no clamp, no re-clamp, no volume written: the child's own buttons move the tablet's level) |
 | `wakeclient.test.mjs` | the phone's wake client: the bounded send, the one replay, and (E7) a late answer that arrives after the caller was answered `unavailable` posts nothing more |
 | `callroom.test.mjs` | the group call's room over an in-process mesh (two to five devices, a fake clock): the 1:1 call, the full mesh, the join and the roster (every ring waits for a member's tap; C1: the ring is answered at once, even while the member's answer waits for its ICE gathering), busy and room-full refusals, mute, leave and decline |
 | `callroom-end-release.test.mjs` | a call's END on every path (no tablet, timeout, decline, hang-up while ringing and while live, a camera that arrives late or is refused): the top banner is cleared once the room is idle (29.12.2026), the screens are down, every camera and microphone track is stopped and every peer link closed |
 | `sound-release.test.mjs` | the shared audio context of `ui/sound.js` (fake Web Audio): suspended once nothing sounds (a call's end, the siren's own end, the parent's stop); a call ring, the siren or the gift jingle still due is never cut; a sound started while the release is pending resumes the context; the app's resume does not wake a released one |
 | `remote-screen.test.mjs` | the screen rule's pure function `screenPlan`: the silent verbs and a call's `cancel` run with the screen off (N3); a ring, a mute and junk wait for the screen |
 | `remote-owner.test.mjs` | the family key's owner binding (REMOTE_CONTROL.md §4.1): the binding, the verdicts, the push plans, minting, switching off and a legacy key, driven against the in-memory database at the family's OWN address, which the test writes itself — so the file also passes in a checkout without the build's keys file |
-| `peeklogic.test.mjs` | the overt peek's pure rules (`peeklogic.js`): the session's shape, the refusal order (`judgePeek`), the banner's time, a clip's name and ownership (its tag AND its name), the retention plan (old clips of ours only, bounded, and it fails toward keeping), the Drive queries and the folder choice, the playback type read from the bytes, and the one list of end reasons |
+| `peeklogic.test.mjs` | the overt peek's pure rules (`peeklogic.js`): the session's shape, the refusal order (`judgePeek`), the banner's time, a clip's name and ownership (its tag AND its name), the retention plan (old clips of ours only, bounded, and it fails toward keeping), the Drive queries and the folder choice, the playback type read from the bytes, and the one list of end reasons; and the feedback's pure rules (the mark's shape, the wait's numbers and verdict, the stored waits, and the outcome notes' stored list and its constants) |
+| `peekwait.test.mjs` | the parent's wait for a peek's clip (`peekwait.js`) against a fake clock and mailbox: ready, failed and expired (at exactly fifteen minutes of live time, and only after a read that found no mark), an unusable read never expiring a wait, `noise` counting as a read, a step longer than ten seconds counting as ten, a backwards clock adding nothing, the stored list (a restart, junk, the cap of five, the save cadence, a wait begun before the stored list is read), and the live box's line |
+| `peekbubble.test.mjs` | the outcome note (`ui/peekbubble.js`) on a fake DOM and a fake store (`createPeekBubble`): one sticky element, the newest three outcomes, a tap clears it and stores the empty list, an outcome the note does not name makes nothing and writes nothing, the stored outcomes come back at a start (oldest first, merged before the outcomes that came before the read), nothing is written before the stored list is read, a failed read writes nothing, junk reads as no note, a refused write costs no screen content, the writes land in order, and the stored list is read once |
+| `peek-feedback-wiring.test.mjs` | the feedback's wiring, pinned at source level: the tablet's mark written only from `markClip`, unlisted, `ready` only after the upload; the acceptance announced after the ack and before a stop; the engine's one journal call; the app's one wait and its resume; the panel's entry and outcome lines; the new modules naming no capture API; the rules admitting the mark's name; the global `.hidden` rule the note depends on |
 | `remote-wiring.test.mjs` | the DOM/app wiring node cannot run, pinned at source level (35 guards): the website lock (the tablet's refusals in their order and the whole-site grain, the tile and approval redirects, the owed landing, the phone's picker by id with no address field, the version gate), the handlers, the gates, the foreground rule, the release-on-device promise, the cards (fullscreen left, the website viewer closed and returned, the siren's level put back exactly once — also when the app is closed from the phone mid-siren, and at the next launch when it died under one; **every** card pauses the video, the count to the next video and the play nudge wait under one, a video that ended is not held, nothing plays under the siren, a written message ends the voice of the one before it), the three cards' ONE stacking order and what the TV remote, BACK and the focus do with it, the lock (drawn over nothing, re-asserted after a launch, stamped as a rest where it is written), the parent tab's texts, the recorded message from end to end (the tablet only PLAYS a file the family's own Drive vouches for; ONE Drive door, never a consent screen on a child's tablet, only the phone uploads or deletes; the picker opened by a person's press, the send refused BEFORE anything is uploaded, the sweep only after the upload arrived, a download given up with its card), the tab's two fields for the family's ONE database address (one `saveUrl`, one answer on screen; the advanced forms read again once per visit and the address form with every engine the host builds — never over text being typed, and a field that was only tapped is not one; answers gone with the tab, with a section that left the screen and with the address they were given for) — **and that nothing under `www/js` but `peek.js` can capture a camera, a microphone, a location or the screen**: the page's single `capture` input (the door to the phone's own camera app) is pinned whole, and so is the list of the page's four file pickers |
 | `page-lock.test.mjs` | the page lock (v1.3.0): a `page` grain is read, any other grain is refused, and a whole-site want is unchanged; a whole-site plan carries no grain key; `PAGE_LOCK_FROM` (unknown and junk versions refused); the `no-page` answer is in the catalog and never reported as done; the platform's read of the viewer's page (`siteViewerCurrentUrl`: "" with no viewer, a failing bridge, or a URL that is not text); the native `currentUrl` (answers the page only while the viewer is visible; both java copies byte-identical) |
 | `remote-native.test.mjs`, `platform.test.mjs` | the native half as text (both java copies) and the `platform.js` wrappers |
@@ -1143,53 +1146,42 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
 - [ ] **Containment** (app / the open folder) from the phone → the padlock chrome on the
       tablet; released from the phone, and from the tablet with the code; a profile switch
       from the phone is refused meanwhile.
-- [ ] **Volume ceiling**: set 40% → the hardware volume-up key stops at the cap; the system's
-      own slider is pulled back down; with "lock the buttons" all three keys do nothing.
-      Repeat with a **Bluetooth speaker** connected (absolute volume) and note the result.
-- [ ] **The ceiling outside the app**: HOME, raise the volume in the system, return → the
-      cap is re-applied.
+- [ ] **The volume is set once, and the child changes it again** (unreleased, 31.12.2026; the
+      section "Volume without a ceiling" below has the full list): from the phone, "קביעת העוצמה"
+      at 40% → the tablet's media volume reads 40%. Then the hardware volume-up key moves it up
+      and down, and the system's own slider moves it too; nothing pulls it back. Repeat with a
+      **Bluetooth speaker** connected (absolute volume) and note the result.
+- [ ] **The level outside the app**: HOME, change the volume in the system, return → the
+      level stays where the child left it; nothing re-applies the parent's setting.
 - [ ] **A TV box / fixed-volume device** (Android reports the stream as fixed): a volume
-      level, a ceiling **or a button lock** sent to it reads "לא בוצע — לא נתמך במכשיר הזה"
-      on the phone — never "בוצע ✓" over a volume that did not move or keys the system
-      handles itself. REMOVING a limit must still be accepted there. Note whether the box
-      reports `volumeFixed` at all, and what its remote's volume keys do under a button
-      lock (over HDMI-CEC the expectation from AOSP is that the level still changes).
-- [ ] **Button lock with no ceiling, away from the app's own window**: in PiP; with
-      background playback and the screen off; the system slider after an edge swipe; a
-      Bluetooth headset's own buttons. Record whether the level moves — the lock holds the
-      level where it was, so a change made elsewhere should be pulled back.
-- [ ] **A new audio output under a ceiling**: ceiling 30%, then plug in wired headphones
-      and pair a Bluetooth speaker whose stored level is above 30%. Does playback start
-      above the cap, and when is it pulled back?
-- [ ] **A ceiling smaller than one step** (5% on a 15-step device): the tablet is quiet,
-      not silent, and a spoken message is heard; the phone shows 5%, not 7%.
-- [ ] **Dragging the system slider above a ceiling**: no visible fight or flicker; repeat
-      with Bluetooth absolute volume (AVRCP headphones).
-- [ ] **Holding VOLUME_UP into the cap**: it stops exactly at the cap and the next key
-      press behaves normally (no stuck long-press, no missing click — under a ceiling a
-      key's DOWN can pass and its UP be consumed).
-- [ ] **Ring**: with the tablet's volume at 0 and under a ceiling → a siren at FULL volume,
+      level sent to it reads "לא בוצע — לא נתמך במכשיר הזה" on the phone — never "בוצע ✓"
+      over a volume that did not move. Note whether the box reports `volumeFixed` at all, and
+      what its remote's volume keys do (over HDMI-CEC the expectation from AOSP is that the
+      level still changes).
+- [ ] **Holding VOLUME_UP to the top**: the level climbs to 100% and the next key press
+      behaves normally (no stuck long-press, no missing click).
+- [ ] **Ring**: with the tablet's volume at 0 → a siren at FULL volume,
       the video held; "מצאנו" stops it and the previous level returns. It ends by itself
       after about 10 seconds. While it rings, "play" / "next" / "home" / a profile switch
       from the phone read "לא בוצע — חלון פתוח במכשיר", and "stop" still obeys.
 - [ ] **Ring, then the app dies** (the third review's fix — no browser kills an app):
-      volume at 30%, no ceiling. (a) Ring, and while it sounds send "יציאה מהאפליקציה"
+      volume at 30%. (a) Ring, and while it sounds send "יציאה מהאפליקציה"
       from the phone → the app closes and the system volume is back at 30%. (b) Ring, and
       swipe the app away from recents (or force-stop it) → the volume stays at 100 until
       the app is opened, and returns to 30% as it opens. (c) The same, but turn the volume
       DOWN to 10% by hand before reopening → it stays at 10%: a leftover never raises it.
 - [ ] **Ring, the hard cases**: with wired headphones in an EU/safe-volume region (does the
-      safe-volume dialog appear over the app?); kill the app mid-siren → the ceiling is back
-      after relaunch; screen off mid-siren and wake after more than two minutes → when is
-      the ceiling restored? A second ring sent while the first is ending keeps its card and
+      safe-volume dialog appear over the app?); kill the app mid-siren → the level owed is put
+      back after relaunch, and only downward; screen off mid-siren and wake after more than two
+      minutes → when is the level restored? A second ring sent while the first is ending keeps its card and
       its volume.
 - [ ] **Message**: the card covers the video, which waits; with "read aloud" it is SPOKEN in
       Hebrew (needs a Hebrew voice installed — without one the card still shows).
 - [ ] **Speech, the hard cases**: Google TTS with no Hebrew voice (`no-voice`); airplane
       mode with a network-only voice (accepted, then silent); a device with no engine on
       Android 11+ (`no-engine`, not a hang); the first message right after a cold start; two
-      messages sent quickly; dismissing during speech stops it; under a 30% ceiling the
-      voice is capped too; after the TTS engine app was updated while the app runs. Watch
+      messages sent quickly; dismissing during speech stops it; at a media level of 30% the
+      voice is that quiet too; after the TTS engine app was updated while the app runs. Watch
       for a stutter in the video when a message arrives (the voice is selected on the main
       thread).
 - [ ] **A recorded message, end to end**: both devices connected to the Drive backup, on
@@ -1282,10 +1274,7 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
       stay dimmed under the floating window?
 - [ ] **Battery** on a TV box or an emulator reads "unknown" (never 0%), and the charging
       flag is right on a device that is plugged in and full.
-- [ ] **The ceiling in other apps**: on Android 14/15 with the app cached in the
-      background, does a volume change made in another app still get clamped? Record it —
-      the policy lives with the process, by design.
-- [ ] **Everything set from afar is released on the tablet**: with a ceiling and dimming on,
+- [ ] **Everything set from afar is released on the tablet**: with dimming on and a rest lock,
       parent screen → שליטה מרחוק → "שחרור כל ההגבלות במכשיר הזה" (behind the code) clears
       both, and the phone shows them gone.
 - [ ] **Background and back**: HOME on the tablet → the phone shows it left; reopen → it is
@@ -1319,6 +1308,42 @@ node -e "import('./www/js/update.js').then(m=>console.log(m.extractReleaseNotes(
       that was on is still on at the next launch.
 - [ ] TV: the tab and every control in a device card are reachable with the D-pad.
 
+### Peek feedback (31.12.2026, unreleased) — device items (not run yet)
+
+The parent's feedback on a peek (REMOTE_CONTROL.md §14.2, "Feedback to the parent"): the entry
+line, the mark, the wait and the bubble. The node suite pins the rules and the wiring
+(`peekwait.test.mjs`, `peekbubble.test.mjs`, `peeklogic.test.mjs`, `peek.test.mjs`,
+`peek-feedback-wiring.test.mjs`); a device shows what they cannot.
+
+- [ ] **The entry line**: arm the peek on the tablet, then start one from the phone. As soon as
+      the tablet answers, the phone's live box says "הטאבלט נכנס להצצה. הסרטון יהיה מוכן בעוד מספר
+      דקות." A refused start (for example, the tablet's switch is off) shows its refusal instead,
+      and no such line.
+- [ ] **The bubble**: when the clip is in Drive, a note appears at the bottom of the phone's screen
+      with "ההצצה מוכנה — אפשר לצפות בה ברשימה". It stays while nothing touches it, a tap clears
+      it, and the new clip shows in the clip list without a reload.
+- [ ] **The wait survives a closed app**: start a peek and close the parent's app before the clip is
+      ready. Open the app once the clip is in Drive: the note shows at the first open, the live box
+      shows the outcome, and the clip is in the list.
+- [ ] **The expiry**: start a peek, then switch the tablet's network off before the peek stops, so
+      that its mark cannot be written. The phone must stay online. With the phone's app open, after
+      fifteen minutes of the phone's live time the live box shows "ההצצה לא הגיעה אחרי 15 דקות. בדקו
+      ברשימה, ואם אין — נסו שוב." as an error, and the note says "ההצצה לא הגיעה אחרי 15 דקות — בדקו
+      ברשימה". A tap clears the note.
+- [ ] **The note after a restart**: a note the parent did not tap stays after the app is closed and
+      shows again at the next start, oldest first; a tap clears it, and it does not come back. A tap made
+      right before the app closes may leave the note for the next start (a known bound,
+      REMOTE_CONTROL.md §14.2). The clip is in the list either way. A wait still open at the close shows
+      its line at the next start, and
+      its outcome about five seconds after the start, once its mark is read.
+- [ ] **A sleeping phone**: lock the phone for twenty minutes during a wait, then unlock it. The wait
+      does not expire at once: it expires only after fifteen minutes of the app's own running time.
+- [ ] **The clock**: set the phone's date and time back by an hour during a wait. The wait's expiry
+      does not move.
+- [ ] **A failed clip**: a clip that cannot be saved is never announced as ready. The live box shows
+      "ההצצה לא נשמרה. אפשר לנסות שוב." as an error, and the note shows "ההצצה לא נשמרה — אפשר לנסות
+      שוב". Hard to force on a device; `peek.test.mjs` pins the mark. Note what the device shows.
+
 ### Overt peek (v1.3.0) — device items (not run yet)
 
 Nothing in this section has been run on a device. The node tests cover the rules and the stubbed
@@ -1340,8 +1365,10 @@ or carry a picture between two real devices.
       ACCESS_NETWORK_STATE), and no ACCESS_BACKGROUND_LOCATION; the two `<queries>` actions are
       unchanged.
 - [ ] **Arming**: on the tablet's remote tab, behind the parent code, arming asks for the camera and
-      the microphone. Refuse one: it stays off. Grant both: it is armed. Restart the tablet's
-      app: it is off again.
+      the microphone. Refuse one: it stays off. Grant both: it is armed, and the phone's peek button is enabled. Restart the tablet's
+      app: it is still armed, with no new approval asked. Take it away, then restart the app: it stays
+      off. A new install, or cleared app data, starts off.
+- [ ] **The approval follows the family key**: arm the peek, then close the tablet's app completely. From the parent's phone, switch remote control off; open the tablet's app and let it sync: a start from the phone is refused as `not-armed`, and the remote tab no longer shows the peek as armed. Repeat with remote control on and the family key rotated instead of switched off: the same refusal.
 - [ ] **Refusals**: with the switch off, a start from the phone is refused as `not-armed`, and no camera light comes
       on. With the app in the background, a start is refused as `not-foreground`. A second
       start while a peek runs is refused as `peeking`. A website or a full-screen video
@@ -1545,13 +1572,13 @@ what each one showed; a failure is written here, not fixed on the spot.
   phone. The tablet rings with the tune within a few seconds, the notification "שיחה נכנסת" appears, and the sound
   stops by itself after 40 seconds.
 - [ ] **Notifications refused (N1)**: on the tablet, switch the app's notifications off (Settings → Apps → KidsPlayer →
-  Notifications), then call while the app is closed. The tune still plays under the ceiling (the ring does not check the
+  Notifications), then call while the app is closed. The tune still plays at the tablet's own level (the ring does not check the
   permission), but no "שיחה נכנסת" notification and no full-screen call screen should appear. Write down what showed
   (REMOTE_CONTROL.md §14.5).
 - [ ] **Hang-up while closed (N2, a known bound)**: call a closed tablet and hang up on the phone before the tablet's 40
   seconds are over. The wake carries no call id, so the tablet cannot know the call ended and the tune keeps sounding
   until its 40 seconds run out. Write down how long it sounded (REMOTE_CONTROL.md §14.5, "Known bound").
-- [ ] **The ceiling**: set the tablet's volume ceiling to 30%, then call while it is closed. The ring is quieter than
+- [ ] **The level**: set the tablet's media volume to 30%, then call while it is closed. The ring is quieter than
   at 100%, and the tablet's own media volume is not changed afterwards.
 - [ ] **Full-screen launch**: on Android 14 and later, with "Full screen notifications" allowed, the call opens the
   app over the lock screen. Without it, the notification appears as a heads-up notification and tapping it opens the
@@ -1777,15 +1804,13 @@ Write down what each one showed; a failure is written here, not fixed on the spo
   group is not run by this press.
 - [ ] **The device rows match the tablet**: notifications, camera and microphone, device admin (off is ⚠️, not ❌),
   location (off is ➖ "אופציונלי"), the wake token, the battery (⚠️ below 15% and not charging), the app version.
-- [ ] **The device check applies the volume limits**: set the parent's ceiling below the tablet's current media volume (the
-  remote tab, behind the code), press the press, and the media volume comes down to the ceiling. Then lock the buttons at a
-  level, move the volume with the system's own slider, and press again: the level is put back, which can also raise the
-  volume. Write down both volumes.
+- [ ] **The device check only reads**: set the media volume to 40% with the system's own slider, press the press, and
+  the media volume stays at 40%. Write down both volumes; a change is a finding, not a pass.
 - [ ] **The link rows**: Google Drive is ✅ when signed in and ⚠️ when not, with no sign-in prompt; the YouTube key is
   ✅ (➖ "אין מפתח" is normal in a build without one); the relay is ✅ "מוגדר" when its address and secret are saved.
   The YouTube line costs one unit per press, and a 403 is recorded in the app's key state as a real call would be.
-- [ ] **Test ring**: press "🔔 צלצול ניסיון". Expected: the app's call tune for about four seconds, at the parent's volume
-  ceiling, and the row "הצליל הופעל, האם נשמע?". Write down whether the child heard it.
+- [ ] **Test ring**: press "🔔 צלצול ניסיון". Expected: the app's call tune for about four seconds, at the tablet's own media level,
+  and the row "הצליל הופעל, האם נשמע?". Write down whether the child heard it.
 - [ ] **Self-wake**: press "📳 העירה למכשיר עצמו", then leave the app with the home button. Expected: a notification appears
   within seconds. The row says "נשלחה, האם הופיעה התראה?" once the relay and Google accepted the request, so an accepted
   wake with no notification is a finding, not a pass. Write down when the notification came, if it did.
@@ -1794,6 +1819,29 @@ Write down what each one showed; a failure is written here, not fixed on the spo
 - [ ] **Copy and share**: before any press, "📋 העתקת הדוח" says "עדיין אין דוח" and sends nothing. After a press, copy the
   report and paste it into a note: it starts "KidsPlayer — בדיקה עצמית", has the time and the groups in order, and carries
   no address, secret, key, token or other address-like text. "📤 שיתוף הדוח" opens the share sheet with the same text.
+
+### Volume without a ceiling (31.12.2026, unreleased) — device items (not run yet)
+
+The parent sets the tablet's media volume once, from the phone ("קביעת העוצמה"); nothing holds it
+afterwards, and the child changes it again with the tablet's own buttons. Each item is what the code
+predicts; none has been seen on a device.
+
+- [ ] **The buttons during a video call**: a call is up with a second device. Press the hardware
+      volume-up and volume-down keys. Write down which level moved (the call's or the media's) and
+      whether the system's volume bar showed.
+- [ ] **The buttons outside a call**: with a video playing, press the keys. The media level moves
+      up and down, the bar shows, and nothing pulls the level back.
+- [ ] **A set from the phone, then the child's change**: from the phone's remote tab, "קביעת העוצמה"
+      at 40%. The tablet reads 40%. Press the volume-up key: the level rises above 40%, and nothing
+      returns it to 40% (the phone's status follows with its next report).
+- [ ] **A low media level and the call ring**: set the tablet's media volume to 10%, then call the
+      tablet while it is closed. The tune is quiet, and the tablet's media volume is not changed
+      afterwards.
+- [ ] **"מצא את הטאבלט" at a low level**: at 30%, press "find the tablet" on the phone. The siren
+      sounds at full volume, and "מצאנו" puts 30% back.
+- [ ] **Release on the tablet**: with dimming on and a rest lock set from the phone, parent screen →
+      שליטה מרחוק → "שחרור כל ההגבלות במכשיר הזה" (behind the code). The rest lock and the dimming
+      go; the volume stays where the child left it.
 
 ## Call bubble (device items, not run on a device)
 Browser-checked on the dev server (the panel shown over the app, the app's own mount): the live screen shows the self-view,

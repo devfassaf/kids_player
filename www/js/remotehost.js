@@ -16,7 +16,7 @@
 
 import { createRemote } from './remote.js';
 import { createRtdb, normalizeDbUrl, typedDbUrl } from './rtdb.js';
-import { newFamilyKey, isFamilyKey, cryptoAvailable, ownerBinding, keyOwnerBinding } from './remotecrypto.js';
+import { newFamilyKey, isFamilyKey, cryptoAvailable, ownerBinding, keyOwnerBinding, keyTag } from './remotecrypto.js';
 import { readDedupConfig, writeDedupConfig, enablePlan, ownerVerdict, familyKeyPushPlan, servicePlan, callWakeKind } from './remotelogic.js';
 import { getSetting, getSettingStrict, putSetting, onSettingsWritten, ACCOUNT } from './settings.js';
 import { prefGet, prefSet, deviceStatus, isTv, fcmToken,
@@ -59,6 +59,9 @@ let watching = false;
  *   runCommand(cmd, judged) → { ok, code }   applyWant(name, plan, ctx) → { ok, code }
  *     judged = { fromParent }: whether the SENDER of a call is a parent's device (remote.js reads it before the handler runs)
  *   onChange(kind)                         — the engine's view changed (repaint)
+ *   familyKeyMaybeChanged()                — a settings write landed (a local one, or a Drive pull): the family key may
+ *                                            have changed. Told with OR WITHOUT an engine; peek.js checks its approval
+ *                                            against familyKeyTag() (a switch-off or a replaced key takes it away)
  *   inUse() → boolean                      — the child is using the tablet NOW (R6: the poll cadence; synchronous)
  *   pullBackup() → { on, ok }              — a FORCED Drive pull; `on` = backup enabled here
  *   pushBackup() → boolean                 — upload the settings now
@@ -115,6 +118,16 @@ async function readKey() {
   // an account that cannot be NAMED rejects: the engine retries, and nothing is minted or wiped meanwhile
   if (verdict === 'unknown') throw new Error('account-unknown');
   return verdict === 'mine' ? key : '';
+}
+
+/**
+ * The tag of the family key on THIS device, for the peek approval (peek.js): '' when no key is stored (remote control
+ * is off), else keyTag(key). It is read STRICTLY — a store that cannot be read REJECTS, so an approval is never judged
+ * against "no key" — and it names no account, so it needs no network and is answered at boot as well.
+ */
+export async function familyKeyTag() {
+  const k = await getSettingStrict(ACCOUNT, KEY_SETTING, '');
+  return keyTag(typeof k === 'string' ? k : '');
 }
 
 /**
@@ -654,14 +667,18 @@ export function remoteWantEnded(name, word) {
  * settings this engine lives on. Coalesced: a pull writes the document once, a parent
  * flipping switches writes it a few times a second, and one re-read after the burst is
  * the same answer. Nothing is built here: a device where remote control never ran has no
- * engine, and a settings write is no reason to open a connection.
+ * engine, and a settings write is no reason to open a connection. It IS a reason to look at
+ * the family key the peek approval belongs to (peek.js): the hook is told with or without an
+ * engine, so a switch-off or a replaced key takes the approval away even on a device that
+ * never connected.
  */
 let settingsTimer = null;
 onSettingsWritten(() => {
-  if (!engine || settingsTimer !== null) return;
+  if (settingsTimer !== null) return;
   settingsTimer = setTimeout(() => {
     settingsTimer = null;
-    remoteRefresh().catch(() => {});
+    void callHook('familyKeyMaybeChanged');
+    if (engine) remoteRefresh().catch(() => {});
   }, 50);
 });
 

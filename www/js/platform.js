@@ -844,9 +844,9 @@ export function exitApp() {
 }
 
 /* ---------------- remote control: device levers (v1.2.0) ---------------- */
-// A parent's phone steers this tablet (docs/REMOTE_CONTROL.md). These six are the thin end
+// A parent's phone steers this tablet (docs/REMOTE_CONTROL.md). These are the thin end
 // of that: the DEVICE facts and levers the native side holds (KidsNativePlugin's v1.2.0
-// block) — media volume and a ceiling over it, this window's brightness, the battery, and
+// block) — the media volume, this window's brightness, the battery, and
 // a voice for a message to a child who cannot read. The protocol, the decisions and every
 // "may this phone do that" live above this layer; nothing here decides anything.
 //
@@ -857,12 +857,12 @@ export function exitApp() {
 //     false, and the caller reports "not available on this device" instead of pretending;
 //   - NUMBERS ARE SANITIZED HERE, before the bridge: Capacitor's getInt() answers its
 //     DEFAULT for anything that is not a whole number, so an unrounded 42.5 would silently
-//     become "no ceiling" on the native side.
+//     become the default on the native side.
 
 /**
  * A whole number in [lo, hi], or `fallback` when `n` is not a number at all.
  * typeof FIRST: Number(null), Number('') and Number(false) are all 0, and a zero here is
- * never neutral — as a volume it is "mute", as a ceiling it is "silence everything" (the
+ * never neutral — as a volume it is "mute" (the
  * plan.screenOffMinutes trap). A finite number out of range is CLAMPED, not refused: 140
  * from a slider that overshot means "as loud as it goes".
  */
@@ -876,14 +876,12 @@ function wholeInRange(n, lo, hi, fallback) {
 
 /**
  * What the parent's phone shows about this tablet -> the native status object
- * { volume, volumeMax, volumeKeysLocked, volumeFixed, brightness, battery, charging,
- *   model, manufacturer, sdk }, or null (no bridge / the read failed).
+ * { volume, volumeFixed, brightness, battery, charging, model, manufacturer, sdk },
+ * or null (no bridge / the read failed).
  * `volume` and `battery` are -1 when they could not be read and `brightness` is -1 while
  * the screen follows the system — map all three before drawing them: clamped into 0..100
  * they would read as "0%".
- * The native read RE-ASSERTS the volume policy first (the ceiling, and the level a button
- * lock holds) — a belt for a device whose volume-changed broadcast never arrives, not the
- * mechanism: the policy is held natively, by a receiver and a route watch.
+ * The native read only reads: nothing is re-sent or held by it.
  */
 export async function deviceStatus() {
   const kids = plugin('KidsNative');
@@ -1079,48 +1077,20 @@ export async function notificationsRead() {
 }
 
 /**
- * Set the media volume -> the volume the stream actually has afterwards (0..100), or null.
- * The parent's ceiling clamps it natively unless `force` is LITERALLY true — and force is
- * for "find the tablet" alone, which has to be heard whatever the ceiling says (the native
- * side re-clamps by itself two minutes later, so a ring that dies midway cannot leave a
- * limited tablet at full volume).
+ * Set the media volume ONCE -> the volume the stream actually has afterwards (0..100), or null.
+ * A parent's level, never a limit: the child's own volume buttons move the stream again at any
+ * moment after. The siren ("find the tablet") sets 100 through here too, and puts the owed
+ * level back afterwards.
  * A percent that is not a number changes NOTHING: junk must never be read as silence.
  */
-export async function setDeviceVolume(percent, opts = {}) {
+export async function setDeviceVolume(percent) {
   const pct = wholeInRange(percent, 0, 100, null);
   if (pct === null) return null;
-  const force = !!opts && opts.force === true; // read by hand: destructuring null would reject
   const kids = plugin('KidsNative');
   if (!kids || !kids.setVolume) return null;
   try {
-    const r = await kids.setVolume({ percent: pct, force });
+    const r = await kids.setVolume({ percent: pct });
     return r && Number.isFinite(r.volume) ? r.volume : null;
-  } catch { return null; }
-}
-
-/**
- * The parent's standing volume policy -> { volume, volumeMax, volumeKeysLocked } as the
- * device now holds it (`volume` -1 = the stream could not be read), or null.
- * { max: 100, lockKeys: false } IS "no policy", and it is
- * also what every junk or missing field means: a ceiling that is not a number is no
- * ceiling, a lock that is not literally true is no lock. The direction is deliberate — a
- * corrupted call must never mute or lock a tablet nobody limited.
- * The native statics outlive a page reload, so push this on EVERY boot, "no policy" included.
- */
-export async function setVolumePolicy(policy = {}) {
-  const p = policy && typeof policy === 'object' ? policy : {};
-  const max = wholeInRange(p.max, 0, 100, 100);
-  const lockKeys = p.lockKeys === true;
-  const kids = plugin('KidsNative');
-  if (!kids || !kids.setVolumePolicy) return null;
-  try {
-    const r = await kids.setVolumePolicy({ max, lockKeys });
-    if (!r || typeof r !== 'object') return null;
-    return {
-      volume: Number.isFinite(r.volume) ? r.volume : null,
-      volumeMax: Number.isFinite(r.volumeMax) ? r.volumeMax : null,
-      volumeKeysLocked: r.volumeKeysLocked === true
-    };
   } catch { return null; }
 }
 

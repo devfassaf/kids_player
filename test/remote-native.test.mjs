@@ -1,7 +1,7 @@
 // remote-native.test.mjs — the NATIVE half of the remote control (v1.2.0), pinned at source level.
 //
-// A parent's phone steers a child's tablet: a volume ceiling and a lock on the volume
-// buttons, the window's brightness, the battery, and a spoken message. All of it is Java
+// A parent's phone steers a child's tablet: a one-time volume level, the window's brightness,
+// the battery, and a spoken message (the volume is never held: no ceiling, no lock on the buttons). All of it is Java
 // (KidsNativePlugin's v1.2.0 block, one line in MainActivity.dispatchKeyEvent and a
 // <queries> entry in the manifest), and NO node test can execute a line of it — so the
 // WIRING is the invariant, exactly as for the kiosk key guard (v1.0.95) and PiP (v1.0.76).
@@ -154,72 +154,42 @@ test('the native files this feature touches are byte-identical to their rebuild 
 
 /* ---------------- the volume buttons ---------------- */
 
-test('dispatchKeyEvent asks the volume policy FIRST, and the kiosk guard under it is untouched (v1.2.0)', () => {
+test('dispatchKeyEvent consumes NO volume key: the kiosk gate is its only swallow, and the volume keys reach the system (unreleased: the volume is never held)', () => {
   for (const { f, main } of activities) {
     const dke = method(main, 'public boolean dispatchKeyEvent(android.view.KeyEvent event)', f);
-    const vol = dke.search(/if\s*\(\s*KidsNativePlugin\.volumeKeyBlocked\(\s*this\s*,\s*event\s*\)\s*\)\s*return true;/);
-    assert.ok(vol >= 0,
-      `${f}: dispatchKeyEvent no longer consumes a key the volume policy blocks — a locked volume button reaches the system`);
-    // an order pin is only worth something at ONE depth: nested inside another branch the
-    // check would still sit "above" the kiosk gate and run for no key at all
-    assert.equal(depthAt(dke, vol), 1,
-      `${f}: the volume check is nested inside another branch — it no longer runs for every key`);
-    assert.ok(ownStatement(dke, vol),
-      `${f}: the volume check hangs on a condition in front of it — it no longer runs for every key event`);
+    // no volume policy in the door: a volume key is the system's, whatever the child's volume is set to
+    assert.doesNotMatch(dke, /volumeKeyBlocked|volumeKeysLocked|volumeMaxPct|KEYCODE_VOLUME/,
+      `${f}: dispatchKeyEvent decides a volume key — the child's own buttons must always move the volume`);
     const gate = dke.indexOf('if (KidsNativePlugin.keyGuardArmed(this)');
     assert.ok(gate >= 0, `${f}: lost the kiosk gate anchor — re-anchor this guard`);
-    assert.ok(vol < gate,
-      `${f}: the volume policy is asked AFTER the kiosk guard — it is pinned first (the whitelist hands volume keys to the system)`);
-    assert.doesNotMatch(dke.slice(0, vol), /\breturn\b/,
-      `${f}: something returns before the volume policy is asked — a blocked key can leave by that door`);
+    // an order pin is only worth something at ONE depth: nested in another branch the gate
+    // would run for no key at all
+    assert.equal(depthAt(dke, gate), 1, `${f}: the kiosk gate is no longer a top-level statement of dispatchKeyEvent`);
+    assert.ok(ownStatement(dke, gate), `${f}: the kiosk gate hangs on a condition in front of it`);
+    assert.doesNotMatch(dke.slice(0, gate), /\breturn\b/,
+      `${f}: something returns before the kiosk gate — a key can leave by that door`);
     // …and the v1.0.95 guard is exactly what it was: same condition, a body that only
     // consumes, and allowed keys still reaching the app
-    assert.equal(depthAt(dke, gate), 1, `${f}: the kiosk gate is no longer a top-level statement of dispatchKeyEvent`);
     assert.match(dke, /if \(KidsNativePlugin\.keyGuardArmed\(this\)\s*&&\s*!KidsNativePlugin\.keyAllowedUnderGuard\(event\)\)\s*\{/,
       `${f}: the kiosk gate's condition changed — it must stay exactly as v1.0.95 left it`);
-    assert.match(block(dke, gate), /^\{\s*return true;\s*\}$/,
-      `${f}: the kiosk branch no longer just consumes the key`);
+    assert.match(block(dke, gate), /^\{\s*return true;\s*\}$/, `${f}: the kiosk branch no longer just consumes the key`);
     assert.match(dke, /return super\.dispatchKeyEvent\(event\);\s*\}$/,
       `${f}: allowed keys no longer reach the app as the method's last word`);
-    // two consumes exactly — the volume policy's and the kiosk's; a third is a rule nobody reviewed
-    assert.equal(count(dke, /return true;/g), 2, `${f}: dispatchKeyEvent consumes on a rule this guard does not know`);
+    // ONE consume: the kiosk's. A second `return true` is a rule nobody reviewed
+    assert.equal(count(dke, /return true;/g), 1, `${f}: dispatchKeyEvent consumes on a rule this guard does not know`);
   }
-  // the kiosk whitelist itself still passes volume keys, and knows nothing of the policy:
-  // two rules that each decide volume keys in their own file would drift apart
+  // the kiosk whitelist still passes volume keys, and decides no volume policy
   for (const { f, plug } of plugins) {
     const allow = method(plug, 'static boolean keyAllowedUnderGuard(android.view.KeyEvent e)', f);
     assert.match(allow, /KEYCODE_VOLUME_UP[\s\S]*?KEYCODE_VOLUME_DOWN[\s\S]*?KEYCODE_VOLUME_MUTE/,
       `${f}: the kiosk whitelist dropped a volume key — volume would go dead under the exit lock`);
     assert.doesNotMatch(allow, /volumeKeysLocked|volumeMaxPct|volumeKeyBlocked/,
-      `${f}: the kiosk whitelist started deciding the volume policy — that rule lives in volumeKeyBlocked alone`);
+      `${f}: the kiosk whitelist started deciding a volume policy`);
   }
 });
 
-test('volumeKeyBlocked: three keys, the lock before the ceiling, UP alone under a ceiling, and it cannot throw (v1.2.0)', () => {
-  for (const { f, plug } of plugins) {
-    const vkb = method(plug, 'static boolean volumeKeyBlocked(Context ctx, android.view.KeyEvent e)', f);
-    // TOTAL, failing OPEN: this runs for every key press — a guard that throws is a dead
-    // keyboard, and one that answers true from its catch swallows every key for ever
-    assertTotal(f + ' volumeKeyBlocked', vkb, 'return false;', 'a broken guard must let the key through');
-    inOrder(f + ' volumeKeyBlocked', vkb, [
-      // every key that is not one of the three leaves here — with && between them (an ||
-      // is true for every key, and the whole policy would be dead)
-      ['the three-key gate', /if\s*\(\s*c != android\.view\.KeyEvent\.KEYCODE_VOLUME_UP\s*&&\s*c != android\.view\.KeyEvent\.KEYCODE_VOLUME_DOWN\s*&&\s*c != android\.view\.KeyEvent\.KEYCODE_VOLUME_MUTE\s*\)\s*return false;/, 2],
-      // the button lock consumes all three — and sits BELOW the gate, or it eats the D-pad
-      ['the button lock', /if\s*\(\s*volumeKeysLocked\s*\)\s*return true;/, 2],
-      // under a mere ceiling only UP can be refused: turning it down is never forbidden
-      ['the UP-only ceiling rule', /if\s*\(\s*c != android\.view\.KeyEvent\.KEYCODE_VOLUME_UP\s*\|\|\s*pct >= 100\s*\)\s*return false;/, 2],
-      // a fixed-volume device (a TV box) always reads "full": the rule would eat every UP
-      ['the fixed-volume exemption', /if\s*\(\s*am == null\s*\|\|\s*am\.isVolumeFixed\(\)\s*\)\s*return false;/, 2],
-      ['the at-or-above-the-cap answer', /return am\.getStreamVolume\(MUSIC\) >= percentToSteps\(pct, am\.getStreamMaxVolume\(MUSIC\)\);/, 2]
-    ], 'a volume key is decided wrongly');
-    assert.match(vkb, /int pct = volumeMaxPct;/, `${f}: the ceiling rule no longer reads the pushed ceiling`);
-    // exactly one consume besides the cap answer: a second `return true` is a new rule
-    assert.equal(count(vkb, /return true;/g), 1, `${f}: volumeKeyBlocked consumes on a rule this guard does not know`);
-  }
-});
 
-/* ---------------- the ceiling ---------------- */
+/* ---------------- the percent mapping: the level is one-time, never a ceiling (unreleased) ---------------- */
 
 test('ONE percent→steps mapping, flooring, never silent for a positive percent, and every user goes through it (v1.2.0)', () => {
   for (const { f, plug } of plugins) {
@@ -229,67 +199,53 @@ test('ONE percent→steps mapping, flooring, never silent for a positive percent
     assert.match(map, /if\s*\(\s*pct >= 100\s*\)\s*return maxSteps;/, `${f}: 100% is no longer the stream's own maximum`);
     // int * int / int FLOORS: a percent must never buy more than it says (40% of 15 is 6) —
     // and the floor is itself floored at ONE step. 5% of 15 steps is 0.75: a positive
-    // ceiling that lands on index 0 is a MUTED tablet nobody asked for, and a spoken message
+    // percent that lands on index 0 is a MUTED tablet nobody asked for, and a spoken message
     // under it says nothing (review finding — the first version floored to silence)
     assert.match(map, /return Math\.max\(1, \(maxSteps \* pct\) \/ 100\);/,
       `${f}: the mapping no longer floors, or a positive percent can land on silence again`);
     assert.doesNotMatch(map, /Math\.(round|ceil)|100f|100\.0/,
       `${f}: the mapping rounds — 40% of 15 steps becomes 7, which is 47%`);
     assert.equal(count(map, /\breturn\b/g), 3, `${f}: the mapping grew a rule this guard does not know`);
-    // …and nobody does the arithmetic by hand. Two mappings that round differently let a
-    // key press land one step above the cap the enforcement then pulls back.
-    const users = {
-      enforceVolumeCeiling: method(plug, 'static void enforceVolumeCeiling(Context ctx)', f),
-      enforceVolumePolicy: method(plug, 'static synchronized void enforceVolumePolicy(Context ctx)', f),
-      reportedPercent: method(plug, 'private static int reportedPercent(int steps, int maxSteps)', f),
-      setVolume: method(plug, 'public void setVolume(PluginCall call)', f),
-      volumeKeyBlocked: method(plug, 'static boolean volumeKeyBlocked(Context ctx, android.view.KeyEvent e)', f)
-    };
-    for (const [name, body] of Object.entries(users)) {
-      assert.match(body, /percentToSteps\(/, `${f}: ${name} no longer maps through percentToSteps`);
-      assert.doesNotMatch(body, /\/\s*100/, `${f}: ${name} does its own percent arithmetic — a second mapping`);
-    }
+    // …and nobody does the arithmetic by hand: the setter is the only writer, and the one
+    // caller. Two mappings that round differently would let a press land on a step the
+    // phone is not shown.
+    const sv = method(plug, 'public void setVolume(PluginCall call)', f);
+    assert.match(sv, /percentToSteps\(/, `${f}: setVolume no longer maps through percentToSteps`);
+    assert.doesNotMatch(sv, /\/\s*100/, `${f}: setVolume does its own percent arithmetic — a second mapping`);
+    assert.equal(count(plug, /\bpercentToSteps\(/g), 2,
+      `${f}: percentToSteps has a caller this guard does not know (its definition, and the setter)`);
   }
 });
 
-test('the percent the phone is SHOWN maps back to the index it came from: the inverse mapping is a ceiling (v1.2.0)', () => {
+
+test('the percent the phone is SHOWN maps back to the index it came from: the inverse mapping rounds UP, and the status and the setter answer both come through it (v1.2.0)', () => {
   for (const { f, plug } of plugins) {
     // percentToSteps FLOORS (the test above), so its inverse has to CEIL. Rounded, step 2 of
     // 15 reads "13%" and 13% floors back to step 1: "put the volume back where it was" after
     // a ring walked the stream down a step, and step 1 of 30 came back MUTED. ceil(100·s/M)
     // in integer arithmetic returns to the same index for EVERY stream of up to 100 steps
-    // (brute-forced in the mirror test below) and reads 0 only for index 0.
+    // (run in the mirror test below) and reads 0 only for index 0.
     const inv = method(plug, 'private static int stepsToPercent(int steps, int maxSteps)', f);
     assert.match(inv, /return \(steps \* 100 \+ maxSteps - 1\) \/ maxSteps;/,
-      `${f}: the reported percent is no longer the CEILING of the index — sent back, it lands a step lower`);
+      `${f}: the shown percent is no longer the CEILING of the index — sent back, it lands a step lower`);
     assert.doesNotMatch(inv, /Math\.(round|floor)|100f|100\.0/,
-      `${f}: the reported percent is rounded on some path — a restored volume walks down a step`);
+      `${f}: the shown percent is rounded on some path — a restored volume walks down a step`);
     // "0%" must mean silence and nothing else: a stream that is still audible never reads muted
-    assert.match(inv, /if\s*\(\s*maxSteps <= 0\s*\|\|\s*steps <= 0\s*\)\s*return 0;/,
-      `${f}: 0% no longer means index 0 exactly`);
-    assert.match(inv, /if\s*\(\s*steps >= maxSteps\s*\)\s*return 100;/, `${f}: an index at (or past) the maximum no longer reads exactly 100%`);
+    assert.match(inv, /if\s*\(\s*maxSteps <= 0\s*\|\|\s*steps <= 0\s*\)\s*return 0;/, `${f}: 0% no longer means index 0 exactly`);
+    assert.match(inv, /if\s*\(\s*steps >= maxSteps\s*\)\s*return 100;/,
+      `${f}: an index at (or past) the maximum no longer reads exactly 100%`);
     assert.equal(count(inv, /\breturn\b/g), 3, `${f}: the inverse mapping grew a rule this guard does not know`);
-    // …and BOTH numbers the phone is shown come through ONE door built on it — the status
-    // and the setter's answer — so the two can never disagree about the same stream
-    const shown = method(plug, 'private static int reportedPercent(int steps, int maxSteps)', f);
-    inOrder(f + ' reportedPercent', shown, [
-      ['the inverse', /int pct = stepsToPercent\(steps, maxSteps\);/, 1],
-      ['the pushed ceiling', /int ceiling = volumeMaxPct;/, 1],
-      // the one-step minimum makes a 5% ceiling on 15 steps hold step 1, which the inverse
-      // reads as 7%: a stream INSIDE the ceiling must never be shown above it. Only inside
-      // (a forced ring is above the cap and reads what it is), only for an audible index
-      // (0 stays 0), only while a ceiling exists
-      ['the inside-the-ceiling clamp', /if\s*\(\s*steps > 0\s*&&\s*ceiling < 100\s*&&\s*steps <= percentToSteps\(ceiling, maxSteps\)\s*\)\s*return Math\.min\(pct, ceiling\);/, 1],
-      ['the plain answer', /return pct;/, 1]
-    ], 'the phone would be shown a level above the ceiling it set, or a ring would read as capped');
-    assert.equal(count(shown, /\breturn\b/g), 2, `${f}: reportedPercent grew a rule this guard does not know`);
+    // …and BOTH numbers the phone is shown come through this one inverse: the status and the
+    // setter's answer, so the two can never disagree about the same stream
     const cur = method(plug, 'private static int currentVolumePercent(Context ctx)', f);
-    assert.match(cur, /return reportedPercent\(am\.getStreamVolume\(MUSIC\), am\.getStreamMaxVolume\(MUSIC\)\);/,
-      `${f}: the status volume no longer comes through reportedPercent`);
-    assert.equal(count(plug, /\bstepsToPercent\(/g), 2,
-      `${f}: stepsToPercent is read somewhere other than reportedPercent — a second number the phone could be shown`);
-    assert.equal(count(plug, /\breportedPercent\(/g), 3,
-      `${f}: reportedPercent has a caller this guard does not know — or the status or the setter stopped using it`);
+    assert.match(cur, /return stepsToPercent\(am\.getStreamVolume\(MUSIC\), am\.getStreamMaxVolume\(MUSIC\)\);/,
+      `${f}: the status volume no longer comes through stepsToPercent`);
+    const sv = method(plug, 'public void setVolume(PluginCall call)', f);
+    assert.match(sv, /ret\.put\("volume", stepsToPercent\(am\.getStreamVolume\(MUSIC\), max\)\);/,
+      `${f}: the setter's answer no longer comes through stepsToPercent`);
+    assert.equal(count(plug, /\bstepsToPercent\(/g), 3,
+      `${f}: stepsToPercent has a caller this guard does not know (its definition, the status and the setter)`);
+    assert.doesNotMatch(plug, /reportedPercent|volumeMaxPct/, `${f}: a ceiling is shown in place of the stream's own level`);
     // an UNREADABLE stream is -1, never 0: 0 is a real level, and the siren puts back the
     // level it found — "0" for unknown had it mute the tablet on its way out
     assert.match(cur, /if\s*\(\s*am == null\s*\)\s*return -1;/, `${f}: a missing audio service no longer reads as "unknown"`);
@@ -299,22 +255,17 @@ test('the percent the phone is SHOWN maps back to the index it came from: the in
   }
 });
 
-test('the two mappings, EXECUTED: round trip, no silent positive percent, nothing shown above its ceiling (v1.2.0)', () => {
+
+test('the two mappings, EXECUTED: round trip, no silent positive percent, and no step shown above its own percent (v1.2.0)', () => {
   for (const { f, plug } of plugins) {
-    // The three Java bodies THEMSELVES, run — not a copy of them. (This test first mirrored
-    // the expressions by hand: it then passed whatever the Java said, i.e. it tested its own
-    // three lines.) The two tests above pin the expressions character by character; THIS
-    // proves what those expressions DO, over every stream of up to 100 steps. The reported
-    // case is in here: a 5% ceiling on a 15-step stream holds step 1 (not silence), and the
-    // phone is shown 5% for it (not the 7% the plain inverse gives).
+    // The two Java bodies THEMSELVES, run — not a copy of them. (A version of this test first
+    // mirrored the expressions by hand: it then passed whatever the Java said.) The two tests
+    // above pin the expressions character by character; THIS proves what they DO, over every
+    // stream of up to 100 steps.
     const p2s = javaIntFn(f + ' percentToSteps',
       method(plug, 'static int percentToSteps(int pct, int maxSteps)', f), ['pct', 'maxSteps']);
     const s2p = javaIntFn(f + ' stepsToPercent',
       method(plug, 'private static int stepsToPercent(int steps, int maxSteps)', f), ['steps', 'maxSteps']);
-    const rep = javaIntFn(f + ' reportedPercent',
-      method(plug, 'private static int reportedPercent(int steps, int maxSteps)', f),
-      ['steps', 'maxSteps', 'volumeMaxPct', 'stepsToPercent', 'percentToSteps']);
-    const shown = (steps, max, ceiling) => rep(steps, max, ceiling, s2p, p2s);
     // (`if (…) assert.fail` and not `assert.ok(…, \`…\`)`: half a million messages would be
     // built for nothing on the way)
     for (let max = 1; max <= 100; max++) {
@@ -325,323 +276,72 @@ test('the two mappings, EXECUTED: round trip, no silent positive percent, nothin
       }
       for (let steps = 0; steps <= max; steps++) {
         if (p2s(s2p(steps, max), max) !== steps) assert.fail(`${f}: step ${steps} of ${max} does not survive the round trip`);
-      }
-      for (let ceiling = 0; ceiling <= 100; ceiling++) {
-        const cap = p2s(ceiling, max);
-        for (let steps = 0; steps <= max; steps++) {
-          const pct = shown(steps, max, ceiling);
-          if (steps <= cap) {
-            if (!(pct <= ceiling)) assert.fail(`${f}: step ${steps} of ${max} is shown as ${pct}% under a ${ceiling}% ceiling`);
-            // …and the number shown still maps back to the index it came from
-            if (p2s(pct, max) !== steps) assert.fail(`${f}: shown ${pct}% (step ${steps} of ${max}, ceiling ${ceiling}%) maps back to another step`);
-          } else if (pct !== s2p(steps, max)) {
-            assert.fail(`${f}: step ${steps} of ${max}, above a ${ceiling}% ceiling (a ring), is not shown as it is`);
-          }
-        }
+        const shown = s2p(steps, max);
+        if (!(shown >= 0 && shown <= 100)) assert.fail(`${f}: step ${steps} of ${max} is shown as ${shown}%`);
       }
     }
   }
 });
 
-test('enforceVolumeCeiling only ever LOWERS, stands down for a forced ring, and cannot throw (v1.2.0)', () => {
-  for (const { f, plug } of plugins) {
-    const enf = method(plug, 'static void enforceVolumeCeiling(Context ctx)', f);
-    // it runs inside a broadcast receiver, where a throw is an app crash
-    assertTotal(f + ' enforceVolumeCeiling', enf, '', 'it runs inside a broadcast');
-    inOrder(f + ' enforceVolumeCeiling', enf, [
-      ['the no-ceiling exit', /if\s*\(\s*pct >= 100\s*\)\s*return;/, 2],
-      ['the forced-ring stand-down', /if\s*\(\s*android\.os\.SystemClock\.elapsedRealtime\(\) < volumeForceUntil\s*\)\s*return;/, 2],
-      // strictly ABOVE the cap, and flags 0 (no system volume panel over the video)
-      ['the lower-only correction', /if\s*\(\s*am\.getStreamVolume\(MUSIC\) > cap\s*\)\s*am\.setStreamVolume\(MUSIC, cap, 0\);/, 2]
-    ], 'the ceiling would touch a volume it has no business with');
-    assert.equal(count(enf, /setStreamVolume\(/g), 1,
-      `${f}: the enforcement sets the volume somewhere other than its one guarded correction`);
-    assert.match(enf, /int cap = percentToSteps\(pct, am\.getStreamMaxVolume\(MUSIC\)\);/,
-      `${f}: the cap is no longer the pushed ceiling mapped onto this stream`);
-  }
-});
 
-test('enforceVolumePolicy: the ceiling first, then a locked level is put back — budgeted, never fought, and it cannot throw (v1.2.0)', () => {
-  for (const { f, plug } of plugins) {
-    const pol = method(plug, 'static synchronized void enforceVolumePolicy(Context ctx)', f);
-    // the lower-only clamp runs FIRST and unconditionally (it is total by itself); the rest
-    // is ONE try whose catch-all ends the method — this runs inside a broadcast
-    assert.match(pol, /^\{\s*enforceVolumeCeiling\(ctx\);\s*try\s*\{/,
-      `${f}: the policy no longer starts with the ceiling's own clamp, or something runs outside the try`);
-    assert.match(pol, /\}\s*catch\s*\(\s*Throwable \w+\s*\)\s*\{\s*\}\s*\}$/,
-      `${f}: enforceVolumePolicy can throw — inside a broadcast receiver that is an app crash`);
-    inOrder(f + ' enforceVolumePolicy', pol, [
-      // no lock = the ceiling above was everything there is to do
-      ['the no-lock exit', /if\s*\(\s*!volumeKeysLocked\s*\)\s*return;/, 2],
-      // "find the tablet" must stay loud: the hold stands down exactly as the ceiling does
-      ['the forced-ring stand-down', /if\s*\(\s*android\.os\.SystemClock\.elapsedRealtime\(\) < volumeForceUntil\s*\)\s*return;/, 2],
-      ['the cap', /int cap = percentToSteps\(volumeMaxPct, am\.getStreamMaxVolume\(MUSIC\)\);/, 2],
-      ['the live level', /int cur = am\.getStreamVolume\(MUSIC\);/, 2],
-      // a lock with nothing frozen yet — or frozen above a ceiling that came down since —
-      // freezes what the ceiling left standing, and RETURNS: this pass restores nothing
-      ['the freeze', /if\s*\(\s*held < 0\s*\|\|\s*held > cap\s*\)\s*\{\s*volumeHeldSteps = Math\.min\(cur, cap\);\s*return;\s*\}/, 2],
-      // `cur == held` FIRST: a pass that finds nothing moved must not spend the budget
-      ['the budget gate', /if\s*\(\s*cur == held\s*\|\|\s*!holdBudgetLeft\(ctx\)\s*\)\s*return;/, 2],
-      // flags 0: no system volume panel over the child's video
-      ['the restore', 'am.setStreamVolume(MUSIC, held, 0);', 2],
-      ['the read-back', /int left = am\.getStreamVolume\(MUSIC\);/, 2],
-      // a level the SYSTEM refuses (safe-volume with headphones, a vendor limiter) is not
-      // fought for ever: what it left standing becomes the held level
-      ['the adoption', /if\s*\(\s*left != held\s*\)\s*volumeHeldSteps = Math\.min\(left, cap\);/, 2]
-    ], 'a locked level would not be held, or would be fought over');
-    assert.match(pol, /int held = volumeHeldSteps;/, `${f}: the hold no longer reads the frozen level`);
-    assert.equal(count(pol, /setStreamVolume\(/g), 1,
-      `${f}: the hold writes the stream somewhere other than its one budgeted restore`);
-    // the lower-only half has ONE caller: everything else re-asserts the WHOLE policy, or a
-    // locked level would be held on some paths and forgotten on others
-    assert.equal(count(plug, /\benforceVolumeCeiling\(/g), 2,
-      `${f}: something calls the ceiling's clamp directly — it skips the hold`);
-    // nothing is held until a lock asks…
-    assert.match(plug, /private static volatile int volumeHeldSteps = -1;/, `${f}: the held level no longer starts at "nothing"`);
-    // …and it is written in exactly four places besides its declaration: the freeze and the
-    // adoption above, the phone's own level (setVolume) and the release (setVolumePolicy)
-    assert.equal(count(plug, /\bvolumeHeldSteps\s*=[^=]/g), 5,
-      `${f}: something this guard does not know writes the held level`);
-  }
-});
-
-test('the hold has a budget: a bounded number of restores per window, then ONE trailing pass (v1.2.0)', () => {
-  for (const { f, plug } of plugins) {
-    // a receiver that WRITES what it listens to is the classic loop: another limiter app or
-    // a headset syncing its own level answers every restore with a change of its own
-    const bud = method(plug, 'private static boolean holdBudgetLeft(Context ctx)', f);
-    assert.match(bud, /long now = android\.os\.SystemClock\.elapsedRealtime\(\);/,
-      `${f}: the budget window runs on the wall clock — a clock change stretches or empties it`);
-    const at = inOrder(f + ' holdBudgetLeft', bud, [
-      ['the window reset', /if\s*\(\s*now - volumeHoldWindowAt >= VOLUME_HOLD_WINDOW_MS\s*\)\s*\{\s*volumeHoldWindowAt = now;\s*volumeHoldFixes = 0;\s*\}/, 1],
-      ['the spend', /if\s*\(\s*volumeHoldFixes < VOLUME_HOLD_FIXES\s*\)\s*\{\s*volumeHoldFixes\+\+;\s*return true;\s*\}/, 1],
-      ['the single booking', /if\s*\(\s*!volumeHoldRetryBooked\s*\)/, 1],
-      ['the refusal', /return false;/, 1]
-    ], 'the hold could loop at broadcast speed, or give the level up for good');
-    // past the budget the level is STILL put back — once, at the end of the window, and
-    // only one such pass is ever pending
-    assert.match(block(bud, at['the single booking']),
-      /^\{\s*volumeHoldRetryBooked = true;\s*final Context app = ctx\.getApplicationContext\(\);\s*MAIN\.postDelayed\(\(\) -> holdRetry\(app\), VOLUME_HOLD_WINDOW_MS\);\s*\}$/,
-      `${f}: an exhausted budget no longer books exactly one trailing pass on the application context`);
-    assert.match(method(plug, 'private static synchronized void holdRetry(Context app)', f),
-      /^\{\s*volumeHoldRetryBooked = false;\s*enforceVolumePolicy\(app\);\s*\}$/,
-      `${f}: the trailing pass no longer clears its booking and re-asserts the policy`);
-    // generous enough for a finger dragging a fine-grained system slider, far too small
-    // for a loop: a few dozen writes per couple of seconds
-    const fixes = /private static final int VOLUME_HOLD_FIXES = (\d+);/.exec(plug);
-    const win = /private static final long VOLUME_HOLD_WINDOW_MS = (\d+)L;/.exec(plug);
-    assert.ok(fixes && win, `${f}: the hold budget lost a constant`);
-    assert.ok(Number(fixes[1]) >= 16 && Number(fixes[1]) <= 100, `${f}: ${fixes[1]} restores per window is not a bound a drag fits in and a loop does not`);
-    assert.ok(Number(win[1]) >= 500 && Number(win[1]) <= 5000, `${f}: a ${win[1]} ms budget window is out of range`);
-    // asked in ONE place — the restore it meters
-    assert.equal(count(plug, /\bholdBudgetLeft\(/g), 2, `${f}: the budget is spent somewhere other than the restore`);
-  }
-});
-
-test('setVolume clamps to the ceiling unless force, moves a locked level first, changes nothing for junk, and a forced level expires (v1.2.0)', () => {
+test('setVolume is a ONE-TIME set: the percent is read strictly, junk changes nothing, the stream is written once, and the answer is the stream read back (unreleased)', () => {
   for (const { f, plug } of plugins) {
     const sv = method(plug, 'public void setVolume(PluginCall call)', f);
     inOrder(f + ' setVolume', sv, [
       ['the percent read', /Integer pct = call\.getInt\("percent"\);/, 1],
       // junk REJECTS before any audio call: a corrupted command is not a request for silence
       ['the junk refusal', /if\s*\(\s*pct == null\s*\|\|\s*pct < 0\s*\|\|\s*pct > 100\s*\)\s*\{\s*call\.reject\("bad-percent"\);\s*return;\s*\}/, 1],
-      // only a literal true forces — the override of a parental limit is never a default
-      ['the strict force read', /boolean force = Boolean\.TRUE\.equals\(call\.getBoolean\("force", false\)\);/, 1],
       ['the audio manager', 'android.media.AudioManager am = audioManager(getContext());', 2],
-      ['the target', /int target = percentToSteps\(pct, max\);/, 2],
-      ['the clamp', /if\s*\(\s*!force\s*\)\s*target = Math\.min\(target, percentToSteps\(volumeMaxPct, max\)\);/, 2],
-      // armed BEFORE the stream moves: the change itself fires the receiver that would undo it
-      ['the hold', /volumeForceUntil = force\s*\?\s*android\.os\.SystemClock\.elapsedRealtime\(\) \+ VOLUME_FORCE_HOLD_MS\s*:\s*0L;/, 2],
-      // the phone is the one hand a button lock leaves free: the level it sets becomes the
-      // held one BEFORE the stream moves (the change fires the receiver, which would put
-      // the old level back) — and a forced ring freezes nothing, so the level held before
-      // it is what returns when it ends
-      ['the frozen level', /if\s*\(\s*!force\s*&&\s*volumeKeysLocked\s*\)\s*volumeHeldSteps = target;/, 2],
-      ['the write', 'am.setStreamVolume(MUSIC, target, 0);', 2],
-      ['the expiry', /if\s*\(\s*force\s*\)\s*scheduleForceExpiry\(getContext\(\)\);/, 2],
-      ['the answer', /ret\.put\("volume", reportedPercent\(am\.getStreamVolume\(MUSIC\), max\)\);/, 2]
-    ], 'the volume a phone sets is no longer bounded by the parent\'s own ceiling');
-    // …and it ALWAYS answers: a native call that never settles leaves the phone's command pending for ever
+      ['the maximum', 'int max = am.getStreamMaxVolume(MUSIC);', 2],
+      ['the write', 'am.setStreamVolume(MUSIC, percentToSteps(pct, max), 0);', 2],
+      ['the answer', /ret\.put\("volume", stepsToPercent\(am\.getStreamVolume\(MUSIC\), max\)\);/, 2]
+    ], 'the volume a phone sets is no longer a one-time set');
+    // nothing that could hold the level after the write: no force, no ceiling, no lock, no timer
+    assert.doesNotMatch(sv, /\bforce\b|volumeMaxPct|volumeKeysLocked|volumeHeldSteps|scheduleForceExpiry|VOLUME_FORCE|enforce|reportedPercent/,
+      `${f}: setVolume holds the level after the write — a parent's volume must stay the child's to move`);
+    assert.equal(count(sv, /setStreamVolume\(/g), 1, `${f}: setVolume writes the stream twice`);
+    // it ALWAYS answers: a native call that never settles leaves the phone's command pending for ever
     assert.match(sv, /;\s*call\.resolve\(ret\);\s*\}\s*catch\s*\(\s*Throwable (\w+)\s*\)\s*\{\s*call\.reject\("volume-failed: " \+ \1\.getMessage\(\)\);\s*\}\s*\}$/,
       `${f}: setVolume no longer always answers — success resolves, anything thrown rejects`);
-    assert.equal(count(sv, /setStreamVolume\(/g), 1,
-      `${f}: setVolume writes the stream twice — one of the writes is not behind the clamp`);
-    // the override is BOUNDED: it outlasts the longest ring the protocol allows (60 s) and
-    // is nowhere near "until somebody remembers to cancel it"
-    const hold = /private static final long VOLUME_FORCE_HOLD_MS = ([\d\s*L]+);/.exec(plug);
-    assert.ok(hold, `${f}: the forced-volume hold lost its constant`);
-    const holdMs = hold[1].replace(/L/g, '').split('*').reduce((a, b) => a * Number(b.trim()), 1);
-    assert.ok(holdMs > 60 * 1000 && holdMs <= 10 * 60 * 1000,
-      `${f}: the forced-volume hold is ${holdMs} ms — it must outlast a 60 s ring and stay bounded`);
-    // …and the ceiling comes back by the CLOCK, not by the next key press or status read
-    const expiry = method(plug, 'private static void scheduleForceExpiry(Context ctx)', f);
-    // the WHOLE policy: the ceiling comes back, and so does a level a button lock was holding
-    assert.match(expiry, /MAIN\.postDelayed\(\(\) -> enforceVolumePolicy\(app\), VOLUME_FORCE_HOLD_MS \+ \d+L\);/,
-      `${f}: nothing re-asserts the policy when a forced level's hold runs out — a ring that died midway leaves the tablet at full volume`);
-    assert.match(expiry, /final Context app = ctx\.getApplicationContext\(\);/,
-      `${f}: the delayed re-clamp holds an activity for two minutes`);
   }
 });
 
-test('setVolumePolicy: junk is NO policy, the defaults are no policy, and a real one applies at once (v1.2.0)', () => {
+test('KidsNativePlugin holds NO volume policy: no setVolumePolicy, no enforcement, no lock, no route watch, no volume receiver, no ceiling store (unreleased: the volume is never held)', () => {
   for (const { f, plug } of plugins) {
-    const svp = method(plug, 'public void setVolumePolicy(PluginCall call)', f);
-    inOrder(f + ' setVolumePolicy', svp, [
-      // a missing or non-integer ceiling reads as 100; an out-of-range one is junk too
-      ['the ceiling read', /Integer max = call\.getInt\("max", 100\);/, 2],
-      ['the ceiling', /volumeMaxPct = \(max == null \|\| max < 0 \|\| max > 100\) \? 100 : max;/, 2],
-      // only a literal true locks the buttons
-      ['the lock', /volumeKeysLocked = Boolean\.TRUE\.equals\(call\.getBoolean\("lockKeys", false\)\);/, 2],
-      // no lock = nothing held — and ONLY then: JS re-pushes the policy on every boot, and
-      // a lock already holding must keep ITS level (an unconditional reset would re-freeze
-      // whatever the stream reads at that instant — a ring in progress, for one)
-      ['the release of the held level', /if\s*\(\s*!volumeKeysLocked\s*\)\s*volumeHeldSteps = -1;/, 2],
-      ['the receiver sync', 'syncVolumeReceiver(ctx);', 2],
-      ['the route watch sync', 'syncRouteWatch(ctx);', 2],
-      // a stream above the new ceiling comes down NOW, not at the child's next key press —
-      // and a new lock freezes the level this leaves standing
-      ['the immediate enforcement', 'enforceVolumePolicy(ctx);', 2],
-      ['the reported volume', 'ret.put("volume", currentVolumePercent(ctx));', 2]
-    ], 'a corrupted policy could mute or lock a tablet nobody limited');
-    for (const key of ['volumeMax', 'volumeKeysLocked']) {
-      assert.ok(svp.includes(`ret.put("${key}", ${key === 'volumeMax' ? 'volumeMaxPct' : 'volumeKeysLocked'});`),
-        `${f}: the policy answer lost ${key} — the phone cannot show what the tablet actually holds`);
-    }
-    assert.match(svp, /;\s*call\.resolve\(ret\);\s*\}\s*catch\s*\(\s*Throwable (\w+)\s*\)\s*\{\s*call\.reject\("policy-failed: " \+ \1\.getMessage\(\)\);\s*\}\s*\}$/,
-      `${f}: setVolumePolicy no longer always answers — success resolves, anything thrown rejects`);
-    // a process that was never told anything has NO policy
-    assert.match(plug, /private static volatile int volumeMaxPct = 100;/, `${f}: the ceiling no longer starts at "none"`);
-    assert.match(plug, /private static volatile boolean volumeKeysLocked = false;/, `${f}: the button lock no longer starts off`);
-    // …and the push is the ONLY thing that writes it: nothing else may lift or tighten a
-    // parental limit (load() in particular — a limit must not lapse on a WebView reload)
-    assert.equal(count(plug, /\bvolumeMaxPct\s*=[^=]/g), 2,
-      `${f}: something besides setVolumePolicy writes the ceiling`);
-    assert.equal(count(plug, /\bvolumeKeysLocked\s*=[^=]/g), 2,
-      `${f}: something besides setVolumePolicy writes the button lock`);
+    assert.doesNotMatch(plug, /setVolumePolicy|enforceVolume|volumeKeysLocked|volumeKeyBlocked|volumeMaxPct|volumeHeldSteps|syncRouteWatch|AudioDeviceCallback|RouteWatch|KEY_CEILING|AUDIO_PREFS|kp_audio|VOLUME_FORCE|scheduleForceExpiry|reportedPercent|VOLUME_CHANGED|volume-changed|holdRetry/,
+      `${f}: the plugin holds a volume level again — a ceiling or a button lock would fight the child's own buttons`);
+    assert.equal(count(plug, /\bsetStreamVolume\(/g), 1, `${f}: the plugin writes the stream somewhere besides its one one-time set`);
   }
 });
 
-test('the volume-changed receiver: literal action, application context, export flag by SDK, failures swallowed (v1.2.0)', () => {
-  for (const { f, plug } of plugins) {
-    // AudioManager's constant for this action is hidden from the SDK — the string IS the API
-    assert.match(plug, /private static final String VOLUME_CHANGED = "android\.media\.VOLUME_CHANGED_ACTION";/,
-      `${f}: the volume-changed action is no longer the literal the system broadcasts`);
-    const sync = method(plug, 'private static synchronized void syncVolumeReceiver(Context ctx)', f);
-    assertTotal(f + ' syncVolumeReceiver', sync, '', 'a refused registration must cost the instant clamp only');
-    // the policy is a static that outlives an activity; a receiver on an activity dies with it
-    assert.match(sync, /Context app = ctx\.getApplicationContext\(\);/, `${f}: the receiver is no longer on the application context`);
-    // a button lock is a policy too: with the keys consumed and NO receiver, nothing held the
-    // level against the system slider, a headset, a floating video or a TV's own key handling
-    assert.match(sync, /boolean want = volumeMaxPct < 100 \|\| volumeKeysLocked;/,
-      `${f}: the receiver no longer exists exactly while a policy does (a ceiling OR a button lock)`);
-    assert.match(sync, /new android\.content\.IntentFilter\(VOLUME_CHANGED\)/, `${f}: the receiver listens for something else`);
-    // the export-flag rule: API 33+ wants the flag said out loud (a bare
-    // registerReceiver throws on 34), and before 33 the flagged overload does not exist
-    assert.match(sync, /if\s*\(\s*Build\.VERSION\.SDK_INT >= 33\s*\)\s*app\.registerReceiver\(r, f, Context\.RECEIVER_NOT_EXPORTED\);\s*else app\.registerReceiver\(r, f\);/,
-      `${f}: the receiver's export flag is no longer chosen by SDK level`);
-    assert.doesNotMatch(sync, /RECEIVER_EXPORTED/, `${f}: the receiver is exported — any app can drive the clamp`);
-    const add = sync.search(/if\s*\(\s*want && volumeReceiver == null\s*\)/);
-    assert.ok(add >= 0, `${f}: the receiver can be registered twice`);
-    // registered INSIDE that branch (read from its own braces — drifted below it, the check
-    // above still stands and every policy push registers one more), and remembered only
-    // once the registration went through
-    assert.match(block(sync, add), /app\.registerReceiver\(r, f\);\s*volumeReceiver = r;\s*\}$/,
-      `${f}: the registration left its "none yet" branch, or is no longer remembered — every push registers another receiver`);
-    const drop = sync.search(/else if\s*\(\s*!want && volumeReceiver != null\s*\)/);
-    assert.ok(drop >= 0, `${f}: the receiver is never dropped when the ceiling returns to 100`);
-    // forgotten BEFORE the unregister call: if that throws, the next ceiling still gets a fresh receiver
-    assert.match(block(sync, drop), /volumeReceiver = null;\s*app\.unregisterReceiver\(r\);\s*\}$/,
-      `${f}: lifting the ceiling no longer forgets and unregisters the receiver`);
-    // and all it does is the ONE enforcement
-    assert.match(sync, /public void onReceive\(Context context, Intent intent\)\s*\{\s*enforceVolumePolicy\(context\);\s*\}/,
-      `${f}: the receiver does something other than re-assert the policy`);
-  }
-});
 
-test('a change of audio output re-asserts the policy: API 23+, a class of its own, registered exactly while a policy exists (v1.2.0)', () => {
-  for (const { f, plug } of plugins) {
-    // a level is PER OUTPUT: headphones or a Bluetooth speaker swap the stream to that
-    // output's own index, and no volume-changed broadcast is promised for it
-    const sync = method(plug, 'private static synchronized void syncRouteWatch(Context ctx)', f);
-    assertTotal(f + ' syncRouteWatch', sync, '', 'a refused registration must cost the route belt only');
-    inOrder(f + ' syncRouteWatch', sync, [
-      // BEFORE anything can touch the callback class: below 23 it does not exist
-      ['the SDK gate', /if\s*\(\s*Build\.VERSION\.SDK_INT < 23\s*\)\s*return;/, 2],
-      ['the application context', /Context app = ctx\.getApplicationContext\(\);/, 2],
-      // the SAME "a policy exists" the receiver reads — two definitions would drift
-      ['the policy test', /boolean want = volumeMaxPct < 100 \|\| volumeKeysLocked;/, 2]
-    ], 'the watch would run on a device that cannot load it, or outlive the policy');
-    const add = sync.search(/if\s*\(\s*want && routeWatch == null\s*\)/);
-    assert.ok(add >= 0, `${f}: the route watch can be registered twice`);
-    assert.match(block(sync, add), /^\{\s*routeWatch = RouteWatch\.attach\(am, app\);\s*\}$/,
-      `${f}: the registration left its "none yet" branch, or is no longer remembered`);
-    const drop = sync.search(/else if\s*\(\s*!want && routeWatch != null\s*\)/);
-    assert.ok(drop >= 0, `${f}: the route watch is never dropped when the policy ends`);
-    // forgotten BEFORE the unregister call: if that throws, the next policy still gets a fresh watch
-    assert.match(block(sync, drop), /^\{\s*Object w = routeWatch;\s*routeWatch = null;\s*RouteWatch\.detach\(am, w\);\s*\}$/,
-      `${f}: ending the policy no longer forgets and unregisters the route watch`);
-    // the class: both callbacks, ONE deed
-    const head = 'private static final class RouteWatch extends android.media.AudioDeviceCallback';
-    const at = plug.indexOf(head);
-    assert.ok(at >= 0, `${f}: lost the RouteWatch class — re-anchor this guard`);
-    const cls = block(plug, at);
-    for (const cb of ['onAudioDevicesAdded', 'onAudioDevicesRemoved']) {
-      assert.match(cls, new RegExp('public void ' + cb + '\\(android\\.media\\.AudioDeviceInfo\\[\\] \\w+\\)\\s*\\{\\s*reassertSoon\\(app\\);\\s*\\}'),
-        `${f}: ${cb} no longer re-asserts the policy`);
-    }
-    assert.match(cls, /am\.registerAudioDeviceCallback\(w, MAIN\);/, `${f}: the watch is no longer registered on the main thread's handler`);
-    assert.match(cls, /am\.unregisterAudioDeviceCallback\(\(RouteWatch\) w\);/, `${f}: the watch is no longer unregistered`);
-    // …and EVERY API-23 name lives inside it: minSdk is 22, and a name the outer class
-    // mentions is a name a device on 22 has to resolve
-    const outside = plug.slice(0, at) + plug.slice(plug.indexOf('{', at) + cls.length);
-    assert.doesNotMatch(outside, /AudioDeviceCallback|AudioDeviceInfo/,
-      `${f}: an API-23 audio-device name is used outside RouteWatch`);
-    // "soon" is a FIXED schedule (the route follows the device list by a moment) — bounded
-    const soon = method(plug, 'private static void reassertSoon(Context app)', f);
-    assertTotal(f + ' reassertSoon', soon, '', 'it runs inside a system callback');
-    assert.match(soon, /for\s*\(\s*long delay : ROUTE_SETTLE_MS\s*\)\s*MAIN\.postDelayed\(\(\) -> enforceVolumePolicy\(app\), delay\);/,
-      `${f}: a route change no longer re-asserts the policy on its fixed schedule`);
-    const settle = /private static final long\[\] ROUTE_SETTLE_MS = \{([^}]*)\};/.exec(plug);
-    assert.ok(settle, `${f}: the route-settle schedule lost its constant`);
-    const delays = settle[1].split(',').map((x) => Number(x.trim().replace(/L$/, '')));
-    assert.ok(delays.length >= 2 && delays.length <= 5 && delays[0] === 0
-      && delays.every((d, i) => Number.isFinite(d) && (i === 0 || d > delays[i - 1])) && delays[delays.length - 1] <= 10000,
-    `${f}: the route-settle schedule [${delays}] must start at once, rise, and end within 10 s`);
-  }
-});
-
-test('the activity coming forward re-asserts the volume policy (v1.2.0)', () => {
+test('MainActivity.onResume re-asserts NOTHING about the volume: a level that moved while the app was away is the child\'s to move (unreleased)', () => {
   for (const { f, main } of activities) {
-    // the belt for everything no event announces: another output's own level after a
-    // headphone switch, a forced ring whose timer slept with the tablet, API 22
     const res = method(main, 'public void onResume()', f);
+    assert.doesNotMatch(res, /KidsNativePlugin\.(enforce|setVolume)|[Vv]olume/,
+      `${f}: onResume re-applies a volume policy — the child's own buttons would be undone on every return`);
     inOrder(f + ' onResume', res, [
       ['super', 'super.onResume();', 1],
-      ['the policy re-assert', 'KidsNativePlugin.enforceVolumePolicy(this);', 1]
-    ], 'a level that moved while nothing of ours was looking stays moved');
+      ['the ring\'s screen flag', 'CallRingService.noteAppVisible(true);', 1],
+      ['the PiP hook', 'KidsNativePlugin.onPipActivityResumed();', 1]
+    ], 'the resume lost its own work');
   }
 });
+
 
 /* ---------------- status ---------------- */
 
-test('getDeviceStatus re-asserts the policy before it reads, reads the sticky battery, and never rejects (v1.2.0)', () => {
+test('getDeviceStatus answers the live facts and never rejects: no ceiling and no lock in the status, the sticky battery, nothing held (unreleased)', () => {
   for (const { f, plug } of plugins) {
     const gds = method(plug, 'public void getDeviceStatus(PluginCall call)', f);
-    for (const key of ['volume', 'volumeMax', 'volumeKeysLocked', 'volumeFixed', 'brightness', 'battery',
-      'charging', 'model', 'manufacturer', 'sdk']) {
+    for (const key of ['volume', 'volumeFixed', 'brightness', 'battery', 'charging', 'model', 'manufacturer', 'sdk']) {
       assert.ok(gds.includes(`ret.put("${key}",`), `${f}: the status lost "${key}"`);
     }
-    // …and the three facts a parent ACTS on are the live ones, never a constant that looks right
-    for (const [key, from] of [['volumeMax', 'volumeMaxPct'], ['volumeKeysLocked', 'volumeKeysLocked'], ['brightness', 'brightnessPct']]) {
-      assert.ok(gds.includes(`ret.put("${key}", ${from});`), `${f}: the status reports "${key}" from somewhere other than ${from}`);
-    }
-    // the number reported must be the one the policy left standing. (NOT a steady poll — JS
-    // reads this while a parent's screen watches the device, on coming forward and on
-    // going back; the receiver, the route watch and onResume are what hold the policy.)
-    inOrder(f + ' getDeviceStatus', gds, [
-      ['the policy re-assert', 'enforceVolumePolicy(ctx);', 1],
-      ['the volume read', 'ret.put("volume", currentVolumePercent(ctx));', 1]
-    ], 'the phone would be shown a volume above the ceiling');
+    assert.doesNotMatch(gds, /volumeMax|volumeKeysLocked|enforce|policy/i,
+      `${f}: the status still carries a volume policy — the phone would show a ceiling nobody set`);
+    // the volume is the stream's own level, through the one mapping; brightness is this window's
+    assert.ok(gds.includes('ret.put("volume", currentVolumePercent(ctx));'), `${f}: the status volume no longer comes from currentVolumePercent`);
+    assert.ok(gds.includes('ret.put("brightness", brightnessPct);'), `${f}: the status brightness no longer comes from brightnessPct`);
     // a sticky broadcast read with NO receiver — no registration to leak, no permission
     assert.match(gds, /ctx\.registerReceiver\(null,\s*new android\.content\.IntentFilter\(Intent\.ACTION_BATTERY_CHANGED\)\)/,
       `${f}: the battery is no longer read from the sticky broadcast`);
@@ -654,6 +354,7 @@ test('getDeviceStatus re-asserts the policy before it reads, reads the sticky ba
     assert.match(gds, /[;}]\s*call\.resolve\(ret\);\s*\}$/, `${f}: getDeviceStatus no longer ends by answering`);
   }
 });
+
 
 /* ---------------- brightness ---------------- */
 
@@ -727,9 +428,9 @@ test('speak never answers ok without an initialised engine, a Hebrew voice and a
     // the answer helper passes its verdict through — it cannot upgrade a false
     assert.match(method(plug, 'private static void resolveSpoken(PluginCall call, boolean ok, String reason)', f),
       /ret\.put\("ok", ok\);/, `${f}: resolveSpoken no longer reports the verdict it was given`);
-    // on the MUSIC stream, so the parent's volume ceiling covers the voice as it covers a video
+    // on the MUSIC stream, so the voice sits at the level the child hears a video at
     assert.match(speakNow, /params\.putInt\(android\.speech\.tts\.TextToSpeech\.Engine\.KEY_PARAM_STREAM, MUSIC\);/,
-      `${f}: the voice left the media stream — the volume ceiling no longer covers it`);
+      `${f}: the voice left the media stream — it would no longer sit at the level the child hears a video at`);
     assert.match(plug, /private static final int MUSIC = android\.media\.AudioManager\.STREAM_MUSIC;/,
       `${f}: MUSIC is no longer the media stream`);
 
@@ -950,9 +651,7 @@ test('every device-lever wrapper and its native method agree on name, argument k
   // "not available on this device" for every family. The two files are held to one table.
   const CONTRACT = [
     { js: 'deviceStatus', native: 'getDeviceStatus', args: {}, answers: [] },
-    { js: 'setDeviceVolume', native: 'setVolume', args: { percent: 'getInt', force: 'getBoolean' }, answers: ['volume'] },
-    { js: 'setVolumePolicy', native: 'setVolumePolicy', args: { max: 'getInt', lockKeys: 'getBoolean' },
-      answers: ['volume', 'volumeMax', 'volumeKeysLocked'] },
+    { js: 'setDeviceVolume', native: 'setVolume', args: { percent: 'getInt' }, answers: ['volume'] },
     { js: 'setScreenBrightness', native: 'setBrightness', args: { percent: 'getInt' }, answers: ['brightness'] },
     { js: 'speakText', native: 'speak', args: { text: 'getString' }, answers: [] },
     { js: 'stopSpeaking', native: 'stopSpeaking', args: {}, answers: [] },

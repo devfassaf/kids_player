@@ -1,8 +1,8 @@
 // call-ring.test.mjs — the RING of an incoming video call while the app is CLOSED (v1.3.2,
 // docs/REMOTE_CONTROL.md §14.4). CallRingService is Java, and no node test can run it, so these guards
 // pin what it has to be: the melody it rings is the in-app ring's, note for note and as long; the
-// ceiling it obeys is the parent's, read from where setVolumePolicy keeps it and only ever lowering the
-// stream; a call's wake reaches it and no other wake does; the app's own screen silences it; a refused
+// level it plays at is the tablet's own (no ceiling and no clamp: the child's own volume buttons move it);
+// a call's wake reaches it and no other wake does; the app's own screen silences it; a refused
 // start still tells the child; the ring ends by itself, on a swipe and on destroy; and the names the JS
 // calls exist in the plugin. The rules are remote-native.test.mjs's: comment-stripped source,
 // brace-balanced method bodies, order read at one depth, and every assertion proven RED on a planted
@@ -123,47 +123,29 @@ test('the ring channel is kp_call at high importance and makes no sound of its o
   assert.match(ch, /new NotificationChannel\(CHANNEL_ID, "[^"]+", NotificationManager\.IMPORTANCE_HIGH\)/,
     'the call channel is not high importance — a heads-up call would not show');
   assert.match(ch, /ch\.setSound\(null, null\);/,
-    'the channel makes its own sound: a channel sound plays on the notification stream, which is OUTSIDE the parent\'s ceiling');
+    'the channel makes its own sound: a channel sound plays on the notification stream, which is not the media stream the melody plays on');
 });
 
-test('the melody plays on the MEDIA stream, and only after the parent\'s ceiling has been applied to it (v1.3.2)', () => {
+test('the melody plays on the MEDIA stream at the tablet\'s own level: the track is built on STREAM_MUSIC and started once it is initialised (v1.3.2, unreleased: no ceiling)', () => {
   const play = method(RING, 'private void play()', 'CallRingService.java');
   inOrder('play', play, [
-    ['the ceiling', 'clampToCeiling(am);', 1],
     ['the track', 'AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC,', 1],
     // the start sits inside the try that releases a track which never started (N7): one level deeper, and still
     // unconditional — the try is no branch, so the melody starts whenever the track initialised
     ['the start', 't.play();', 2]
-  ], 'the melody would sound before the ceiling is applied, or on another stream');
+  ], 'the melody would sound on another stream, or not at all');
+  assert.doesNotMatch(play, /clampToCeiling|AUDIO_PREFS|KEY_CEILING|setStreamVolume|getStreamVolume/,
+    'play() touches the level — the child\'s own volume buttons own it, and nothing else may move it');
   assert.equal(count(RING, /new AudioTrack\(/g), 1, 'the service builds a second audio track — one ring at a time');
 });
 
-/* ---------------- the ceiling ---------------- */
+/* ---------------- the level: the child's own buttons, never a ceiling (unreleased) ---------------- */
 
-test('the ring obeys the parent\'s ceiling, read from the native store, and only ever LOWERS the stream (v1.3.2)', () => {
-  const clamp = method(RING, 'private void clampToCeiling(AudioManager am)', 'CallRingService.java');
-  assert.match(clamp, /^\{\s*if \(am == null\) return;/,
-    'a missing audio service is not answered by a return — the ring would dereference null and go silent');
-  assert.match(clamp, /int pct = getSharedPreferences\(AUDIO_PREFS, Context\.MODE_PRIVATE\)\.getInt\(KEY_CEILING, 100\);/,
-    'the ceiling is not read from where setVolumePolicy writes it');
-  assert.match(clamp, /int steps = KidsNativePlugin\.percentToSteps\(pct, max\);/,
-    'the ceiling is mapped onto the stream some other way than the one mapping every other path uses');
-  assert.match(clamp, /if \(am\.getStreamVolume\(AudioManager\.STREAM_MUSIC\) > steps\) \{\s*am\.setStreamVolume\(AudioManager\.STREAM_MUSIC, steps, 0\);\s*\}/,
-    'the clamp is not lower-only, or it writes the volume where it should only read it');
-  assert.equal(count(RING, /setStreamVolume\(/g), 1, 'the service writes the stream somewhere besides its one clamp');
-  assert.match(RING, /static final String AUDIO_PREFS = "kp_audio";/, 'the ceiling store\'s name changed');
-  assert.match(RING, /static final String KEY_CEILING = "ceiling";/, 'the ceiling key changed');
-});
-
-test('setVolumePolicy keeps the ceiling where the ring can read it: after the ceiling is validated, before the lock (v1.3.2)', () => {
-  const svp = method(PLUGIN, 'public void setVolumePolicy(PluginCall call)', 'KidsNativePlugin.java');
-  const set = svp.indexOf('volumeMaxPct = (max == null || max < 0 || max > 100) ? 100 : max;');
-  const persist = svp.search(/getSharedPreferences\(CallRingService\.AUDIO_PREFS, Context\.MODE_PRIVATE\)\s*\.edit\(\)\.putInt\(CallRingService\.KEY_CEILING, volumeMaxPct\)\.apply\(\);/);
-  const lock = svp.indexOf('volumeKeysLocked = Boolean.TRUE.equals(call.getBoolean("lockKeys", false));');
-  assert.ok(set >= 0 && persist >= 0 && lock >= 0,
-    'setVolumePolicy lost the ceiling, its persistence (CallRingService.KEY_CEILING = volumeMaxPct) or the lock');
-  assert.ok(set < persist && persist < lock,
-    'the persisted ceiling is written before the ceiling is validated, or it is not written at all');
+test('the ring keeps NO ceiling and writes NO volume: no store to read one from, no clamp, no re-clamp, and the stream is the tablet\'s own (unreleased)', () => {
+  assert.doesNotMatch(RING, /AUDIO_PREFS|KEY_CEILING|clampToCeiling|reclamp|RECLAMP_MS|kp_audio|ceiling/i,
+    'the ring still carries a ceiling — it would push the child\'s own volume buttons back');
+  assert.equal(count(RING, /setStreamVolume\(|getStreamVolume\(|setStreamMaxVolume\(/g), 0,
+    'the ring reads or writes the stream level — the level is the tablet\'s own now');
 });
 
 /* ---------------- the start, the stop and the refusals ---------------- */
@@ -244,20 +226,6 @@ test('N4: a start re-arms the one finish timer — the old one is removed before
   ], 'a second start would stack two timers, and the first would end the second ring early');
 });
 
-test('N5: the parent\'s ceiling is re-applied while the melody sounds — and only while the track is there (v1.3.2)', () => {
-  assert.match(RING, /static final long RECLAMP_MS = 500L;/, 'the re-clamp period is gone');
-  const reclamp = method(RING, 'private final Runnable reclamp = new Runnable()', 'CallRingService.java');
-  assert.match(reclamp, /if \(track == null\) return;/, 'a re-clamp with no track still runs');
-  assert.match(reclamp, /clampToCeiling\(\(AudioManager\) getSystemService\(Context\.AUDIO_SERVICE\)\);/, 'the re-clamp does not apply the ceiling');
-  assert.match(reclamp, /handler\.postDelayed\(this, RECLAMP_MS\);/, 'the re-clamp does not run again');
-  const play = method(RING, 'private void play()', 'CallRingService.java');
-  assert.match(play, /track = t;\s*handler\.removeCallbacks\(reclamp\);\s*handler\.postDelayed\(reclamp, RECLAMP_MS\);/,
-    'the re-clamp is not armed once the track plays');
-  const rel = method(RING, 'private void releaseTrack()', 'CallRingService.java');
-  assert.match(rel, /handler\.removeCallbacks\(reclamp\);/,
-    'a stopped ring keeps its re-clamp (every way a ring stops goes through releaseTrack)');
-});
-
 test('N6: a refused start\'s wake is best-effort — inside its own try, so the ring ends and the service returns anyway (v1.3.2)', () => {
   const start = method(RING, 'public int onStartCommand(Intent intent, int flags, int startId)', 'CallRingService.java');
   const at = start.indexOf('catch (Throwable refused)');
@@ -311,14 +279,6 @@ test('the JS calls only names the plugin really exposes: remoteWake and callRing
   assert.match(PLUGIN, /@PluginMethod\s*public void remoteWake\(PluginCall call\)/, 'remoteWake is not a @PluginMethod');
   assert.match(PLATFORM, /kids\.setCallLock\(/, 'platform.js no longer pushes the call lock windows to the plugin');
   assert.match(PLUGIN, /@PluginMethod\s*public void setCallLock\(PluginCall call\)/, 'setCallLock is not a @PluginMethod: the windows would never reach the ring');
-});
-
-test('F7: the re-clamp runnable survives a refused volume change: the clamp is inside a try, and the repost comes after it, so the ceiling holds for the whole ring (v1.3.2 review)', () => {
-  const reclamp = method(RING, 'private final Runnable reclamp = new Runnable()', 'CallRingService.java');
-  assert.match(reclamp, /try \{\s*clampToCeiling\(\(AudioManager\) getSystemService\(Context\.AUDIO_SERVICE\)\);\s*\} catch \(Throwable \w+\) \{/,
-    'the re-clamp can throw out of the runnable, and a throw ends the handler\'s chain for the whole ring');
-  assert.match(reclamp, /catch \(Throwable \w+\) \{[\s\S]*?\}\s*handler\.postDelayed\(this, RECLAMP_MS\);/,
-    'the repost is not after the catch: a refused change would stop the re-clamp for the whole ring');
 });
 
 test('the lock windows are a JSON array of [from, until] pairs the app pushes, and the ring reads them: a window is [from, until), no windows is no lock, and a value it cannot read holds (v1.3.2)', () => {

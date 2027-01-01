@@ -55,7 +55,7 @@ export function selfCheckProbes({ post, wakeSettings, now }) {
       const s = await wakeSettings();
       return { configured: !!(s && s.url && s.secret) };
     },
-    // a sound: the in-app call tune, on the media stream under the parent's ceiling, for SELF_RING_MS. A call's ring that is
+    // a sound: the in-app call tune, on the media stream at the tablet's own level, for SELF_RING_MS. A call's ring that is
     // sounding NOW is never silenced by a test (playCallRing stops the one before it): the check answers 'busy' instead (A5)
     ring: () => (callRingSounding() ? 'busy' : playCallRing(SELF_RING_MS)),
     // a sound and a wake: a plain wake of THIS device through the relay (no call, no command, no name)
@@ -64,7 +64,9 @@ export function selfCheckProbes({ post, wakeSettings, now }) {
       if (read === NOT_RUN) return NOT_RUN;
       if (!read.token) return { code: 'no-token' };
       const s = await wakeSettings();
-      if (!s || !s.url || !s.secret) return { code: 'unavailable' };
+      // no relay on this device: nothing was sent, so the row says "not checked", never a failed wake ('unset' is the
+      // probe's own word; 'unavailable' stays the answer of a relay that was asked)
+      if (!s || !s.url || !s.secret) return { code: 'unset' };
       return sendWake({
         url: s.url,
         secret: s.secret,

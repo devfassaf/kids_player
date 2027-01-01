@@ -7,8 +7,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cryptoAvailable, newFamilyKey, isFamilyKey, deriveFamily, seal, open, isEnvelope, padPlain, PAD_BLOCK, PAD_MAX,
-  b64uEncode, b64uDecode
+  b64uEncode, b64uDecode, keyTag
 } from '../www/js/remotecrypto.js';
+import { isKeyTag } from '../www/js/peeklogic.js';
 import { COMMANDS, ACK_CODES, WANTS, makeCommand, makeAck, makeWant, makeLease } from '../www/js/remotelogic.js';
 
 test('base64url round-trips every byte value and refuses anything unclean', () => {
@@ -187,7 +188,6 @@ test('the LENGTH of an envelope does not say which button was pressed, or what t
   const wants = {
     lock: [{ on: true, afterMs: 300000, durationMs: 1200000, tablet: true }, { on: false }],
     contain: [{ mode: 'folder', folderId: 'cf:abcdefgh12345678', durationMs: 600000 }, { mode: 'off' }],
-    volmax: [{ max: 40, lockKeys: true }, { max: 100, lockKeys: false }],
     dim: [{ pct: 30 }, { pct: 0 }],
     fx: [{ off: true }, { off: false }]
   };
@@ -223,4 +223,32 @@ test('an oversized plaintext is refused instead of being shipped to a free-tier 
   const { encKey } = await deriveFamily(newFamilyKey());
   assert.equal(await seal(encKey, 'a', { blob: 'x'.repeat(30000) }), null);
   assert.notEqual(await seal(encKey, 'a', { blob: 'x'.repeat(2000) }), null);
+});
+
+test('the family key\'s tag: 16 lowercase hex digits, the same for the same key, different for each key, never the key, and nothing for no key', async () => {
+  const k1 = newFamilyKey();
+  const k2 = newFamilyKey();
+  const t1 = await keyTag(k1);
+  assert.match(t1, /^[0-9a-f]{16}$/, 'the tag is not 16 lowercase hex digits');
+  assert.equal(isKeyTag(t1), true, 'the approval would refuse the tag its own key makes: the two modules disagree on its length');
+  assert.equal(await keyTag(k1), t1, 'the same key has two tags: the approval would be lost on every restart');
+  assert.notEqual(await keyTag(k2), t1, 'two keys have one tag: a replaced key would keep the approval');
+  assert.ok(!t1.includes(k1) && !k1.includes(t1), 'the tag carries the key');
+  assert.equal(await keyTag(''), '', 'no key has a tag');
+  for (const junk of [null, undefined, 1, {}]) assert.equal(await keyTag(junk), '', `${String(junk)} has a tag`);
+});
+
+test('the family key\'s tag is not the account binding\'s inner digest of the key: each digest keeps its own prefix', async () => {
+  const k = newFamilyKey();
+  const hexOf = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+  const inner = hexOf(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode('kp-key|' + k)));
+  assert.notEqual(await keyTag(k), inner.slice(0, 16), 'the approval\'s tag is the first 16 digits of the owner binding\'s inner digest: the two would be one value');
+});
+
+test('the family key\'s tag is a FIXED function of the key: the approvals stored by an installed app keep their meaning across updates', async () => {
+  // the formula is pinned by its own definition, SHA-256 over the domain prefix and the key, its first 16 lowercase hex digits. A change
+  // to it would stop every stored tag matching its key: every approval a parent has given would be taken away at boot.
+  const { createHash } = await import('node:crypto');
+  const key = 'golden-key-for-the-peek-tag-0001';
+  assert.equal(await keyTag(key), createHash('sha256').update('kp-peek|' + key).digest('hex').slice(0, 16));
 });

@@ -6,10 +6,12 @@
 // is what tells it what to do.
 //
 // The standing rules, each pinned by test/peeklogic.test.mjs:
-//  - a peek starts ONLY on a tablet whose parent armed it on that device (never synced, off
-//    after every start of the app), while the app is on the screen, with the permissions
-//    already granted (a permission dialog on the child's screen would be the first thing the
-//    child sees of it), and with no other screen covering the indication;
+//  - a peek starts ONLY on a tablet whose parent armed it on that device (never synced; the
+//    approval is kept in that device's own preferences, bound to the family key it was given
+//    under: a restart does not undo it, but switching remote control off or replacing that key
+//    takes it away, also while the app was closed), while the app is on the screen, with the
+//    permissions already granted (a permission dialog on the child's screen would be the first
+//    thing the child sees of it), and with no other screen covering the indication;
 //  - the indication is shown for as long as anything is captured, and never hidden by code;
 //  - a peek lasts at most PEEK_MAX_MS, whoever asked for it;
 //  - a clip is deleted only when it carries the peek tag, the peek name AND is older than the
@@ -205,6 +207,128 @@ export function peekCutoff(now) {
 /** The tablet's state as the phone reads it. Junk and absence read as 'off' — the safe answer. */
 export function readPeekState(x) {
   return PEEK_STATES.includes(x) ? x : 'off';
+}
+
+/* ---------------- the approval kept on the tablet (docs/REMOTE_CONTROL.md §14.2) ---------------- */
+
+/** The ONE key that keeps the tablet's approval of the overt peek. It is this device's own preference: never part
+ *  of the synced settings or the Drive document, because an approval is given on that tablet, behind the parent
+ *  code, and holds there until the parent takes it away — or until the family key it was given under is switched
+ *  off or replaced, which takes it away the same way (the value names that key's tag, never the key). */
+export const PEEK_ARMED_PREF = 'remote.peek.armed';
+
+/** A key tag is 16 lowercase hex digits: the first 64 bits of the SHA-256 that remotecrypto.keyTag makes of a family key. */
+const KEY_TAG_RE = /^[0-9a-f]{16}$/;
+export function isKeyTag(tag) {
+  return typeof tag === 'string' && KEY_TAG_RE.test(tag);
+}
+
+/** The approval as stored: '1:' + the tag of the family key it was given under. Anything else — the old bare '1', a 0,
+ *  junk, a tag of the wrong shape, an unreadable store — is NO approval, read as '' (the tag no key has). */
+export function readPeekArmedTag(value) {
+  if (typeof value !== 'string' || !value.startsWith('1:')) return '';
+  const tag = value.slice(2);
+  return isKeyTag(tag) ? tag : '';
+}
+
+/** What is stored: the approval for one key tag, or '0' — and '0' for anything that is not a key tag, so a taking away
+ *  (the empty tag) and a junk value both keep nothing. */
+export function peekArmedValue(tag) {
+  return isKeyTag(tag) ? '1:' + tag : '0';
+}
+
+/* ---------------- the clip's outcome, and the parent's wait for it (docs/REMOTE_CONTROL.md §14.2) ---------------- */
+
+/** The mailbox name of the tablet's mark: the clip's outcome, written once the clip is in Drive ('ready') or could not be
+ *  saved ('failed'). Eight characters, so the database rules admit it as it is (8–40 characters of [a-z][0-9a-z]+). */
+export const PEEK_CLIP = 'peekclip';
+/** The parent's wait for the mark: 15 minutes of the app's own live time, counted on a monotonic clock, so a change of the
+ *  wall clock neither shortens nor stretches it. What a wait has spent is stored, so it goes on after a restart. */
+export const PEEK_WAIT_MS = 15 * 60 * 1000;
+/** How often the phone reads the mark while a wait is open. */
+export const PEEK_WAIT_POLL_MS = 5 * 1000;
+/** The most one look can add to a wait's time. A longer gap between two looks was not LIVE time — the phone was asleep, or its
+ *  timer was held — so it counts for this much only: a sleeping phone never expires a wait it did not watch run. */
+export const PEEK_WAIT_MAX_STEP_MS = 2 * PEEK_WAIT_POLL_MS;
+/** How often the time a wait has spent is written while the app runs: a process that dies loses at most this much. */
+export const PEEK_WAIT_SAVE_MS = 30 * 1000;
+/** How many waits the phone keeps at once: a newer one takes the place of the oldest. */
+export const PEEK_WAIT_MAX = 5;
+/** The stored waits of this device, a JSON list of { session, spent }. A device preference, never synced: a wait is about
+ *  this phone's own peeks. */
+export const PEEK_WAIT_PREF = 'remote.peek.wait';
+
+/** The mark the tablet writes. Anything but 'ready' is written as 'failed': a clip that is not known to be in Drive is
+ *  never announced as ready. */
+export function peekClipMark(state) {
+  return { type: 'clip', state: state === 'ready' ? 'ready' : 'failed' };
+}
+
+/** The outcome a mailbox value carries: 'ready' or 'failed'; '' for anything else (absent, junk, another shape). */
+export function readPeekClipMark(value) {
+  if (!value || typeof value !== 'object' || value.type !== 'clip') return '';
+  return value.state === 'ready' || value.state === 'failed' ? value.state : '';
+}
+
+/** One look of a wait at the mailbox: the mark's outcome as it is ('ready' | 'failed'); 'expired' once the wait has spent
+ *  PEEK_WAIT_MS AND the mailbox was read and held no mark (a read that failed says nothing about the clip); otherwise 'wait'. */
+export function peekWaitVerdict({ mark, read = false, spent = 0 } = {}) {
+  const outcome = readPeekClipMark(mark);
+  if (outcome) return outcome;
+  return read === true && Number.isFinite(spent) && spent >= PEEK_WAIT_MS ? 'expired' : 'wait';
+}
+
+/** The stored waits, read back: a JSON text (or a list already parsed) of { session, spent }. An entry that is not whole is
+ *  dropped, a session counts once, and only the newest PEEK_WAIT_MAX are kept. Total: junk reads as no waits. */
+export function readPeekWaits(raw) {
+  let list = raw;
+  if (typeof raw === 'string') {
+    try { list = JSON.parse(raw); } catch { return []; }
+  }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const e of list) {
+    if (!e || typeof e !== 'object' || !isPeekSession(e.session) || seen.has(e.session)) continue;
+    if (!Number.isFinite(e.spent) || e.spent < 0) continue;
+    seen.add(e.session);
+    out.push({ session: e.session, spent: e.spent });
+  }
+  return out.slice(-PEEK_WAIT_MAX);
+}
+
+/** The waits as they are stored: the same shape, the time in whole milliseconds. */
+export function peekWaitsText(waits) {
+  return JSON.stringify(waits.map((w) => ({ session: w.session, spent: Math.round(w.spent) })));
+}
+
+/* ---------------- the outcome notes the parent has not tapped yet (ui/peekbubble.js, docs/REMOTE_CONTROL.md §14.2) ---------------- */
+
+/** The outcomes a note may keep: the three a wait ends with. The wait's own 'waiting' is a line of the live box, never a note. */
+export const PEEK_NOTE_KINDS = Object.freeze(['ready', 'failed', 'expired']);
+/** How many notes the bubble keeps, on the screen and across a restart: the newest. */
+export const PEEK_NOTE_MAX = 3;
+/** The notes this device has not had tapped away: a JSON list of outcome kinds, oldest first. A device preference, never synced,
+ *  because a note is about this phone's own peeks. It stays until the parent taps it; a tap stores the empty list. */
+export const PEEK_NOTE_PREF = 'remote.peek.notes';
+
+/** The notes that may be kept: the outcome kinds the note names, the newest PEEK_NOTE_MAX of them, in their order. */
+function keepNotes(list) {
+  return Array.isArray(list) ? list.filter((k) => PEEK_NOTE_KINDS.includes(k)).slice(-PEEK_NOTE_MAX) : [];
+}
+
+/** The stored notes read back: a JSON text (or a list already parsed). Total: junk reads as no notes. */
+export function readPeekNotes(raw) {
+  let list = raw;
+  if (typeof raw === 'string') {
+    try { list = JSON.parse(raw); } catch { return []; }
+  }
+  return keepNotes(list);
+}
+
+/** The notes as they are stored: the same kinds, oldest first, at most PEEK_NOTE_MAX. */
+export function peekNotesText(kinds) {
+  return JSON.stringify(keepNotes(kinds));
 }
 
 /* ---------------- what the tablet says and what the parent's phone reads ---------------- */

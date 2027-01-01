@@ -15,7 +15,7 @@ import {
   REPLAY_WINDOW_MS,
   COMMANDS, WANTS, ACK_CODES,
   randomToken, newDeviceId, newSessionId, newCmdId, cmdIdTime, isId, isFid,
-  remotePaths, aadFor, canonical, clampPct, applyVolumeCeiling,
+  remotePaths, aadFor, canonical, clampPct,
   isCommandType, isWantName, makeCommand, readCommand, makeWant, readWant,
   makeLease, readLease, leaseLive, makeAck, readAck, ackText,
   readDeviceRecord, makeDeviceRecord, readStatus, makeStatus, deviceOnline,
@@ -137,11 +137,7 @@ test('canonical JSON ignores key order (the dedup signature must not depend on i
   assert.equal(canonical('x'), '"x"');
 });
 
-test('volume ceiling: junk policy means NO ceiling, never a muted tablet', () => {
-  assert.equal(applyVolumeCeiling(80, 40), 40);
-  assert.equal(applyVolumeCeiling(30, 40), 30);
-  assert.equal(applyVolumeCeiling(80, 0), 0, 'a real zero is mute');
-  for (const junk of [null, undefined, NaN, 'x', {}, '']) assert.equal(applyVolumeCeiling(80, junk), 80);
+test('clampPct: a whole percent in 0..100, and junk is "never written", never zero', () => {
   assert.equal(clampPct(150), 100);
   assert.equal(clampPct(-3), 0);
   assert.equal(clampPct('55'), 55);
@@ -421,7 +417,6 @@ test('wants build and read back; the name is checked against the node it was fou
   const samples = {
     lock: { on: true, afterMs: 300000, durationMs: 1200000, tablet: true },
     contain: { mode: 'folder', folderId: 'cf:abc', durationMs: 600000 },
-    volmax: { max: 40, lockKeys: true },
     dim: { pct: 30 },
     fx: { off: true }
   };
@@ -465,9 +460,10 @@ test('want values: releases are explicit, and junk never LOCKS', () => {
   assert.deepEqual(rd('contain', { mode: 'off' }), { mode: 'off' }, 'the phone\'s release is still the one release');
   assert.equal(rd('contain', { mode: 'folder' }), null, 'a folder lock with no folder is refused');
   assert.deepEqual(rd('contain', { mode: 'app', folderId: 'x' }), { mode: 'app', folderId: null, durationMs: 0 });
-  assert.deepEqual(rd('volmax', {}), { max: 100, lockKeys: false }, 'empty = no policy');
-  assert.deepEqual(rd('volmax', { max: 'loud', lockKeys: 1 }), { max: 100, lockKeys: false });
-  assert.deepEqual(rd('volmax', { max: 0 }), { max: 0, lockKeys: false }, 'a real zero is mute');
+  // the retired volume ceiling is no want at all: refused whatever it carries, so it is never applied
+  assert.equal(rd('volmax', { max: 40 }), null, 'a retired name is refused, never read as a limit');
+  assert.equal(rd('volmax', { max: 0, lockKeys: true }), null, 'not even a zero, and not a lock');
+  assert.deepEqual(rd('dim', {}), { pct: 0 }, 'empty = no dimming');
   assert.deepEqual(rd('dim', { pct: null }), { pct: 0 });
   assert.deepEqual(rd('dim', { pct: 500 }), { pct: 100 });
   // the dim floor: a request below it is RAISED to it before any app code sees the plan;
@@ -626,6 +622,7 @@ test('registry + status are read totally and clipped — they are drawn on the p
   }, { at: T0 }));
   assert.equal(st.play.pos, 32);
   assert.equal(st.mode, 'poll');
+  assert.equal('volMax' in st || 'keys' in st, false, 'a retired ceiling or key field from an older phone is not read');
   assert.equal(st.peek, 'capturing', 'the overt peek state is published as one of its three words');
   assert.equal(st.peekWhy, 'timeout', 'why the last peek ENDED is a catalogued reason, or nothing');
   assert.deepEqual(st.want, { lock: { at: T0 - 5, st: 'applied' } }, 'only catalogued wants, only well-formed');
@@ -634,7 +631,7 @@ test('registry + status are read totally and clipped — they are drawn on the p
   const bare = readStatus({ v: 1, at: T0, play: 'x', lock: 7, profile: [], vol: 'loud', batt: null, view: { a: 1 } });
   assert.deepEqual(bare, {
     at: T0, fg: false, mode: 'sse', app: '', profile: null, view: '', folder: null, play: null,
-    vol: null, volMax: 100, keys: false, dim: 0, batt: null, chg: false, lock: null, contain: null, kiosk: false,
+    vol: null, dim: 0, batt: null, chg: false, lock: null, contain: null, kiosk: false,
     peek: 'off', peekWhy: null, call: 'off', fx: null, screen: null, admin: false, loc: 'off', want: {}
   });
   // v1.3.0 — the call, the admin right and the location switch read as their safe answers
@@ -878,7 +875,7 @@ test('ringLeftover: a siren that never put the level back is settled DOWNWARD on
   // the usual case: the stream still sits where the siren forced it
   assert.equal(L.ringLeftover({ back: 30 }, 100), 30);
   assert.equal(L.ringLeftover({ back: 0 }, 100), 0, 'a tablet that was muted goes back to muted — 0 is a level');
-  // under a ceiling the launch has already pulled it down to the ceiling: still louder than it was
+  // a level the parent turned down during the ring is still louder than it was before the ring: put back
   assert.equal(L.ringLeftover({ back: 20 }, 40), 20);
   assert.equal(L.ringLeftover({ back: 20 }, 21), 20, 'one step louder is louder');
   // somebody turned it down since — or it is exactly where it was: theirs, and it stays
@@ -899,42 +896,25 @@ test('ringLeftover: a siren that never put the level back is settled DOWNWARD on
   }
 });
 
-test('fixedVolumeRefuses: a device with no volume of its own SAYS so — and never refuses a release', () => {
+test('fixedVolumeRefuses: a device with no volume of its own SAYS so — and refuses only a LEVEL', () => {
   const tv = { volumeFixed: true, volume: 100 };
   const tablet = { volumeFixed: false, volume: 40 };
-  // a level, and a real ceiling, cannot be honoured on a fixed stream
+  // the parent's one-time level cannot be honoured on a fixed stream: "not supported", never "done"
   assert.equal(L.fixedVolumeRefuses({ kind: 'level' }, tv), true);
-  for (const max of [0, 40, 99]) {
-    assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max }, tv), true, `a ceiling of ${max}`);
-    assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max, lockKeys: true }, tv), true, `a ceiling of ${max}, keys locked`);
-    assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max, lockKeys: false }, tv), true, `a ceiling of ${max}, keys free`);
-  }
-  // …and neither can a BUTTON LOCK (review finding — this used to answer "done"): on a
-  // television the system handles the volume keys and they never reach the app, and the
-  // level a lock holds natively is one this device cannot set
-  assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max: 100, lockKeys: true }, tv), true, 'a lock with no ceiling');
-  assert.equal(L.fixedVolumeRefuses({ kind: 'policy', lockKeys: true }, tv), true, 'a lock with no ceiling field at all');
-  // the RELEASE is never refused: no ceiling and no lock — and only a LITERAL true is a
-  // lock (what the native side reads), so a junk flag cannot turn a release into a refusal
-  assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max: 100 }, tv), false);
-  for (const lockKeys of [false, undefined, null, 0, 1, 'true', {}, []]) {
-    assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max: 100, lockKeys }, tv), false, `a release with lockKeys ${JSON.stringify(lockKeys)}`);
+  // the retired ceiling and button lock are no requests any more, and a request that is not a
+  // level is never refused here: the device's own volume keys are the only control left
+  for (const req of [{ kind: 'policy', max: 40 }, { kind: 'policy', max: 100, lockKeys: true }, { kind: 'policy', max: 100 }, { kind: 'other' }]) {
+    assert.equal(L.fixedVolumeRefuses(req, tv), false, JSON.stringify(req));
   }
   // an ordinary tablet is never refused
-  for (const req of [{ kind: 'level' }, { kind: 'policy', max: 40 }, { kind: 'policy', max: 100 }, { kind: 'policy', max: 100, lockKeys: true }]) {
-    assert.equal(L.fixedVolumeRefuses(req, tablet), false);
-  }
+  assert.equal(L.fixedVolumeRefuses({ kind: 'level' }, tablet), false);
   // TOTAL, and every doubt is "go ahead" — unreadable facts are the COMMON case (a browser,
   // an older build), and a refusal there would break volume on every device
   for (const facts of [null, undefined, 'x', 7, [], {}, { volumeFixed: 'true' }, { volumeFixed: 1 }, { volumeFixed: null }]) {
     assert.equal(L.fixedVolumeRefuses({ kind: 'level' }, facts), false, JSON.stringify(facts));
-    assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max: 10 }, facts), false, JSON.stringify(facts));
-    assert.equal(L.fixedVolumeRefuses({ kind: 'policy', max: 100, lockKeys: true }, facts), false, JSON.stringify(facts));
   }
-  // a request that is not one of the two, or a ceiling that is not a number (Number(null) is 0!)
-  for (const req of [null, undefined, 'level', 5, [], {}, { kind: 'other' }, { kind: 'other', max: 40 }, { max: 40 }, { kind: 'policy' },
-    { kind: 'other', lockKeys: true }, { lockKeys: true },
-    { kind: 'policy', max: null }, { kind: 'policy', max: '40' }, { kind: 'policy', max: NaN }, { kind: 'policy', max: Infinity }]) {
+  // a request that is not an object, or a level spelled another way
+  for (const req of [null, undefined, 'level', 5, [], {}, { kind: 'Level' }, { kind: 'levels' }, { level: 40 }]) {
     assert.equal(L.fixedVolumeRefuses(req, tv), false, JSON.stringify(req));
   }
 });
@@ -1399,19 +1379,19 @@ test('statusChips: only what the status carries is said', () => {
   const chips = L.statusChips(full, T0);
   assert.deepEqual(chips, [
     '👤 נועם', '📁 שירים', '1:05 / 3:20', '⏳ נעילה בעוד 2:00',
-    '🔒 נעול בתיקייה "שירים" · נשארו 5:00', '🔊 40% (תקרה 60%) · כפתורים נעולים', '🔅 30%', '🔋 85% ⚡'
+    '🔒 נעול בתיקייה "שירים" · נשארו 5:00', '🔊 40%', '🔅 30%', '🔋 85% ⚡'
   ]);
-  // nothing known → nothing said: an unread battery is not "0%", no ceiling is not "(תקרה 100%)"
+  // nothing known → nothing said: an unread battery is not "0%"
   const bare = readStatus(makeStatus({}, { at: T0 }));
   assert.deepEqual(L.statusChips(bare, T0), []);
-  const plain = readStatus(makeStatus({ vol: 70, volMax: 100, batt: 0 }, { at: T0 }));
+  const plain = readStatus(makeStatus({ vol: 70, batt: 0 }, { at: T0 }));
   assert.deepEqual(L.statusChips(plain, T0), ['🔊 70%', '🔋 0%'], 'a real 0% battery IS said');
-  // a level the device could not READ is not "0%" — and the limits a parent set are still said
+  // a level the device could not READ is not "0%"; a retired limit from an older build is not a chip
   const chipsOf = (o) => L.statusChips(readStatus(makeStatus(o, { at: T0 })), T0);
-  assert.deepEqual(chipsOf({ volMax: 60, keys: true }), ['🔊 תקרה 60% · כפתורים נעולים']);
-  assert.deepEqual(chipsOf({ keys: true }), ['🔊 כפתורים נעולים']);
-  assert.deepEqual(chipsOf({ volMax: 40 }), ['🔊 תקרה 40%']);
-  assert.deepEqual(chipsOf({ vol: 0, volMax: 40 }), ['🔊 0% (תקרה 40%)'], 'a real 0% IS said');
+  assert.deepEqual(chipsOf({ volMax: 60, keys: true }), [], 'the tablet holds no limit any more: nothing to say');
+  assert.deepEqual(chipsOf({ keys: true }), []);
+  assert.deepEqual(chipsOf({ volMax: 40 }), []);
+  assert.deepEqual(chipsOf({ vol: 0, volMax: 40 }), ['🔊 0%'], 'a real 0% IS said');
   // a lock already running is the HEADLINE's (statusSummary), not a chip; an ended timer says no time
   const running = readStatus(makeStatus({
     lock: { remote: true, forever: true, until: 0, startsAt: 0, tablet: true },
@@ -1587,7 +1567,7 @@ test('localHeldText: names what a phone left on here, and is silent when nothing
   assert.equal(L.localHeldText('lock'), '');
   assert.equal(L.localHeldText(['lock']), 'הופעלו מרחוק במכשיר הזה: נעילת מנוחה');
   assert.equal(L.localHeldText(['fx']), 'הופעלו מרחוק במכשיר הזה: כיבוי האפקטים בשיחות', 'A1: the call-effects switch is released from this device too');
-  assert.equal(L.localHeldText(['lock', 'volume', 'dim']), 'הופעלו מרחוק במכשיר הזה: נעילת מנוחה · הגבלת עוצמת שמע · עמעום מסך');
+  assert.equal(L.localHeldText(['lock', 'volume', 'dim']), 'הופעלו מרחוק במכשיר הזה: נעילת מנוחה · עמעום מסך', 'the volume is never held: a retired word is no held word');
   // junk and repeats never grow the sentence
   assert.equal(L.localHeldText(['dim', 'nope', 7, 'dim', 'constructor']), 'הופעלו מרחוק במכשיר הזה: עמעום מסך');
 });
@@ -1832,6 +1812,12 @@ test('the tablet\'s arming answer is said in words — a refusal says why, and a
   assert.match(L.peekArmText({ ok: true, code: 'ok' }), /כובתה/);
   assert.match(L.peekArmText({ ok: false, code: 'denied' }), /הרשאה/);
   assert.match(L.peekArmText({ ok: false, code: 'native' }), /לא נתמכת/);
+  assert.match(L.peekArmText({ ok: true, code: 'armed' }), /נשאר גם אחרי הפעלה מחדש/, 'the armed answer says the approval survives a restart');
+  assert.match(L.peekArmText({ ok: false, code: 'unsaved' }), /לא נשמר/, 'an arming the store refused is said as such');
+  assert.match(L.peekArmText({ ok: false, code: 'unsaved-off' }), /כובתה עכשיו[\s\S]*לא נשמר[\s\S]*תחזור להיות מאושרת/,
+    'a taking away the store refused says that the approval comes back after a restart');
+  assert.match(L.peekArmText({ ok: false, code: 'nokey' }), /השליטה מרחוק כבויה[\s\S]*הפעילו את השליטה מרחוק/,
+    'an arming with no family key on this device says why, and what to do');
   for (const junk of [null, undefined, 'armed', {}, { code: 'whatever' }]) {
     assert.equal(L.peekArmText(junk), 'לא בוצע. נסו שוב', `${JSON.stringify(junk)} is not an answer`);
   }
