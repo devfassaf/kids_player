@@ -1731,12 +1731,12 @@ test('a device card survives a list that is still being read — the recording c
   // that the (still empty) list did not name — the file stayed on a card no longer on screen.
   const panel = code('ui/remotepanel.js');
   const paint = fnBody(panel, 'function paintDevices(', 'remotepanel.js');
-  assert.match(paint, /for \(const \[id, c\] of \[\.\.\.cards\]\) \{\s*if \(seen\.has\(id\)\) continue;\s*if \(cardLeaves\(\{ listed: false, whole: s\.listed \}\)\) \{ c\.root\.remove\(\); cards\.delete\(id\); \}\s*else holdCard\(c\);\s*\}/,
+  assert.match(paint, /for \(const \[id, c\] of \[\.\.\.cards\]\) \{\s*if \(seen\.has\(id\)\) continue;\s*if \(cardLeaves\(\{ listed: false, whole: s\.listed \}\)\) \{ dropCard\(c\); cards\.delete\(id\); \}\s*else holdCard\(c\);\s*\}/,
     'remotepanel.js: a card is deleted without asking whether the list is WHOLE (cardLeaves, fed the engine\'s own listed) — back from the camera app the recording a parent just made is on a card that is gone');
   assert.equal(count(paint, /cards\.delete\(/g), 1, 'remotepanel.js: a second way to delete a device card — it does not ask whether the list is whole');
   assert.equal(count(panel, /cards\.delete\(/g), 1, 'remotepanel.js: a device card is deleted outside paintDevices');
   assert.equal(count(panel, /cards\.clear\(\)/g), 1, 'remotepanel.js: every card is dropped in a second place — the one allowed is "the feature is not running"');
-  assert.match(paint, /if \(!on\) \{\s*for \(const c of cards\.values\(\)\) c\.root\.remove\(\);\s*cards\.clear\(\);\s*return;\s*\}/,
+  assert.match(paint, /if \(!on\) \{\s*for \(const c of cards\.values\(\)\) dropCard\(c\);\s*cards\.clear\(\);\s*return;\s*\}/,
     'remotepanel.js: the one place that drops every card is no longer "remote control is not running here"');
 
   // a card that is kept says only what is known: nothing the tablet said earlier is left on
@@ -2093,4 +2093,53 @@ test('v1.3.1 (plan item 9): the switch-on press asks for the notification grant 
   const app = CODE.get('www/js/app.js');
   assert.ok(/granted:\s*\(\)\s*=>\s*notificationsGranted\(\)/.test(app), 'app.js: deps.notify.granted no longer reads the grant');
   assert.ok(count(app, /\bnotificationsGranted\b/g) >= 2, 'app.js no longer imports notificationsGranted');
+});
+
+test('the collapsed device list (v1.4.3): one row a device, ONE device open, and a row that was shown never moves', () => {
+  // The parent's tab used to draw every device open, ten sections each, so a second child's tablet was a long
+  // scroll away. Now a device is a row, and a press opens that device's controls under the list.
+  const panel = code('ui/remotepanel.js');
+
+  // a press on a row is the ONLY thing that opens or closes a device by hand, and it opens one device
+  const toggle = fnBody(panel, 'function toggleOpen(', 'remotepanel.js');
+  assert.match(toggle, /openChosen = true;\s*openId = openId === id \? null : id;\s*applyOpen\(\);/,
+    'remotepanel.js: a press on a row no longer opens that device alone (or a second press no longer closes it)');
+  assert.equal(count(panel, /toggleOpen\(/g), 2, 'remotepanel.js: a device is opened by hand from a second place');
+  const make = fnBody(panel, 'function makeCard(', 'remotepanel.js');
+  assert.match(make, /c\.row\.addEventListener\('click', \(\) => toggleOpen\(id\)\);/, 'remotepanel.js: a row no longer opens its own device');
+  assert.match(make, /c\.row = h\('button', \{ class: 'rc-row', type: 'button', 'aria-expanded': 'false'/, 'remotepanel.js: the row is no longer a button that says whether it is open');
+  assert.match(make, /c\.root = h\('section', \{ class: 'rc-dev hidden'/, 'remotepanel.js: a new device is drawn OPEN — the long list is back');
+
+  // closing HIDES: the recording chosen in a device and whatever was typed in it stay
+  const apply = fnBody(panel, 'function applyOpen(', 'remotepanel.js');
+  assert.match(apply, /const open = c\.id === openId;\s*showIf\(c\.root, open\);/, 'remotepanel.js: more than one device can be open, or the open one is not the chosen one');
+  assert.doesNotMatch(apply, /buildControls|replaceChildren|\.remove\(|mediaFile/, 'remotepanel.js: closing a device rebuilds or empties it — the recording chosen in it goes with it');
+
+  // THE ORDER: settled by the pure rule, kept only from a WHOLE list, and never re-sorted by a status
+  const paint = fnBody(panel, 'function paintDevices(', 'remotepanel.js');
+  assert.match(paint, /const order = deviceRowOrder\(brief, rowOrder\);\s*if \(s\.listed\) rowOrder = order;/,
+    'remotepanel.js: the order of the rows is not the pure rule\'s, or it is settled on a list that is still being read (every device reads as not connected there)');
+  assert.match(paint, /const brief = list\.map\(\(d\) => \(\{ id: d\.id, role: d\.rec\.role, online: d\.online, name: d\.rec\.name \}\)\);/, 'remotepanel.js: the order rule is not fed the engine\'s own connection flag');
+  assert.match(paint, /for \(const id of order\) \{/, 'remotepanel.js: the rows are drawn in an order other than the settled one');
+  assert.equal(count(panel, /rowOrder = /g), 3, 'remotepanel.js: the settled order is written in a place other than its declaration, the whole-list pass and the end of the visit');
+  assert.match(paint, /if \(at !== c\.row\) els\.devList\.insertBefore\(c\.row, at\);/, 'remotepanel.js: a row already in its place is moved again (its focus is dropped)');
+  assert.match(paint, /if \(!c\) \{ c = makeCard\(id\); cards\.set\(id, c\); els\.devPanel\.append\(c\.root\); \}/, 'remotepanel.js: a device\'s controls are no longer under the list (or are appended again on every paint)');
+
+  // a single device opens by itself only through the pure rule, and never over a device the parent chose
+  assert.match(paint, /const auto = deviceAutoOpen\(\{ list: brief, whole: s\.listed, chosen: openChosen \}\);\s*if \(auto && openId === null && cards\.has\(auto\)\) openId = auto;\s*applyOpen\(\);/,
+    'remotepanel.js: a device opens by itself outside the pure rule, or over the one the parent opened');
+
+  // a device that leaves takes its row, its controls and the choice of it
+  const drop = fnBody(panel, 'function dropCard(', 'remotepanel.js');
+  assert.match(drop, /c\.row\.remove\(\);\s*c\.root\.remove\(\);\s*if \(openId === c\.id\) openId = null;/, 'remotepanel.js: a device that left keeps a row, its controls, or the place of the open device');
+
+  // the word on the row follows the connection, also on a card that is only held
+  assert.match(fnBody(panel, 'function updateCard(', 'remotepanel.js'), /paintRowState\(c, d\.online === true\);\s*if \(!controlled\) return;/, 'remotepanel.js: a row no longer says whether its device is connected (a parent\'s device included)');
+  assert.match(fnBody(panel, 'function holdCard(', 'remotepanel.js'), /paintRowState\(c, false\);/, 'remotepanel.js: a device nobody hears from still reads "connected" on its row');
+  assert.match(fnBody(panel, 'function paintRowState(', 'remotepanel.js'), /setText\(c\.badge, c\.mediaFile \? RECORDING_WAITS : ''\);/, 'remotepanel.js: a closed device no longer says that a recording waits in it');
+
+  // the next visit starts collapsed and settles its own order; a recording not yet sent keeps its device open
+  const hide = fnBody(panel, 'function hidePanel(', 'remotepanel.js');
+  assert.match(hide, /rowOrder = null;\s*openChosen = false;\s*if \(!\(cards\.has\(openId\) && cards\.get\(openId\)\.mediaFile\)\) openId = null;\s*applyOpen\(\);/,
+    'remotepanel.js: a visit inherits the last visit\'s order or open device, or a recording that was not sent is closed out of sight');
 });

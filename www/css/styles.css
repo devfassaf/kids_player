@@ -1346,6 +1346,24 @@ html.pip .rc-countdown { display: none; }
 .rc-url { direction: ltr; text-align: left; font-size: 14px; }
 .rc-say { resize: vertical; min-height: 84px; }
 
+/* The collapsed device list (v1.4.3): one row a device, and ONE device's controls open under the list. */
+.rc-devices { background: #fff; border-radius: 20px; margin: 12px 0; box-shadow: var(--shadow); overflow: hidden; }
+.rc-devices:empty { display: none; }
+.rc-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 60px; padding: 10px 16px; background: none; border: 0; border-top: 1px solid #efecf9; font: inherit; color: var(--ink); text-align: start; cursor: pointer; }
+.rc-row:first-child { border-top: 0; }
+.rc-row:focus-visible { outline: 3px solid var(--brand); outline-offset: -3px; }
+.rc-row-open { background: #f3f0ff; }
+.rc-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rc-row .rc-dev-name { font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-row .rc-dev-summary { margin-top: 0; font-size: 14px; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-row-off .rc-dev-name { color: var(--muted); }
+.rc-row-badge { align-self: flex-start; background: #fff3d6; color: var(--ink); border-radius: 999px; padding: 3px 9px; font-size: 12px; font-weight: 800; }
+.rc-row-badge:empty { display: none; }
+.rc-row-state { flex: 0 0 auto; font-size: 13px; font-weight: 800; color: var(--muted); }
+.rc-row-state-on { color: #1f9d47; }
+.rc-row-chev { flex: 0 0 auto; font-size: 24px; line-height: 1; color: var(--muted); transition: transform 0.15s; }
+.rc-row-open .rc-row-chev { transform: rotate(90deg); }
+.rc-dev-pick { text-align: center; margin: 4px 0 12px; }
 .rc-dev { background: #fff; border-radius: 20px; padding: 14px 16px 6px; margin: 12px 0; box-shadow: var(--shadow); }
 .rc-dev-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .rc-dot { flex: 0 0 auto; align-self: center; width: 12px; height: 12px; border-radius: 50%; background: #c9c6dd; }

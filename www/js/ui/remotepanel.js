@@ -28,7 +28,7 @@ import {
 import {
   COMMANDS, DEDUP_MAX_SEC, DIM_MIN_PCT, statusSummary, statusChips, agoText, sentText, wantText, linkText,
   enableResultText, rotateResultText, disableResultText, urlResultText, localHeldText,
-  auditLine, sendErrorText, minutesToMs, cardLeaves,
+  auditLine, sendErrorText, minutesToMs, cardLeaves, deviceRowOrder, deviceAutoOpen, deviceRowState,
   siteLockSupported, pageLockSupported, SITE_ID_RE,
   peekOffer, peekPhaseText, peekArmText, peekSelfText, peekRefusalText, peekClipLine, peekClipErrorText,
   locateSupported, screenSupported, fxSwitchView, wantPending
@@ -69,6 +69,8 @@ const PEEK_HINT = 'הצצה גלויה: הטאבלט מציג הודעה על ה
 const PEEK_RUNNING = Object.freeze(['starting', 'connecting', 'live', 'nolink']);
 const PEEK_OPENING = Object.freeze(['starting', 'connecting', 'live']);
 const RECONNECTING = 'מתחבר מחדש…';
+const PICK_DEVICE = 'בחרו מכשיר מהרשימה כדי לשלוט בו.';
+const RECORDING_WAITS = '📎 הקלטה ממתינה';
 const OFFLINE_HINT = 'המכשיר לא מחובר עכשיו. פקודה רגעית (השהיה, הודעה, צלצול) לא תגיע אליו; '
   + 'נעילה או הגבלת עוצמה יחולו כשהאפליקציה תיפתח בו — אם הן עדיין בתוקף.';
 
@@ -178,6 +180,10 @@ let notifyGranted;           // undefined = not read yet; true / false: the noti
 let callsGranted;            // undefined = not read yet; true / false: the camera and the microphone of THIS device; null = could not be read
 let callsGrantNote = null;   // the answer to the last grant request — said until the visit ends
 const cards = new Map(); // deviceId → card
+// THE COLLAPSED LIST (v1.4.3): every device is a row, and ONE device's controls are open under the list.
+let openId = null;       // the device whose controls are on screen | null
+let openChosen = false;  // the parent opened or closed a device in this visit (deviceAutoOpen stands down)
+let rowOrder = null;     // the order this visit settled on, once its list was whole (deviceRowOrder) | null
 const names = new Map(); // deviceId → name (for the activity log)
 let pickIndex = null;    // { pid, seq, videos } — the "play a video" picker's index
 
@@ -298,14 +304,59 @@ function makeCard(id) {
   const c = { id, role: null, online: false, lastCmd: null, note: null, wantErr: {}, profileId: null, folder: null, name: '', mediaFile: null, w: {} };
   c.dot = h('span', { class: 'rc-dot', 'aria-hidden': 'true' });
   c.nameEl = h('span', { class: 'rc-dev-name', dir: 'auto' });
+  c.summary = h('span', { class: 'rc-dev-summary', dir: 'auto' });
+  c.badge = h('span', { class: 'rc-row-badge' });
+  c.state = h('span', { class: 'rc-row-state' });
+  // THE ROW: all that is seen of a device until it is chosen. Its controls are c.root, under the list.
+  c.row = h('button', { class: 'rc-row', type: 'button', 'aria-expanded': 'false', data: { dev: id, act: 'dev-row' } }, [
+    c.dot, h('span', { class: 'rc-row-main' }, [c.nameEl, c.summary, c.badge]), c.state,
+    h('span', { class: 'rc-row-chev', 'aria-hidden': 'true', text: '‹' })
+  ]);
+  c.row.addEventListener('click', () => toggleOpen(id));
+  c.title = h('span', { class: 'rc-dev-name', dir: 'auto' });
   c.model = h('span', { class: 'rc-dev-model', dir: 'auto' });
-  c.summary = h('div', { class: 'rc-dev-summary', dir: 'auto' });
   c.chips = h('div', { class: 'rc-chips' });
   c.controls = h('div', { class: 'rc-controls' });
-  c.root = h('section', { class: 'rc-dev', data: { dev: id } }, [
-    h('header', { class: 'rc-dev-head' }, [c.dot, c.nameEl, c.model]), c.summary, c.chips, c.controls
+  // HIDDEN, NEVER REBUILT: a closed device keeps the recording chosen in it and whatever was typed in it
+  c.root = h('section', { class: 'rc-dev hidden', data: { dev: id } }, [
+    h('header', { class: 'rc-dev-head' }, [c.title, c.model]), c.chips, c.controls
   ]);
   return c;
+}
+
+/** A press on a row: that device's controls open and any other device's close; a press on the open one closes it. */
+function toggleOpen(id) {
+  openChosen = true;
+  openId = openId === id ? null : id;
+  applyOpen();
+}
+
+/** ONE device's controls are on screen at most. Closing only hides. */
+function applyOpen() {
+  for (const c of cards.values()) {
+    const open = c.id === openId;
+    showIf(c.root, open);
+    c.row.classList.toggle('rc-row-open', open);
+    if (c.row.getAttribute('aria-expanded') !== String(open)) c.row.setAttribute('aria-expanded', String(open));
+  }
+  if (els && els.devPick) showIf(els.devPick, openId === null && cards.size > 1);
+}
+
+/** The word at the row's end follows the connection; the row itself stays where it is. */
+function paintRowState(c, online) {
+  const st = deviceRowState({ role: c.role, online });
+  setText(c.state, st.word);
+  const cls = 'rc-row-state rc-row-state-' + st.kind;
+  if (c.state.className !== cls) c.state.className = cls;
+  c.row.classList.toggle('rc-row-off', st.kind === 'off');
+  setText(c.badge, c.mediaFile ? RECORDING_WAITS : '');
+}
+
+/** A device leaves the tab: its row, its controls, and the choice of it. */
+function dropCard(c) {
+  c.row.remove();
+  c.root.remove();
+  if (openId === c.id) openId = null;
 }
 
 function forgetBtn(c) {
@@ -1202,6 +1253,7 @@ function mediaSection(c) {
       if (!file) return;
       c.mediaFile = file;
       setMsg(w.mediaMsg, mediaChosenText(file));
+      schedulePaint();   // the row says that a recording waits in this device
     });
     return b;
   };
@@ -1223,6 +1275,7 @@ function mediaSection(c) {
     // A recording chosen WHILE this one was on its way is the chosen one either way.
     c.mediaFile = mediaKeptAfterSend({ sent, sentFile: file, chosen: c.mediaFile });
     setMsg(w.mediaMsg, c.mediaFile ? mediaChosenText(c.mediaFile) : null);
+    schedulePaint();
   }));
   return section('🎥 הודעה מוקלטת', [
     h('p', { class: 'hint', text: MEDIA_HINT }),
@@ -1363,6 +1416,7 @@ function holdCard(c) {
   c.folder = null;
   showIf(c.w.offline, true);
   paintFolderLock(c);
+  paintRowState(c, false);
 }
 
 function updateCard(c, d, e, now) {
@@ -1370,6 +1424,7 @@ function updateCard(c, d, e, now) {
   names.set(c.id, c.name);
   const controlled = d.rec.role === 'controlled';
   setText(c.nameEl, c.name);
+  setText(c.title, c.name);
   setText(c.model, [d.rec.model, d.rec.app ? 'v' + d.rec.app : ''].filter(Boolean).join(' · '));
   const dot = 'rc-dot ' + (controlled ? (d.online ? 'rc-dot-on' : 'rc-dot-off') : 'rc-dot-parent');
   if (c.dot.className !== dot) c.dot.className = dot;
@@ -1377,6 +1432,7 @@ function updateCard(c, d, e, now) {
   // a tablet that is not connected told us things that may no longer be true
   syncChips(c.chips, controlled && d.online ? statusChips(d.stat, now) : []);
   if (c.role !== d.rec.role) { c.role = d.rec.role; buildControls(c, controlled); }
+  paintRowState(c, d.online === true);
   if (!controlled) return;
 
   const w = c.w;
@@ -1459,22 +1515,30 @@ function paintDevices(e, s) {
   const on = !!e && s.phase === 'ready';
   showIf(els.devWrap, on);
   if (!on) {
-    for (const c of cards.values()) c.root.remove();
+    for (const c of cards.values()) dropCard(c);
     cards.clear();
     return;
   }
   const now = e.serverNow();
   const list = e.listDevices().filter((d) => !d.self);
+  const byId = new Map(list.map((d) => [d.id, d]));
+  const brief = list.map((d) => ({ id: d.id, role: d.rec.role, online: d.online, name: d.rec.name }));
+  // THE ORDER IS SETTLED ONCE A VISIT, on its first WHOLE list (connected first), and a row that
+  // was shown never moves after that (remotelogic.deviceRowOrder): the status arrives every few
+  // seconds, and a row that jumps under a finger sends the press to another child's device.
+  const order = deviceRowOrder(brief, rowOrder);
+  if (s.listed) rowOrder = order;
   const seen = new Set();
   let prev = null;
-  for (const d of list) {
-    seen.add(d.id);
-    let c = cards.get(d.id);
-    if (!c) { c = makeCard(d.id); cards.set(d.id, c); }
-    // put the card where the list has it, moving only a card that is NOT already there:
-    // re-appending a node drops the focus and the scroll of whatever is inside it
-    const at = prev ? prev.root.nextSibling : els.devList.firstChild;
-    if (at !== c.root) els.devList.insertBefore(c.root, at);
+  for (const id of order) {
+    const d = byId.get(id);
+    seen.add(id);
+    let c = cards.get(id);
+    if (!c) { c = makeCard(id); cards.set(id, c); els.devPanel.append(c.root); }
+    // put the row where the order has it, moving only a row that is NOT already there:
+    // re-appending a node drops the focus of whatever is inside it
+    const at = prev ? prev.row.nextSibling : els.devList.firstChild;
+    if (at !== c.row) els.devList.insertBefore(c.row, at);
     updateCard(c, d, e, now);
     prev = c;
   }
@@ -1484,9 +1548,12 @@ function paintDevices(e, s) {
   // from nothing after every one.
   for (const [id, c] of [...cards]) {
     if (seen.has(id)) continue;
-    if (cardLeaves({ listed: false, whole: s.listed })) { c.root.remove(); cards.delete(id); }
+    if (cardLeaves({ listed: false, whole: s.listed })) { dropCard(c); cards.delete(id); }
     else holdCard(c);
   }
+  const auto = deviceAutoOpen({ list: brief, whole: s.listed, chosen: openChosen });
+  if (auto && openId === null && cards.has(auto)) openId = auto;
+  applyOpen();
   setText(els.devCount, list.length ? String(list.length) : '');
   showIf(els.devEmpty, list.length === 0);
   setText(els.devEmpty, s.pubSynced ? NO_DEVICES : 'מחפש את מכשירי המשפחה…');
@@ -1839,9 +1906,11 @@ function buildSkeleton() {
   els.devCount = h('span', { class: 'list-count' });
   els.devEmpty = h('p', { class: 'list-empty hidden' });
   els.devList = h('div', { class: 'rc-devices' });
+  els.devPick = h('p', { class: 'hint rc-dev-pick hidden', text: PICK_DEVICE });
+  els.devPanel = h('div', { class: 'rc-dev-panel' });
   els.devWrap = h('div', { class: 'hidden' }, [
     h('div', { class: 'list-head' }, [h('h3', { class: 'rc-h', text: 'מכשירי המשפחה' }), els.devCount]),
-    els.devEmpty, els.devList
+    els.devEmpty, els.devList, els.devPick, els.devPanel
   ]);
 
   buildAdvanced();
@@ -1929,6 +1998,12 @@ function hidePanel() {
   // a peek's refusal on a card belongs to its visit too; a clip on screen leaves with the tab
   // (its playback stops and its object address is given back)
   for (const c of cards.values()) c.peekNote = null;
+  // The next visit starts collapsed and settles its own order (v1.4.3). A device that holds a recording
+  // that was chosen and not sent stays open: that recording must not go out of sight.
+  rowOrder = null;
+  openChosen = false;
+  if (!(cards.has(openId) && cards.get(openId).mediaFile)) openId = null;
+  applyOpen();
   closePeekClip();
   adminNote = null;
   notifyNote = null;

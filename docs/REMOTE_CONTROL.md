@@ -996,6 +996,18 @@ The seventh tab of the parent screen, on every device, behind the parent code.
   volume, battery, locks — with the commands and desired states of §7–§8 (the recorded
   message of §7.1 among them: record or pick, "play at once", send), the result of each
   press, and "remove from the list".
+  **The list is collapsed (v1.4.3, user decisions 31.12.2026)**: a device is ONE ROW (its dot,
+  its name, the one-line status, the word "מחובר" / "לא מחובר" / "הורה"), and a press on a row
+  opens that device's controls UNDER the list; one device is open at most, and a second press
+  closes it. Closing only hides the controls, so a recording that was chosen and a text that was
+  typed stay (the row then says "📎 הקלטה ממתינה"). The rows are ordered connected first, then not
+  connected, then the parents' devices, **and that order is settled once a visit, on its first
+  whole list**: after that a row never moves, and only its dot and its word follow the
+  connection (`remotelogic.deviceRowOrder`). A status arrives every few seconds, and a row that
+  jumps under a finger sends the press to another child's device. A device that joins later goes
+  below the rows already shown. Nothing is open when the tab comes on screen, except when the
+  family has exactly one device to control (`deviceAutoOpen`), and a device that holds a
+  recording not yet sent stays open across visits. The next visit settles its own order.
 - **Advanced**: the same-press windows; the family's own database address (§13); the
   **self-check** (§10.1: the database, this device, the links, and the two sound checks, each
   its own button); the activity log (the last 100 things sent and received, on

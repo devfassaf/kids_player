@@ -1893,3 +1893,71 @@ test('auditLine: a live call\'s own lines (calllogic.callLogLine) are shown as t
   assert.ok(Array.from(long.split(' · ').pop()).length <= 120);
   assert.doesNotMatch(long, /\n/);
 });
+
+test('deviceRowOrder: connected first, and a row that was shown never moves', () => {
+  const kid = (id, name, online) => ({ id, role: 'controlled', online, name });
+  const par = (id, name) => ({ id, role: 'parent', online: false, name });
+  const list = [par('p1', 'אבא'), kid('k1', 'נועם', false), kid('k2', 'יעל', true), kid('k3', 'אורי', true), par('p0', 'אמא')];
+  // no settled order: connected, then not connected, then the parents' devices; by name inside a group
+  assert.deepEqual(L.deviceRowOrder(list, null), ['k3', 'k2', 'k1', 'p1', 'p0']);
+  // a parent's device is never ranked as connected, whatever its flag says
+  assert.equal(L.deviceRowRank({ role: 'parent', online: true }), 2);
+  assert.equal(L.deviceRowRank(kid('x', 'x', true)), 0);
+  assert.equal(L.deviceRowRank(kid('x', 'x', false)), 1);
+  assert.equal(L.deviceRowRank(kid('x', 'x', 'yes')), 1, 'only an explicit true is connected');
+  // THE RULE: once shown, a row stays. The tablet that was offline connects and the one on top drops out —
+  // the order on the screen is the one the visit settled on (a row that jumps takes the press meant for another)
+  const settled = L.deviceRowOrder(list, null);
+  const flipped = [par('p1', 'אבא'), kid('k1', 'נועם', true), kid('k2', 'יעל', false), kid('k3', 'אורי', false), par('p0', 'אמא')];
+  assert.deepEqual(L.deviceRowOrder(flipped, settled), settled, 'a status change moved a row');
+  assert.notDeepEqual(L.deviceRowOrder(flipped, null), settled, 'the fixture does not tell a settled order from a fresh one');
+  // a device that joins later goes BELOW the rows already shown, even when it is connected
+  assert.deepEqual(L.deviceRowOrder([...flipped, kid('k0', 'א', true)], settled), [...settled, 'k0']);
+  // two that join together keep the fresh rule between them
+  assert.deepEqual(L.deviceRowOrder([...flipped, kid('k9', 'ת', false), kid('k8', 'ש', true)], settled), [...settled, 'k8', 'k9']);
+  // a device missing from the list is not in the answer (its card is the caller's to hold or drop), and the rest keep their places
+  assert.deepEqual(L.deviceRowOrder(flipped.filter((d) => d.id !== 'k2'), settled), settled.filter((id) => id !== 'k2'));
+  // same name: the id decides, so two paints of one list never swap two rows
+  assert.deepEqual(L.deviceRowOrder([kid('b', 'טאבלט', true), kid('a', 'טאבלט', true)], null), ['a', 'b']);
+  // total: junk in, a list out, never a throw and never a duplicate
+  for (const junk of [undefined, null, 0, '', 'x', {}, [null, 1, 'a', {}, { id: '' }, { id: 5 }]]) {
+    assert.deepEqual(L.deviceRowOrder(junk, null), [], 'list: ' + JSON.stringify(junk));
+    assert.deepEqual(L.deviceRowOrder([kid('a', 'a', true)], junk), ['a'], 'settled: ' + JSON.stringify(junk));
+  }
+  assert.deepEqual(L.deviceRowOrder([kid('a', 'a', true), kid('a', 'a', true)], ['a', 'a']), ['a']);
+  assert.deepEqual(L.deviceRowOrder([{ id: 'a', role: 'controlled', online: true }, { id: 'b', role: 'controlled', online: true, name: 7 }], null), ['a', 'b'], 'a missing name sorts as empty');
+});
+
+test('deviceAutoOpen: a single device to control opens by itself — only on a whole list, and never over the parent\'s own choice', () => {
+  const kid = (id) => ({ id, role: 'controlled', online: false, name: id });
+  const par = (id) => ({ id, role: 'parent', online: false, name: id });
+  assert.equal(L.deviceAutoOpen({ list: [kid('k1')], whole: true, chosen: false }), 'k1');
+  // the parents' own devices have nothing to control: they do not make it a choice
+  assert.equal(L.deviceAutoOpen({ list: [par('p1'), kid('k1'), par('p2')], whole: true, chosen: false }), 'k1');
+  // two to control is a choice, and none is nothing to open (a parent's device does not open by itself)
+  assert.equal(L.deviceAutoOpen({ list: [kid('k1'), kid('k2')], whole: true, chosen: false }), null);
+  assert.equal(L.deviceAutoOpen({ list: [par('p1')], whole: true, chosen: false }), null);
+  assert.equal(L.deviceAutoOpen({ list: [], whole: true, chosen: false }), null);
+  // a list still being read may be missing the second tablet
+  assert.equal(L.deviceAutoOpen({ list: [kid('k1')], whole: false, chosen: false }), null);
+  // the parent closed it (or opened another): it does not spring open again
+  assert.equal(L.deviceAutoOpen({ list: [kid('k1')], whole: true, chosen: true }), null);
+  // every doubt opens nothing
+  for (const junk of [undefined, null, 0, 1, '', 'true', {}, []]) {
+    assert.equal(L.deviceAutoOpen({ list: [kid('k1')], whole: junk, chosen: false }), null, 'whole: ' + JSON.stringify(junk));
+    if (junk !== false) assert.equal(L.deviceAutoOpen({ list: [kid('k1')], whole: true, chosen: junk }), null, 'chosen: ' + JSON.stringify(junk));
+    assert.equal(L.deviceAutoOpen({ list: junk, whole: true, chosen: false }), null, 'list: ' + JSON.stringify(junk));
+  }
+  assert.equal(L.deviceAutoOpen(), null);
+  assert.equal(L.deviceAutoOpen({ list: [{ role: 'controlled' }, null, { id: '', role: 'controlled' }], whole: true, chosen: false }), null);
+});
+
+test('deviceRowState: the word on a row — a device nobody hears from is never "connected"', () => {
+  assert.deepEqual(L.deviceRowState({ role: 'controlled', online: true }), { word: 'מחובר', kind: 'on' });
+  assert.deepEqual(L.deviceRowState({ role: 'controlled', online: false }), { word: 'לא מחובר', kind: 'off' });
+  assert.deepEqual(L.deviceRowState({ role: 'parent', online: true }), { word: 'הורה', kind: 'parent' });
+  for (const junk of [undefined, null, 0, 1, '', 'true', {}, []]) {
+    assert.equal(L.deviceRowState({ role: 'controlled', online: junk }).kind, 'off', 'online: ' + JSON.stringify(junk));
+  }
+  assert.equal(L.deviceRowState().kind, 'parent');
+});
