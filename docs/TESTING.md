@@ -1723,7 +1723,9 @@ Built and tested in node (REMOTE_CONTROL.md §14.4c); not run on a device. Check
 8. **Release-all keeps this device's own OFF.** Switch "אפקטים בשיחות במכשיר הזה" OFF in the device block. Press "שחרור כל ההגבלות במכשיר הזה" on the tablet's remote tab (behind the parent code): the switch stays OFF and the picture stays plain. A phone's OFF (another phone's standing request) is released by the same press: the tablet's effects come back ON.
 9. **A refusal names the switch that is OFF.** During a call on the tablet, with the profile's "תוספות לשיחות וידאו" OFF and this device's switch ON, a look sent from the phone is refused with "האפקטים כבויים לפרופיל הזה לפי בחירת ההורה", never with "במכשיר הזה".
 
-### Collapsed device list (v1.4.3) — device items (not run yet)
+### Collapsed device list (v1.4.3) — device items (first device run 01.01.2027; items not ticked one by one)
+
+**Device run, 01.01.2027**: the maintainer updated the family's phone to v1.5.0 and reported that the collapsed list works. The report was general: it did not say which of the items below were tried, so none is ticked.
 
 On the parent's phone, tab "שליטה מרחוק", with at least two children's devices in the family:
 
